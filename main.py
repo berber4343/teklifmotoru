@@ -1,10 +1,10 @@
-import os, secrets, hashlib
+import os, secrets, hashlib, base64
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List
 
 import jwt
 from fastapi import FastAPI, Depends, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, EmailStr
@@ -248,7 +248,7 @@ def rfq_dict(rfq: Rfq, db: Session) -> dict:
     }
 
 # ---------- APP ----------
-APP_VERSION = "0.2.1"
+APP_VERSION = "0.3.0"
 app = FastAPI(title="TeklifMotoru API", version=APP_VERSION)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True,
                    allow_methods=["*"], allow_headers=["*"])
@@ -528,48 +528,621 @@ def supplier_panel(email: str = Depends(get_current_supplier_email),
     return {"name": sups[0].name, "incoming": incoming, "my_quotes": my_quotes}
 
 # ---------- HTML PAGES ----------
-INDEX_HTML = """<!DOCTYPE html>
+
+LANDING_HTML = r"""<!DOCTYPE html>
 <html lang="tr">
 <head>
 <meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<meta name="theme-color" content="#1e3a8a"/>
+<meta name="description" content="TeklifMotoru: KOBİ'ler için tedarikçi teklif yönetimi ve karşılaştırma paneli."/>
+<link rel="manifest" href="/manifest.json"/>
+<link rel="apple-touch-icon" href="/icon-192.png"/>
+<title>TeklifMotoru — KOBİ'ler için akıllı teklif yönetimi</title>
+<style>
+:root {
+  --bg: #f4f7fb;
+  --ink: #0f172a;
+  --muted: #64748b;
+  --brand: #2563eb;
+  --brand-dark: #1e3a8a;
+  --accent: #0d9488;
+  --card: #ffffff;
+  --line: #e2e8f0;
+  --soft: #f8fafc;
+  --danger: #dc2626;
+  --radius: 16px;
+  --shadow: 0 12px 32px rgba(15, 23, 42, 0.08);
+}
+
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  background: radial-gradient(circle at top left, #e0ecff 0, transparent 40%), var(--bg);
+  color: var(--ink);
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+a { color: var(--brand); text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+.topbar {
+  background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 100%);
+  color: #fff;
+  padding: 14px 24px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.15);
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: #fff;
+  font-weight: 800;
+  font-size: 20px;
+  letter-spacing: -0.02em;
+}
+.brand:hover { text-decoration: none; opacity: 0.95; }
+.brand-mark {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, #38bdf8, #2dd4bf);
+  color: #082f49;
+  display: grid;
+  place-items: center;
+  font-weight: 900;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.35);
+}
+.userbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; font-size: 14px; }
+.userbar .company { font-weight: 600; color: #e2e8f0; }
+.userbar span:not(.chip):not(.company) { color: #e2e8f0; }
+.chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  color: #e0f2fe;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+.topbar a:not(.brand) { color: #bfdbfe; font-weight: 600; }
+.topbar button { background: #ef4444; color: #fff; border: none; padding: 8px 14px; border-radius: 10px; cursor: pointer; font-weight: 600; }
+
+main { max-width: 1060px; margin: 0 auto; padding: 28px 18px 60px; }
+.card {
+  background: var(--card);
+  padding: 24px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+  margin-bottom: 18px;
+}
+h1, h2, h3 { letter-spacing: -0.02em; }
+h2 { font-size: 22px; margin: 0 0 16px; }
+h3 { font-size: 16px; margin: 20px 0 10px; }
+
+label { display: block; font-size: 14px; font-weight: 600; color: #334155; margin-bottom: 12px; }
+input, textarea, select {
+  width: 100%;
+  padding: 11px 13px;
+  border: 1.5px solid #cbd5e1;
+  border-radius: 10px;
+  font-size: 14px;
+  margin-top: 6px;
+  background: #fff;
+  color: var(--ink);
+  font-family: inherit;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+input:focus, textarea:focus, select:focus {
+  outline: none;
+  border-color: var(--brand);
+  box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.12);
+}
+textarea { min-height: 84px; resize: vertical; }
+button {
+  font-family: inherit;
+  background: linear-gradient(135deg, #2563eb, #1d4ed8);
+  color: #fff;
+  border: none;
+  padding: 10px 18px;
+  border-radius: 10px;
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 600;
+  margin-right: 8px;
+  margin-top: 4px;
+  transition: transform 0.08s, box-shadow 0.15s, opacity 0.15s;
+  box-shadow: 0 4px 12px rgba(37, 99, 235, 0.25);
+}
+button:hover { box-shadow: 0 6px 18px rgba(37, 99, 235, 0.35); transform: translateY(-1px); }
+button:active { transform: translateY(0); }
+button:disabled { opacity: 0.5; cursor: not-allowed; box-shadow: none; }
+button:focus-visible { outline: 3px solid #93c5fd; outline-offset: 2px; }
+
+.tabs { display: flex; gap: 4px; margin-bottom: 16px; flex-wrap: wrap; }
+.tab {
+  background: #e2e8f0;
+  color: #475569;
+  border: none;
+  padding: 10px 18px;
+  border-radius: 10px;
+  cursor: pointer;
+  font-weight: 600;
+  margin-right: 0;
+  box-shadow: none;
+}
+.tab.active { background: var(--brand); color: #fff; }
+
+.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.item-row { display: grid; grid-template-columns: 1fr 110px 90px auto; gap: 8px; margin-bottom: 8px; align-items: center; }
+.item-row input, .item-row select { margin-top: 0; }
+.row { display: flex; justify-content: space-between; align-items: center; padding: 12px 0; border-bottom: 1px solid var(--line); gap: 12px; flex-wrap: wrap; }
+.muted { color: var(--muted); font-size: 13px; }
+.err { color: var(--danger); }
+
+table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 10px; border-radius: 10px; overflow: hidden; }
+th, td { padding: 10px 8px; border-bottom: 1px solid var(--line); text-align: left; }
+th { background: var(--soft); font-size: 12px; text-transform: uppercase; letter-spacing: 0.03em; color: #475569; }
+tr:last-child td { border-bottom: none; }
+
+.badge { display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 700; background: #e0f2fe; color: #075985; }
+.badge.pending { background: #fef3c7; color: #92400e; }
+.badge.quoted { background: #dbeafe; color: #1e40af; }
+.badge.expired { background: #fee2e2; color: #991b1b; }
+.badge.won { background: #dcfce7; color: #166534; }
+.badge.lost { background: #f1f5f9; color: #475569; }
+
+a.btn { display: inline-block; background: var(--brand); color: #fff; text-decoration: none; padding: 7px 13px; border-radius: 9px; font-size: 13px; font-weight: 600; }
+a.btn:hover { background: #1d4ed8; text-decoration: none; }
+
+.checkbox { display: flex; align-items: center; gap: 8px; font-weight: 500; }
+.checkbox input { width: auto; margin: 0; }
+hr { border: none; border-top: 1px solid var(--line); margin: 18px 0; }
+
+#auth-view { max-width: 460px; margin: 32px auto; }
+#auth-view h2 { text-align: center; }
+#auth-view .tabs { justify-content: center; }
+#auth-view button[type="submit"] { width: 100%; margin-top: 8px; }
+
+@media (max-width: 640px) {
+  main { padding: 20px 12px 48px; }
+  .card { padding: 18px; }
+  .grid-2 { grid-template-columns: 1fr; }
+  .item-row { grid-template-columns: 1fr 1fr auto; }
+  .item-row .i-name { grid-column: 1 / -1; }
+  .item-row .i-qty { grid-column: 1; }
+  .item-row .i-unit { grid-column: 2; }
+  .item-row button { grid-column: 3; margin: 0; }
+  h2 { font-size: 20px; }
+  .topbar { padding: 12px 16px; }
+  .userbar { font-size: 13px; }
+  table { font-size: 12px; }
+}
+
+.landing-main { max-width: 1120px; }
+.hero {
+  background: linear-gradient(135deg, #0f172a 0%, #1e40af 100%);
+  color: #fff;
+  border-radius: 24px;
+  padding: 56px 40px;
+  box-shadow: 0 20px 50px rgba(30, 58, 138, 0.25);
+  margin-bottom: 24px;
+}
+.hero-badge {
+  display: inline-block;
+  background: rgba(255, 255, 255, 0.14);
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 14px;
+}
+.hero h1 { font-size: 42px; line-height: 1.15; margin: 0 0 16px; max-width: 760px; }
+.hero h1 span { color: #7dd3fc; }
+.hero p { font-size: 18px; color: #dbeafe; max-width: 720px; margin: 0 0 26px; }
+.hero-actions { display: flex; gap: 12px; flex-wrap: wrap; }
+
+.cta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 13px 20px;
+  border-radius: 12px;
+  font-weight: 700;
+  font-size: 15px;
+  text-decoration: none;
+}
+.cta:hover { text-decoration: none; opacity: 0.92; }
+.cta.primary { background: #fff; color: #1e3a8a; }
+.cta.secondary { background: rgba(255, 255, 255, 0.12); color: #fff; border: 1px solid rgba(255, 255, 255, 0.3); }
+
+.role-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; margin-bottom: 24px; }
+.role-card {
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  padding: 28px;
+  box-shadow: var(--shadow);
+}
+.role-icon {
+  width: 52px;
+  height: 52px;
+  border-radius: 14px;
+  background: #dbeafe;
+  display: grid;
+  place-items: center;
+  font-size: 26px;
+  margin-bottom: 14px;
+}
+.role-icon.teal { background: #ccfbf1; }
+.role-card p { color: #475569; margin: 0 0 18px; }
+.role-card .cta.primary { background: linear-gradient(135deg, #2563eb, #1d4ed8); color: #fff; }
+.role-card .cta.secondary { background: #0f172a; color: #fff; border: none; }
+
+.steps, .features, .install-note {
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  padding: 28px;
+  margin-bottom: 20px;
+  box-shadow: var(--shadow);
+}
+.steps-grid { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+.steps-grid li span {
+  display: inline-grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: #1e3a8a;
+  color: #fff;
+  font-weight: 700;
+  margin-bottom: 8px;
+}
+.steps-grid li h3 { margin: 0 0 6px; }
+.steps-grid li p, .feature-grid p, .install-note p { color: #64748b; margin: 0; font-size: 14px; }
+.feature-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 18px; }
+.feature-grid h3 { margin: 0 0 6px; }
+.install-note h3 { margin: 0 0 8px; }
+.landing-footer {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  color: #64748b;
+  font-size: 13px;
+  padding: 12px 4px;
+}
+@media (max-width: 760px) {
+  .hero { padding: 34px 22px; }
+  .hero h1 { font-size: 30px; }
+  .role-grid, .feature-grid { grid-template-columns: 1fr; }
+  .steps-grid { grid-template-columns: 1fr; }
+}
+
+</style>
+</head>
+<body class="landing">
+<header class="topbar">
+  <a class="brand" href="/"><span class="brand-mark">T</span><span>TeklifMotoru</span></a>
+  <div class="userbar">
+    <a href="/kobi">KOBİ Girişi</a>
+    <a href="/tedarikci">Tedarikçi Girişi</a>
+  </div>
+</header>
+
+<main class="landing-main">
+  <section class="hero">
+    <div class="hero-badge">KOBİ'ler için akıllı satın alma</div>
+    <h1>Tedarikçi teklifleri artık <span>WhatsApp'ta kaybolmasın.</span></h1>
+    <p>Tek bir talebe tüm tedarikçilerden fiyat, vade ve teslim süresi toplayın; gerçek toplam maliyeti karşılaştırın, dakikalar içinde doğru kararı verin.</p>
+    <div class="hero-actions">
+      <a class="cta primary" href="/kobi">KOBİ Paneline Gir →</a>
+      <a class="cta secondary" href="/tedarikci">Tedarikçi Paneline Gir</a>
+    </div>
+  </section>
+
+  <section class="role-grid">
+    <article class="role-card">
+      <div class="role-icon">🏢</div>
+      <h2>KOBİ / Alıcı</h2>
+      <p>Talebini oluştur, seçtiğin tedarikçilere tek tıkla link gönder. Gelen teklifleri fiyat, vade, teslim süresi ve nakliyeye göre otomatik puanla; en uygun teklifi seç.</p>
+      <a class="cta primary" href="/kobi">Alıcı olarak başla</a>
+    </article>
+    <article class="role-card">
+      <div class="role-icon teal">🚚</div>
+      <h2>Tedarikçi / Satıcı</h2>
+      <p>Üye olmadan linkten teklifini saniyeler içinde ilet. Sana gelen talepleri ve verdiğin tekliflerin durumunu panelden takip et.</p>
+      <a class="cta secondary" href="/tedarikci">Tedarikçi olarak gir</a>
+    </article>
+  </section>
+
+  <section class="steps">
+    <h2>Nasıl çalışır?</h2>
+    <ol class="steps-grid">
+      <li>
+        <span>1</span>
+        <h3>Talebini oluştur</h3>
+        <p>Almak istediğin ürünleri, miktarları ve önem verdiğin kriterlerin ağırlıklarını belirle.</p>
+      </li>
+      <li>
+        <span>2</span>
+        <h3>Tedarikçilere gönder</h3>
+        <p>Her tedarikçi için sihirli link üret; linki WhatsApp veya e-posta ile paylaş.</p>
+      </li>
+      <li>
+        <span>3</span>
+        <h3>Karşılaştır ve seç</h3>
+        <p>Tedarikçiler üye olmadan teklif versin; sistem en uygun teklifi önerir, sen onayla.</p>
+      </li>
+    </ol>
+  </section>
+
+  <section class="features">
+    <h2>Neden TeklifMotoru?</h2>
+    <div class="feature-grid">
+      <div>
+        <h3>⚡ Dakikalar içinde</h3>
+        <p>Telefon, WhatsApp ve Excel arasında kaybolan teklif toplama sürecini tek ekrana taşı.</p>
+      </div>
+      <div>
+        <h3>📊 Şeffaf karşılaştırma</h3>
+        <p>Fiyat, ödeme vadesi, teslim süresi ve nakliye ağırlıklı puanlamayla en doğru teklifi gör.</p>
+      </div>
+      <div>
+        <h3>🔗 Üye olmadan teklif</h3>
+        <p>Tedarikçinin kayıt olmasını bekleme. Linke tıkla, fiyatı gir, gönder.</p>
+      </div>
+      <div>
+        <h3>📱 Telefon-dostu</h3>
+        <p>Uygulamayı telefonunun ana ekranına ekle; taleplerini her yerden yönet.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="install-note">
+    <h3>📲 Telefonuna uygulama gibi ekle</h3>
+    <p>Chrome veya Safari'de sayfayı aç, menüden <strong>“Uygulamayı yükle”</strong> ya da <strong>“Ana ekrana ekle”</strong> seçeneğini kullan. TeklifMotoru tam ekran açılır, her an elinin altında olur.</p>
+  </section>
+
+  <footer class="landing-footer">
+    <span>© 2026 TeklifMotoru</span>
+    <span>KOBİ'ler için akıllı teklif yönetimi.</span>
+  </footer>
+</main>
+
+<script>
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", function () {
+    navigator.serviceWorker.register("/sw.js").catch(function () {});
+  });
+}
+</script>
+</body>
+</html>
+"""
+
+INDEX_HTML = r"""<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<meta name="theme-color" content="#1e3a8a"/>
+<meta name="description" content="KOBİ'ler için tedarikçi teklif yönetimi ve karşılaştırma paneli."/>
+<link rel="manifest" href="/manifest.json"/>
+<link rel="apple-touch-icon" href="/icon-192.png"/>
 <title>TeklifMotoru — KOBİ Paneli</title>
 <style>
-*{box-sizing:border-box}
-body{font-family:-apple-system,"Segoe UI",Roboto,sans-serif;background:#f5f7fa;color:#1a202c;margin:0;line-height:1.5}
-header{background:#1e293b;color:#fff;padding:14px 24px;display:flex;justify-content:space-between;align-items:center}
-header h1{margin:0;font-size:20px}
-header a{color:#93c5fd;font-size:14px;margin-right:12px;text-decoration:none}
-header button{background:#ef4444;color:#fff;border:none;padding:6px 14px;border-radius:6px;cursor:pointer}
-main{max-width:1000px;margin:24px auto;padding:0 16px}
-.card{background:#fff;padding:20px;border-radius:12px;box-shadow:0 1px 3px rgba(0,0,0,.08);margin-bottom:16px}
-h2{margin-top:0;font-size:18px}
-h3{font-size:15px;margin:16px 0 8px}
-label{display:block;margin-bottom:10px;font-size:14px}
-input,textarea,select{width:100%;padding:8px 10px;border:1px solid #cbd5e1;border-radius:6px;font-size:14px;margin-top:4px}
-textarea{min-height:60px;resize:vertical}
-button{background:#2563eb;color:#fff;border:none;padding:8px 16px;border-radius:6px;cursor:pointer;font-size:14px;margin-right:8px}
-button:hover{background:#1d4ed8}
-.tabs{display:flex;gap:4px;margin-bottom:12px}
-.tab{background:#e2e8f0;color:#475569;border:none;padding:8px 16px;border-radius:6px 6px 0 0;cursor:pointer;margin-right:0}
-.tab.active{background:#2563eb;color:#fff}
-.grid-2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-.item-row{display:grid;grid-template-columns:1fr 80px 80px auto;gap:6px;margin-bottom:6px;align-items:center}
-.row{display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid #e2e8f0;gap:10px}
-.muted{color:#64748b;font-size:13px}
-.err{color:#dc2626}
-table{width:100%;border-collapse:collapse;font-size:13px}
-th,td{padding:8px;border-bottom:1px solid #e2e8f0;text-align:left}
-th{background:#f1f5f9}
+:root {
+  --bg: #f4f7fb;
+  --ink: #0f172a;
+  --muted: #64748b;
+  --brand: #2563eb;
+  --brand-dark: #1e3a8a;
+  --accent: #0d9488;
+  --card: #ffffff;
+  --line: #e2e8f0;
+  --soft: #f8fafc;
+  --danger: #dc2626;
+  --radius: 16px;
+  --shadow: 0 12px 32px rgba(15, 23, 42, 0.08);
+}
+
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  background: radial-gradient(circle at top left, #e0ecff 0, transparent 40%), var(--bg);
+  color: var(--ink);
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+a { color: var(--brand); text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+.topbar {
+  background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 100%);
+  color: #fff;
+  padding: 14px 24px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.15);
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: #fff;
+  font-weight: 800;
+  font-size: 20px;
+  letter-spacing: -0.02em;
+}
+.brand:hover { text-decoration: none; opacity: 0.95; }
+.brand-mark {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, #38bdf8, #2dd4bf);
+  color: #082f49;
+  display: grid;
+  place-items: center;
+  font-weight: 900;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.35);
+}
+.userbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; font-size: 14px; }
+.userbar .company { font-weight: 600; color: #e2e8f0; }
+.userbar span:not(.chip):not(.company) { color: #e2e8f0; }
+.chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  color: #e0f2fe;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+.topbar a:not(.brand) { color: #bfdbfe; font-weight: 600; }
+.topbar button { background: #ef4444; color: #fff; border: none; padding: 8px 14px; border-radius: 10px; cursor: pointer; font-weight: 600; }
+
+main { max-width: 1060px; margin: 0 auto; padding: 28px 18px 60px; }
+.card {
+  background: var(--card);
+  padding: 24px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+  margin-bottom: 18px;
+}
+h1, h2, h3 { letter-spacing: -0.02em; }
+h2 { font-size: 22px; margin: 0 0 16px; }
+h3 { font-size: 16px; margin: 20px 0 10px; }
+
+label { display: block; font-size: 14px; font-weight: 600; color: #334155; margin-bottom: 12px; }
+input, textarea, select {
+  width: 100%;
+  padding: 11px 13px;
+  border: 1.5px solid #cbd5e1;
+  border-radius: 10px;
+  font-size: 14px;
+  margin-top: 6px;
+  background: #fff;
+  color: var(--ink);
+  font-family: inherit;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+input:focus, textarea:focus, select:focus {
+  outline: none;
+  border-color: var(--brand);
+  box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.12);
+}
+textarea { min-height: 84px; resize: vertical; }
+button {
+  font-family: inherit;
+  background: linear-gradient(135deg, #2563eb, #1d4ed8);
+  color: #fff;
+  border: none;
+  padding: 10px 18px;
+  border-radius: 10px;
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 600;
+  margin-right: 8px;
+  margin-top: 4px;
+  transition: transform 0.08s, box-shadow 0.15s, opacity 0.15s;
+  box-shadow: 0 4px 12px rgba(37, 99, 235, 0.25);
+}
+button:hover { box-shadow: 0 6px 18px rgba(37, 99, 235, 0.35); transform: translateY(-1px); }
+button:active { transform: translateY(0); }
+button:disabled { opacity: 0.5; cursor: not-allowed; box-shadow: none; }
+button:focus-visible { outline: 3px solid #93c5fd; outline-offset: 2px; }
+
+.tabs { display: flex; gap: 4px; margin-bottom: 16px; flex-wrap: wrap; }
+.tab {
+  background: #e2e8f0;
+  color: #475569;
+  border: none;
+  padding: 10px 18px;
+  border-radius: 10px;
+  cursor: pointer;
+  font-weight: 600;
+  margin-right: 0;
+  box-shadow: none;
+}
+.tab.active { background: var(--brand); color: #fff; }
+
+.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.item-row { display: grid; grid-template-columns: 1fr 110px 90px auto; gap: 8px; margin-bottom: 8px; align-items: center; }
+.item-row input, .item-row select { margin-top: 0; }
+.row { display: flex; justify-content: space-between; align-items: center; padding: 12px 0; border-bottom: 1px solid var(--line); gap: 12px; flex-wrap: wrap; }
+.muted { color: var(--muted); font-size: 13px; }
+.err { color: var(--danger); }
+
+table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 10px; border-radius: 10px; overflow: hidden; }
+th, td { padding: 10px 8px; border-bottom: 1px solid var(--line); text-align: left; }
+th { background: var(--soft); font-size: 12px; text-transform: uppercase; letter-spacing: 0.03em; color: #475569; }
+tr:last-child td { border-bottom: none; }
+
+.badge { display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 700; background: #e0f2fe; color: #075985; }
+.badge.pending { background: #fef3c7; color: #92400e; }
+.badge.quoted { background: #dbeafe; color: #1e40af; }
+.badge.expired { background: #fee2e2; color: #991b1b; }
+.badge.won { background: #dcfce7; color: #166534; }
+.badge.lost { background: #f1f5f9; color: #475569; }
+
+a.btn { display: inline-block; background: var(--brand); color: #fff; text-decoration: none; padding: 7px 13px; border-radius: 9px; font-size: 13px; font-weight: 600; }
+a.btn:hover { background: #1d4ed8; text-decoration: none; }
+
+.checkbox { display: flex; align-items: center; gap: 8px; font-weight: 500; }
+.checkbox input { width: auto; margin: 0; }
+hr { border: none; border-top: 1px solid var(--line); margin: 18px 0; }
+
+#auth-view { max-width: 460px; margin: 32px auto; }
+#auth-view h2 { text-align: center; }
+#auth-view .tabs { justify-content: center; }
+#auth-view button[type="submit"] { width: 100%; margin-top: 8px; }
+
+@media (max-width: 640px) {
+  main { padding: 20px 12px 48px; }
+  .card { padding: 18px; }
+  .grid-2 { grid-template-columns: 1fr; }
+  .item-row { grid-template-columns: 1fr 1fr auto; }
+  .item-row .i-name { grid-column: 1 / -1; }
+  .item-row .i-qty { grid-column: 1; }
+  .item-row .i-unit { grid-column: 2; }
+  .item-row button { grid-column: 3; margin: 0; }
+  h2 { font-size: 20px; }
+  .topbar { padding: 12px 16px; }
+  .userbar { font-size: 13px; }
+  table { font-size: 12px; }
+}
+
+
 </style>
 </head>
 <body>
-<header>
-  <h1>TeklifMotoru</h1>
-  <div id="userbar"></div>
+<header class="topbar">
+  <a class="brand" href="/"><span class="brand-mark">T</span><span>TeklifMotoru</span></a>
+  <div id="userbar" class="userbar"></div>
 </header>
 <main>
 <section id="auth-view" class="card">
-<h2>Giriş / Kayıt</h2>
+<h2>KOBİ Girişi</h2><p class="muted" style="text-align:center;margin-top:-8px;">Teklif taleplerinizi yönetin, tedarikçilerden teklif toplayın.</p>
 <div class="tabs">
 <button class="tab active" data-tab="login">Giriş</button>
 <button class="tab" data-tab="register">Kayıt Ol</button>
@@ -630,11 +1203,11 @@ document.querySelectorAll(".tab[data-tab]").forEach(btn=>{btn.onclick=()=>{docum
 document.getElementById("company-row").style.display="none";
 document.getElementById("auth-form").onsubmit=async(e)=>{e.preventDefault();const email=document.getElementById("email").value;const password=document.getElementById("password").value;try{let data;if(currentView==="register"){const company_name=document.getElementById("company_name").value;data=await api("/auth/register",{method:"POST",body:JSON.stringify({email,password,company_name})})}else{data=await api("/auth/login",{method:"POST",body:JSON.stringify({email,password})})}token=data.token;localStorage.setItem("token",token);localStorage.setItem("sme",JSON.stringify(data.sme));showApp()}catch(err){alert(err.message)}};
 function logout(){token=null;localStorage.clear();document.getElementById("auth-view").hidden=false;document.getElementById("app-view").hidden=true;document.getElementById("userbar").innerHTML=""}
-function showApp(){document.getElementById("auth-view").hidden=true;document.getElementById("app-view").hidden=false;const sme=JSON.parse(localStorage.getItem("sme")||"{}");document.getElementById("userbar").innerHTML=`<a href="/tedarikci">Tedarikçi Paneli</a> <span>${sme.company_name||""}</span> <button onclick="logout()">Çıkış</button>`;loadRfqs();loadSuppliers()}
+function showApp(){document.getElementById("auth-view").hidden=true;document.getElementById("app-view").hidden=false;const sme=JSON.parse(localStorage.getItem("sme")||"{}");document.getElementById("userbar").innerHTML=`<span class="chip">KOBİ Paneli</span><span class="company">${sme.company_name||""}</span><button onclick="logout()">Çıkış</button>`;loadRfqs();loadSuppliers()}
 document.querySelectorAll(".tab[data-view]").forEach(btn=>{btn.onclick=()=>{document.querySelectorAll(".tab[data-view]").forEach(b=>b.classList.remove("active"));btn.classList.add("active");const v=btn.dataset.view;document.getElementById("rfqs-view").hidden=v!=="rfqs";document.getElementById("suppliers-view").hidden=v!=="suppliers"}});
 function addItemRow(){const wrap=document.getElementById("items");const row=h("div",{class:"item-row"},h("input",{placeholder:"Ürün adı",class:"i-name"}),h("input",{type:"number",placeholder:"Miktar",class:"i-qty",step:"0.01"}),h("input",{placeholder:"Birim",class:"i-unit",value:"adet"}),h("button",{type:"button",onclick:()=>row.remove()},"×"));wrap.appendChild(row)}
 document.getElementById("add-item").onclick=addItemRow;addItemRow();
-document.getElementById("rfq-form").onsubmit=async(e)=>{e.preventDefault();const items=[...document.querySelectorAll(".item-row")].map(r=>({product_name:r.querySelector(".i-name").value,quantity:parseFloat(r.querySelector(".i-qty").value),unit:r.querySelector(".i-unit").value||"adet"})).filter(i=>i.product_name&&i.quantity>0);const body={title:document.getElementById("rfq_title").value,description:document.getElementById("rfq_desc").value||null,deadline:document.getElementById("rfq_deadline").value?new Date(document.getElementById("rfq_deadline").value).toISOString():null,weight_price:parseFloat(document.getElementById("w_price").value),weight_payment:parseFloat(document.getElementById("w_payment").value),weight_delivery:parseFloat(document.getElementById("w_delivery").value),weight_shipping:parseFloat(document.getElementById("w_shipping").value),items};try{await api("/rfqs",{method:"POST",body:JSON.stringify(body)});e.target.reset();document.getElementById("items").innerHTML="";addItemRow();loadRfqs()}catch(err){alert(err.message)}};
+document.getElementById("rfq-form").onsubmit=async(e)=>{e.preventDefault();const items=[...document.querySelectorAll(".item-row")].map(r=>({product_name:r.querySelector(".i-name").value,quantity:parseFloat(r.querySelector(".i-qty").value),unit:r.querySelector(".i-unit").value||"adet"})).filter(i=>i.product_name&&i.quantity>0);if(!items.length){alert("En az bir ürün adı ve geçerli miktar girin.");return}const body={title:document.getElementById("rfq_title").value,description:document.getElementById("rfq_desc").value||null,deadline:document.getElementById("rfq_deadline").value?new Date(document.getElementById("rfq_deadline").value).toISOString():null,weight_price:parseFloat(document.getElementById("w_price").value),weight_payment:parseFloat(document.getElementById("w_payment").value),weight_delivery:parseFloat(document.getElementById("w_delivery").value),weight_shipping:parseFloat(document.getElementById("w_shipping").value),items};try{await api("/rfqs",{method:"POST",body:JSON.stringify(body)});e.target.reset();document.getElementById("items").innerHTML="";addItemRow();loadRfqs()}catch(err){alert(err.message)}};
 async function loadRfqs(){const list=document.getElementById("rfq-list");try{const rfqs=await api("/rfqs");if(!rfqs.length){list.innerHTML="<p>Henüz talep yok.</p>";return}list.innerHTML="";rfqs.forEach(r=>{const row=h("div",{class:"row"},h("strong",{},r.title),h("span",{},` — ${r.items.length} kalem · ${r.quote_count} teklif · ${r.status}`),h("button",{onclick:()=>openRfq(r.id)},"Detay"));list.appendChild(row)})}catch(err){list.innerHTML=`<p class="err">${err.message}</p>`}}
 async function openRfq(id) {
   currentRfq = await api(`/rfqs/${id}`);
@@ -724,44 +1297,233 @@ async function openRfq(id) {
     table.appendChild(tbody);
     detail.appendChild(table);
   }
+  loadRfqs();
 }
 document.getElementById("supplier-form").onsubmit=async(e)=>{e.preventDefault();try{await api("/suppliers",{method:"POST",body:JSON.stringify({name:document.getElementById("sup_name").value,email:document.getElementById("sup_email").value||null,phone:document.getElementById("sup_phone").value||null})});e.target.reset();loadSuppliers()}catch(err){alert(err.message)}};
 async function loadSuppliers(){const list=document.getElementById("supplier-list");try{const sups=await api("/suppliers");list.innerHTML=sups.length?sups.map(s=>`<div class="row"><strong>${s.name}</strong><span>${s.email||""} ${s.phone||""}</span></div>`).join(""):"<p>Henüz tedarikçi yok.</p>"}catch(err){list.innerHTML=`<p class="err">${err.message}</p>`}}
 if(token){try{showApp()}catch{logout()}}
 </script>
+<script>
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", function () {
+    navigator.serviceWorker.register("/sw.js").catch(function () {});
+  });
+}
+</script>
 </body>
 </html>"""
 
-SUPPLIER_HTML = """<!DOCTYPE html>
+SUPPLIER_HTML = r"""<!DOCTYPE html>
 <html lang="tr">
 <head>
 <meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<meta name="theme-color" content="#1e3a8a"/>
+<meta name="description" content="Tedarikçi teklif formu: üye olmadan fiyat teklifi gönderin."/>
+<link rel="manifest" href="/manifest.json"/>
+<link rel="apple-touch-icon" href="/icon-192.png"/>
 <title>Teklif Ver — TeklifMotoru</title>
 <style>
-*{box-sizing:border-box}
-body{font-family:-apple-system,"Segoe UI",Roboto,sans-serif;background:#f5f7fa;color:#1a202c;margin:0;line-height:1.5}
-header{background:#1e293b;color:#fff;padding:14px 24px;display:flex;justify-content:space-between;align-items:center}
-header h1{margin:0;font-size:20px}
-header a{color:#93c5fd;font-size:14px;text-decoration:none}
-main{max-width:700px;margin:24px auto;padding:0 16px}
-.card{background:#fff;padding:20px;border-radius:12px;box-shadow:0 1px 3px rgba(0,0,0,.08);margin-bottom:16px}
-h2{margin-top:0;font-size:18px}
-h3{font-size:15px;margin:16px 0 8px}
-label{display:block;margin-bottom:10px;font-size:14px}
-input,textarea{width:100%;padding:8px 10px;border:1px solid #cbd5e1;border-radius:6px;font-size:14px;margin-top:4px}
-textarea{min-height:60px;resize:vertical}
-button{background:#2563eb;color:#fff;border:none;padding:10px 18px;border-radius:6px;cursor:pointer;font-size:14px}
-button:hover{background:#1d4ed8}
-.item-row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid #e2e8f0}
-.item-row input{width:140px;margin:0}
-.muted{color:#64748b;font-size:13px}
-.checkbox{display:flex;align-items:center;gap:6px}
-.checkbox input{width:auto;margin:0}
-hr{border:none;border-top:1px solid #e2e8f0;margin:16px 0}
+:root {
+  --bg: #f4f7fb;
+  --ink: #0f172a;
+  --muted: #64748b;
+  --brand: #2563eb;
+  --brand-dark: #1e3a8a;
+  --accent: #0d9488;
+  --card: #ffffff;
+  --line: #e2e8f0;
+  --soft: #f8fafc;
+  --danger: #dc2626;
+  --radius: 16px;
+  --shadow: 0 12px 32px rgba(15, 23, 42, 0.08);
+}
+
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  background: radial-gradient(circle at top left, #e0ecff 0, transparent 40%), var(--bg);
+  color: var(--ink);
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+a { color: var(--brand); text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+.topbar {
+  background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 100%);
+  color: #fff;
+  padding: 14px 24px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.15);
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: #fff;
+  font-weight: 800;
+  font-size: 20px;
+  letter-spacing: -0.02em;
+}
+.brand:hover { text-decoration: none; opacity: 0.95; }
+.brand-mark {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, #38bdf8, #2dd4bf);
+  color: #082f49;
+  display: grid;
+  place-items: center;
+  font-weight: 900;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.35);
+}
+.userbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; font-size: 14px; }
+.userbar .company { font-weight: 600; color: #e2e8f0; }
+.userbar span:not(.chip):not(.company) { color: #e2e8f0; }
+.chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  color: #e0f2fe;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+.topbar a:not(.brand) { color: #bfdbfe; font-weight: 600; }
+.topbar button { background: #ef4444; color: #fff; border: none; padding: 8px 14px; border-radius: 10px; cursor: pointer; font-weight: 600; }
+
+main { max-width: 1060px; margin: 0 auto; padding: 28px 18px 60px; }
+.card {
+  background: var(--card);
+  padding: 24px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+  margin-bottom: 18px;
+}
+h1, h2, h3 { letter-spacing: -0.02em; }
+h2 { font-size: 22px; margin: 0 0 16px; }
+h3 { font-size: 16px; margin: 20px 0 10px; }
+
+label { display: block; font-size: 14px; font-weight: 600; color: #334155; margin-bottom: 12px; }
+input, textarea, select {
+  width: 100%;
+  padding: 11px 13px;
+  border: 1.5px solid #cbd5e1;
+  border-radius: 10px;
+  font-size: 14px;
+  margin-top: 6px;
+  background: #fff;
+  color: var(--ink);
+  font-family: inherit;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+input:focus, textarea:focus, select:focus {
+  outline: none;
+  border-color: var(--brand);
+  box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.12);
+}
+textarea { min-height: 84px; resize: vertical; }
+button {
+  font-family: inherit;
+  background: linear-gradient(135deg, #2563eb, #1d4ed8);
+  color: #fff;
+  border: none;
+  padding: 10px 18px;
+  border-radius: 10px;
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 600;
+  margin-right: 8px;
+  margin-top: 4px;
+  transition: transform 0.08s, box-shadow 0.15s, opacity 0.15s;
+  box-shadow: 0 4px 12px rgba(37, 99, 235, 0.25);
+}
+button:hover { box-shadow: 0 6px 18px rgba(37, 99, 235, 0.35); transform: translateY(-1px); }
+button:active { transform: translateY(0); }
+button:disabled { opacity: 0.5; cursor: not-allowed; box-shadow: none; }
+button:focus-visible { outline: 3px solid #93c5fd; outline-offset: 2px; }
+
+.tabs { display: flex; gap: 4px; margin-bottom: 16px; flex-wrap: wrap; }
+.tab {
+  background: #e2e8f0;
+  color: #475569;
+  border: none;
+  padding: 10px 18px;
+  border-radius: 10px;
+  cursor: pointer;
+  font-weight: 600;
+  margin-right: 0;
+  box-shadow: none;
+}
+.tab.active { background: var(--brand); color: #fff; }
+
+.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.item-row { display: grid; grid-template-columns: 1fr 110px 90px auto; gap: 8px; margin-bottom: 8px; align-items: center; }
+.item-row input, .item-row select { margin-top: 0; }
+.row { display: flex; justify-content: space-between; align-items: center; padding: 12px 0; border-bottom: 1px solid var(--line); gap: 12px; flex-wrap: wrap; }
+.muted { color: var(--muted); font-size: 13px; }
+.err { color: var(--danger); }
+
+table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 10px; border-radius: 10px; overflow: hidden; }
+th, td { padding: 10px 8px; border-bottom: 1px solid var(--line); text-align: left; }
+th { background: var(--soft); font-size: 12px; text-transform: uppercase; letter-spacing: 0.03em; color: #475569; }
+tr:last-child td { border-bottom: none; }
+
+.badge { display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 700; background: #e0f2fe; color: #075985; }
+.badge.pending { background: #fef3c7; color: #92400e; }
+.badge.quoted { background: #dbeafe; color: #1e40af; }
+.badge.expired { background: #fee2e2; color: #991b1b; }
+.badge.won { background: #dcfce7; color: #166534; }
+.badge.lost { background: #f1f5f9; color: #475569; }
+
+a.btn { display: inline-block; background: var(--brand); color: #fff; text-decoration: none; padding: 7px 13px; border-radius: 9px; font-size: 13px; font-weight: 600; }
+a.btn:hover { background: #1d4ed8; text-decoration: none; }
+
+.checkbox { display: flex; align-items: center; gap: 8px; font-weight: 500; }
+.checkbox input { width: auto; margin: 0; }
+hr { border: none; border-top: 1px solid var(--line); margin: 18px 0; }
+
+#auth-view { max-width: 460px; margin: 32px auto; }
+#auth-view h2 { text-align: center; }
+#auth-view .tabs { justify-content: center; }
+#auth-view button[type="submit"] { width: 100%; margin-top: 8px; }
+
+@media (max-width: 640px) {
+  main { padding: 20px 12px 48px; }
+  .card { padding: 18px; }
+  .grid-2 { grid-template-columns: 1fr; }
+  .item-row { grid-template-columns: 1fr 1fr auto; }
+  .item-row .i-name { grid-column: 1 / -1; }
+  .item-row .i-qty { grid-column: 1; }
+  .item-row .i-unit { grid-column: 2; }
+  .item-row button { grid-column: 3; margin: 0; }
+  h2 { font-size: 20px; }
+  .topbar { padding: 12px 16px; }
+  .userbar { font-size: 13px; }
+  table { font-size: 12px; }
+}
+
+main { max-width: 760px; }
+.item-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+.item-row input { width: 160px; margin: 0; }
+@media (max-width: 640px) { .item-row { flex-direction: column; align-items: stretch; } .item-row input { width: 100%; } }
 </style>
 </head>
 <body>
-<header><h1>TeklifMotoru</h1><a href="/tedarikci">Tedarikçi Paneli</a></header>
+<header class="topbar">
+  <a class="brand" href="/"><span class="brand-mark">T</span><span>TeklifMotoru</span></a>
+  <div class="userbar"><a href="/tedarikci">Tedarikçi Paneli</a></div>
+</header>
 <main>
 <div class="card" id="loading">Yükleniyor…</div>
 <div class="card" id="error" hidden></div>
@@ -790,52 +1552,229 @@ const token=location.pathname.split("/").pop();
 async function api(path,opts={}){const res=await fetch("/api"+path,{...opts,headers:{"Content-Type":"application/json",...(opts.headers||{})}});const text=await res.text();let data;try{data=JSON.parse(text)}catch{data={detail:text}}if(!res.ok)throw new Error(Array.isArray(data.detail)?data.detail.map(x=>x.msg||JSON.stringify(x)).join("; "):(data.detail||"İstek başarısız"));return data}
 (async()=>{try{const info=await api(`/public/magic/${token}`);document.getElementById("loading").hidden=true;if(info.used){const err=document.getElementById("error");err.hidden=false;err.innerHTML="<h2>Bu link daha önce kullanılmış</h2>";return}document.getElementById("form-view").hidden=false;document.getElementById("title").textContent=info.rfq.title;document.getElementById("desc").textContent=info.rfq.description||"";if(info.rfq.deadline){const dt=new Date(info.rfq.deadline);document.getElementById("deadline").textContent="Son teklif tarihi: "+dt.toLocaleString("tr-TR")}const rowsWrap=document.getElementById("item-rows");info.rfq.items.forEach(it=>{const row=document.createElement("div");row.className="item-row";row.dataset.itemId=it.id;row.innerHTML=`<span>${it.product_name} — ${it.quantity} ${it.unit}</span> <input type="number" step="0.01" placeholder="Birim fiyat (TL)" class="price-input" required/>`;rowsWrap.appendChild(row)});document.getElementById("quote-form").onsubmit=async(e)=>{e.preventDefault();const items=[...document.querySelectorAll("#item-rows .item-row")].map(r=>({rfq_item_id:parseInt(r.dataset.itemId),unit_price:parseFloat(r.querySelector(".price-input").value)}));const body={delivery_days:parseInt(document.getElementById("delivery_days").value),payment_terms_days:parseInt(document.getElementById("payment_terms_days").value),shipping_included:document.getElementById("shipping_included").checked,notes:document.getElementById("notes").value||null,items};try{await api(`/public/magic/${token}/quote`,{method:"POST",body:JSON.stringify(body)});document.getElementById("form-view").hidden=true;document.getElementById("success").hidden=false}catch(err){alert(err.message)}}}catch(err){document.getElementById("loading").hidden=true;const errEl=document.getElementById("error");errEl.hidden=false;errEl.innerHTML=`<h2>Hata</h2><p>${err.message}</p>`}})();
 </script>
+<script>
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", function () {
+    navigator.serviceWorker.register("/sw.js").catch(function () {});
+  });
+}
+</script>
 </body>
 </html>"""
 
-SUPPLIER_PORTAL_HTML = """<!DOCTYPE html>
+SUPPLIER_PORTAL_HTML = r"""<!DOCTYPE html>
 <html lang="tr">
 <head>
 <meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<meta name="theme-color" content="#1e3a8a"/>
+<meta name="description" content="Tedarikçi paneli: gelen teklif taleplerini ve verdiğiniz teklifleri takip edin."/>
+<link rel="manifest" href="/manifest.json"/>
+<link rel="apple-touch-icon" href="/icon-192.png"/>
 <title>Tedarikçi Paneli — TeklifMotoru</title>
 <style>
-*{box-sizing:border-box}
-body{font-family:-apple-system,"Segoe UI",Roboto,sans-serif;background:#f5f7fa;color:#1a202c;margin:0;line-height:1.5}
-header{background:#1e293b;color:#fff;padding:14px 24px;display:flex;justify-content:space-between;align-items:center}
-header h1{margin:0;font-size:20px}
-header button{background:#ef4444;color:#fff;border:none;padding:6px 14px;border-radius:6px;cursor:pointer}
-main{max-width:900px;margin:24px auto;padding:0 16px}
-.card{background:#fff;padding:20px;border-radius:12px;box-shadow:0 1px 3px rgba(0,0,0,.08);margin-bottom:16px}
-h2{margin-top:0;font-size:18px}
-h3{font-size:15px;margin:16px 0 8px}
-label{display:block;margin-bottom:10px;font-size:14px}
-input{width:100%;padding:8px 10px;border:1px solid #cbd5e1;border-radius:6px;font-size:14px;margin-top:4px}
-button{background:#2563eb;color:#fff;border:none;padding:8px 16px;border-radius:6px;cursor:pointer;font-size:14px;margin-right:8px}
-button:hover{background:#1d4ed8}
-.tabs{display:flex;gap:4px;margin-bottom:12px}
-.tab{background:#e2e8f0;color:#475569;border:none;padding:8px 16px;border-radius:6px 6px 0 0;cursor:pointer;margin-right:0}
-.tab.active{background:#2563eb;color:#fff}
-.row{display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid #e2e8f0;gap:10px}
-.badge{padding:2px 8px;border-radius:99px;font-size:12px;font-weight:bold}
-.badge.pending{background:#fef3c7;color:#92400e}
-.badge.quoted{background:#dbeafe;color:#1e40af}
-.badge.expired{background:#fee2e2;color:#991b1b}
-.badge.won{background:#dcfce7;color:#166534}
-.badge.lost{background:#f1f5f9;color:#475569}
-a.btn{display:inline-block;background:#2563eb;color:#fff;text-decoration:none;padding:6px 12px;border-radius:6px;font-size:13px}
-a.btn:hover{background:#1d4ed8}
-table{width:100%;border-collapse:collapse;font-size:13px;margin-top:10px}
-th,td{padding:8px;border-bottom:1px solid #e2e8f0;text-align:left}
-th{background:#f1f5f9}
-.muted{color:#64748b;font-size:13px}
+:root {
+  --bg: #f4f7fb;
+  --ink: #0f172a;
+  --muted: #64748b;
+  --brand: #2563eb;
+  --brand-dark: #1e3a8a;
+  --accent: #0d9488;
+  --card: #ffffff;
+  --line: #e2e8f0;
+  --soft: #f8fafc;
+  --danger: #dc2626;
+  --radius: 16px;
+  --shadow: 0 12px 32px rgba(15, 23, 42, 0.08);
+}
+
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  background: radial-gradient(circle at top left, #e0ecff 0, transparent 40%), var(--bg);
+  color: var(--ink);
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+a { color: var(--brand); text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+.topbar {
+  background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 100%);
+  color: #fff;
+  padding: 14px 24px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.15);
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: #fff;
+  font-weight: 800;
+  font-size: 20px;
+  letter-spacing: -0.02em;
+}
+.brand:hover { text-decoration: none; opacity: 0.95; }
+.brand-mark {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, #38bdf8, #2dd4bf);
+  color: #082f49;
+  display: grid;
+  place-items: center;
+  font-weight: 900;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.35);
+}
+.userbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; font-size: 14px; }
+.userbar .company { font-weight: 600; color: #e2e8f0; }
+.userbar span:not(.chip):not(.company) { color: #e2e8f0; }
+.chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  color: #e0f2fe;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+.topbar a:not(.brand) { color: #bfdbfe; font-weight: 600; }
+.topbar button { background: #ef4444; color: #fff; border: none; padding: 8px 14px; border-radius: 10px; cursor: pointer; font-weight: 600; }
+
+main { max-width: 1060px; margin: 0 auto; padding: 28px 18px 60px; }
+.card {
+  background: var(--card);
+  padding: 24px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+  margin-bottom: 18px;
+}
+h1, h2, h3 { letter-spacing: -0.02em; }
+h2 { font-size: 22px; margin: 0 0 16px; }
+h3 { font-size: 16px; margin: 20px 0 10px; }
+
+label { display: block; font-size: 14px; font-weight: 600; color: #334155; margin-bottom: 12px; }
+input, textarea, select {
+  width: 100%;
+  padding: 11px 13px;
+  border: 1.5px solid #cbd5e1;
+  border-radius: 10px;
+  font-size: 14px;
+  margin-top: 6px;
+  background: #fff;
+  color: var(--ink);
+  font-family: inherit;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+input:focus, textarea:focus, select:focus {
+  outline: none;
+  border-color: var(--brand);
+  box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.12);
+}
+textarea { min-height: 84px; resize: vertical; }
+button {
+  font-family: inherit;
+  background: linear-gradient(135deg, #2563eb, #1d4ed8);
+  color: #fff;
+  border: none;
+  padding: 10px 18px;
+  border-radius: 10px;
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 600;
+  margin-right: 8px;
+  margin-top: 4px;
+  transition: transform 0.08s, box-shadow 0.15s, opacity 0.15s;
+  box-shadow: 0 4px 12px rgba(37, 99, 235, 0.25);
+}
+button:hover { box-shadow: 0 6px 18px rgba(37, 99, 235, 0.35); transform: translateY(-1px); }
+button:active { transform: translateY(0); }
+button:disabled { opacity: 0.5; cursor: not-allowed; box-shadow: none; }
+button:focus-visible { outline: 3px solid #93c5fd; outline-offset: 2px; }
+
+.tabs { display: flex; gap: 4px; margin-bottom: 16px; flex-wrap: wrap; }
+.tab {
+  background: #e2e8f0;
+  color: #475569;
+  border: none;
+  padding: 10px 18px;
+  border-radius: 10px;
+  cursor: pointer;
+  font-weight: 600;
+  margin-right: 0;
+  box-shadow: none;
+}
+.tab.active { background: var(--brand); color: #fff; }
+
+.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.item-row { display: grid; grid-template-columns: 1fr 110px 90px auto; gap: 8px; margin-bottom: 8px; align-items: center; }
+.item-row input, .item-row select { margin-top: 0; }
+.row { display: flex; justify-content: space-between; align-items: center; padding: 12px 0; border-bottom: 1px solid var(--line); gap: 12px; flex-wrap: wrap; }
+.muted { color: var(--muted); font-size: 13px; }
+.err { color: var(--danger); }
+
+table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 10px; border-radius: 10px; overflow: hidden; }
+th, td { padding: 10px 8px; border-bottom: 1px solid var(--line); text-align: left; }
+th { background: var(--soft); font-size: 12px; text-transform: uppercase; letter-spacing: 0.03em; color: #475569; }
+tr:last-child td { border-bottom: none; }
+
+.badge { display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 700; background: #e0f2fe; color: #075985; }
+.badge.pending { background: #fef3c7; color: #92400e; }
+.badge.quoted { background: #dbeafe; color: #1e40af; }
+.badge.expired { background: #fee2e2; color: #991b1b; }
+.badge.won { background: #dcfce7; color: #166534; }
+.badge.lost { background: #f1f5f9; color: #475569; }
+
+a.btn { display: inline-block; background: var(--brand); color: #fff; text-decoration: none; padding: 7px 13px; border-radius: 9px; font-size: 13px; font-weight: 600; }
+a.btn:hover { background: #1d4ed8; text-decoration: none; }
+
+.checkbox { display: flex; align-items: center; gap: 8px; font-weight: 500; }
+.checkbox input { width: auto; margin: 0; }
+hr { border: none; border-top: 1px solid var(--line); margin: 18px 0; }
+
+#auth-view { max-width: 460px; margin: 32px auto; }
+#auth-view h2 { text-align: center; }
+#auth-view .tabs { justify-content: center; }
+#auth-view button[type="submit"] { width: 100%; margin-top: 8px; }
+
+@media (max-width: 640px) {
+  main { padding: 20px 12px 48px; }
+  .card { padding: 18px; }
+  .grid-2 { grid-template-columns: 1fr; }
+  .item-row { grid-template-columns: 1fr 1fr auto; }
+  .item-row .i-name { grid-column: 1 / -1; }
+  .item-row .i-qty { grid-column: 1; }
+  .item-row .i-unit { grid-column: 2; }
+  .item-row button { grid-column: 3; margin: 0; }
+  h2 { font-size: 20px; }
+  .topbar { padding: 12px 16px; }
+  .userbar { font-size: 13px; }
+  table { font-size: 12px; }
+}
+
+main { max-width: 960px; }
 </style>
 </head>
 <body>
-<header><h1>Tedarikçi Paneli</h1><div id="userbar"></div></header>
+<header class="topbar">
+  <a class="brand" href="/"><span class="brand-mark">T</span><span>TeklifMotoru</span></a>
+  <div id="userbar" class="userbar"></div>
+</header>
 <main>
 <section id="auth-view" class="card">
 <h2>Tedarikçi Girişi</h2>
 <p class="muted">Bir KOBİ sizi listesine eklediyse, e-posta adresinizle şifre belirleyip giriş yapabilirsiniz.</p>
+<p class="muted">KOBİ misiniz? <a href="/kobi">KOBİ paneline gidin</a></p>
 <div class="tabs">
 <button class="tab active" data-tab="login">Giriş Yap</button>
 <button class="tab" data-tab="register">İlk Kez Şifre Belirle</button>
@@ -871,10 +1810,59 @@ const ql=document.getElementById("quotes-list");
 if(!data.my_quotes.length){ql.innerHTML='<p class="muted">Henüz teklif vermediniz.</p>'}else{let html='<table><thead><tr><th>Talep</th><th>KOBİ</th><th>Toplam</th><th>Vade</th><th>Teslim</th><th>Durum</th></tr></thead><tbody>';data.my_quotes.forEach(q=>{const st={pending:"Değerlendiriliyor",won:"Kazandınız 🎉",lost:"Kazanılmadı"}[q.status];html+=`<tr><td>${q.rfq_title}</td><td>${q.sme_name}</td><td>${q.total.toLocaleString("tr-TR")} TL</td><td>${q.payment_terms_days} gün</td><td>${q.delivery_days} gün</td><td><span class="badge ${q.status}">${st}</span></td></tr>`});html+='</tbody></table>';ql.innerHTML=html}}
 if(token){loadPanel().catch(()=>{localStorage.removeItem("sup_token");location.reload()})}
 </script>
+<script>
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", function () {
+    navigator.serviceWorker.register("/sw.js").catch(function () {});
+  });
+}
+</script>
 </body>
 </html>"""
 
+ICON_192_B64 = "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"
+ICON_512_B64 = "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"
+
+SW_JS = r"""const CACHE = 'teklifmotoru-v1';
+self.addEventListener('install', (event) => { self.skipWaiting(); });
+self.addEventListener('activate', (event) => { event.waitUntil(self.clients.claim()); });
+self.addEventListener('fetch', (event) => {
+  const req = event.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin || url.pathname.startsWith('/api/')) return;
+  event.respondWith(
+    fetch(req).then((res) => {
+      if (res && res.ok) {
+        const copy = res.clone();
+        caches.open(CACHE).then((c) => c.put(req, copy)).catch(() => {});
+      }
+      return res;
+    }).catch(() => caches.match(req).then((hit) => hit || new Response('Çevrimdışısınız.', { status: 503, headers: { 'Content-Type': 'text/plain; charset=utf-8' } })))
+  );
+});"""
+
+MANIFEST = {
+    "name": "TeklifMotoru — KOBİ Teklif Yönetimi",
+    "short_name": "TeklifMotoru",
+    "description": "KOBİ'ler için tedarikçi teklif yönetimi ve karşılaştırma paneli.",
+    "start_url": "/",
+    "scope": "/",
+    "display": "standalone",
+    "background_color": "#f4f7fb",
+    "theme_color": "#1e3a8a",
+    "lang": "tr",
+    "icons": [
+        {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+        {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
+    ],
+}
+
 @app.get("/", response_class=HTMLResponse)
+def landing():
+    return LANDING_HTML
+
+@app.get("/kobi", response_class=HTMLResponse)
 def index():
     return INDEX_HTML
 
@@ -885,6 +1873,22 @@ def supplier_form(token: str):
 @app.get("/tedarikci", response_class=HTMLResponse)
 def supplier_portal():
     return SUPPLIER_PORTAL_HTML
+
+@app.get("/manifest.json")
+def manifest():
+    return MANIFEST
+
+@app.get("/sw.js")
+def service_worker():
+    return Response(content=SW_JS, media_type="application/javascript")
+
+@app.get("/icon-192.png")
+def icon_192():
+    return Response(content=base64.b64decode(ICON_192_B64), media_type="image/png")
+
+@app.get("/icon-512.png")
+def icon_512():
+    return Response(content=base64.b64decode(ICON_512_B64), media_type="image/png")
 
 if __name__ == "__main__":
     import uvicorn
