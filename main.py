@@ -26,6 +26,7 @@ engine = create_engine(DATABASE_URL,
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 Base = declarative_base()
 
+# ---------- MODELS ----------
 class Sme(Base):
     __tablename__ = "sme"
     id = Column(Integer, primary_key=True)
@@ -43,6 +44,7 @@ class Supplier(Base):
     name = Column(String, nullable=False)
     email = Column(String)
     phone = Column(String)
+    password_hash = Column(String, nullable=True)  # Tedarikçi paneli şifresi
     created_at = Column(DateTime, default=utcnow)
     sme = relationship("Sme", back_populates="suppliers")
 
@@ -117,6 +119,7 @@ class Award(Base):
 
 Base.metadata.create_all(bind=engine)
 
+# ---------- SCHEMAS ----------
 class SmeRegister(BaseModel):
     email: EmailStr
     password: str
@@ -163,6 +166,11 @@ class MagicLinkRequest(BaseModel):
 class AwardRequest(BaseModel):
     quote_id: int
 
+class SupplierAuth(BaseModel):
+    email: EmailStr
+    password: str
+
+# ---------- HELPERS ----------
 def get_db():
     db = SessionLocal()
     try:
@@ -174,7 +182,11 @@ def hash_password(pw: str) -> str:
     return hashlib.sha256((pw + SECRET_KEY).encode()).hexdigest()
 
 def create_token(sme_id: int) -> str:
-    payload = {"sub": str(sme_id), "exp": utcnow() + timedelta(minutes=ACCESS_TOKEN_MINUTES)}
+    payload = {"sub": str(sme_id), "role": "sme", "exp": utcnow() + timedelta(minutes=ACCESS_TOKEN_MINUTES)}
+    return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
+
+def create_supplier_token(email: str) -> str:
+    payload = {"sub": email, "role": "supplier", "exp": utcnow() + timedelta(minutes=ACCESS_TOKEN_MINUTES)}
     return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
 bearer = HTTPBearer(auto_error=False)
@@ -188,11 +200,26 @@ def get_current_sme(creds: HTTPAuthorizationCredentials = Depends(bearer),
         sme = db.query(Sme).filter(Sme.id == int(payload["sub"])).first()
     except jwt.ExpiredSignatureError:
         raise HTTPException(status_code=401, detail="Token süresi doldu")
-    except jwt.InvalidTokenError:
+    except Exception:
         raise HTTPException(status_code=401, detail="Geçersiz token")
     if not sme:
         raise HTTPException(status_code=401, detail="Kullanıcı bulunamadı")
     return sme
+
+def get_current_supplier_email(creds: HTTPAuthorizationCredentials = Depends(bearer)) -> str:
+    if not creds:
+        raise HTTPException(status_code=401, detail="Token gerekli")
+    try:
+        payload = jwt.decode(creds.credentials, SECRET_KEY, algorithms=[ALGORITHM])
+        if payload.get("role") != "supplier":
+            raise HTTPException(status_code=401, detail="Tedarikçi token'ı gerekli")
+        return payload["sub"]
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=401, detail="Token süresi doldu")
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=401, detail="Geçersiz token")
 
 def rfq_dict(rfq: Rfq, db: Session) -> dict:
     items = db.query(RfqItem).filter(RfqItem.rfq_id == rfq.id).all()
@@ -212,7 +239,8 @@ def rfq_dict(rfq: Rfq, db: Session) -> dict:
         "quote_count": quote_count,
     }
 
-app = FastAPI(title="TeklifMotoru API", version="0.1.0")
+# ---------- APP ----------
+app = FastAPI(title="TeklifMotoru API", version="0.2.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True,
                    allow_methods=["*"], allow_headers=["*"])
 
@@ -220,6 +248,7 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True,
 def health():
     return {"ok": True}
 
+# ---------- KOBİ AUTH ----------
 @app.post("/api/auth/register")
 def register(data: SmeRegister, db: Session = Depends(get_db)):
     if db.query(Sme).filter(Sme.email == data.email).first():
@@ -238,6 +267,7 @@ def login(data: SmeLogin, db: Session = Depends(get_db)):
     return {"token": create_token(sme.id),
             "sme": {"id": sme.id, "email": sme.email, "company_name": sme.company_name}}
 
+# ---------- SUPPLIERS (KOBİ tarafı) ----------
 @app.get("/api/suppliers")
 def list_suppliers(sme: Sme = Depends(get_current_sme), db: Session = Depends(get_db)):
     sups = db.query(Supplier).filter(Supplier.sme_id == sme.id).all()
@@ -250,6 +280,7 @@ def add_supplier(data: SupplierCreate, sme: Sme = Depends(get_current_sme),
     db.add(s); db.commit(); db.refresh(s)
     return {"id": s.id, "name": s.name, "email": s.email, "phone": s.phone}
 
+# ---------- RFQ (KOBİ tarafı) ----------
 @app.post("/api/rfqs")
 def create_rfq(data: RfqCreate, sme: Sme = Depends(get_current_sme),
                db: Session = Depends(get_db)):
@@ -287,11 +318,11 @@ def create_magic_links(rfq_id: int, data: MagicLinkRequest,
         sup = db.query(Supplier).filter(Supplier.id == sid, Supplier.sme_id == sme.id).first()
         if not sup:
             continue
-        token = secrets.token_urlsafe(32)
+        token = secrets.token_urlsafe(24)
         db.add(MagicLink(rfq_id=rfq.id, supplier_id=sup.id, token=token,
                          expires_at=utcnow() + timedelta(days=MAGIC_LINK_DAYS)))
         created.append({"supplier_id": sup.id, "supplier_name": sup.name,
-                        "token": token, "url": f"/teklif/{token}"})
+                        "supplier_email": sup.email, "token": token, "url": f"/teklif/{token}"})
     db.commit()
     return {"links": created}
 
@@ -372,6 +403,7 @@ def award_rfq(rfq_id: int, data: AwardRequest, sme: Sme = Depends(get_current_sm
     db.commit()
     return {"ok": True, "awarded_supplier": q.supplier.name, "quote_id": q.id}
 
+# ---------- PUBLIC / MAGIC LINK ----------
 @app.get("/api/public/magic/{token}")
 def public_magic(token: str, db: Session = Depends(get_db)):
     link = db.query(MagicLink).filter(MagicLink.token == token).first()
@@ -415,6 +447,78 @@ def submit_quote(token: str, data: QuoteInput, db: Session = Depends(get_db)):
     db.commit()
     return {"ok": True, "quote_id": q.id}
 
+# ---------- SUPPLIER PORTAL AUTH & PANEL ----------
+@app.post("/api/supplier/register")
+def supplier_register(data: SupplierAuth, db: Session = Depends(get_db)):
+    sups = db.query(Supplier).filter(Supplier.email == data.email).all()
+    if not sups:
+        raise HTTPException(status_code=404,
+                            detail="Bu e-posta ile kayıtlı tedarikçi bulunamadı. Önce bir KOBİ sizi listesine eklemeli.")
+    hp = hash_password(data.password)
+    for s in sups:
+        s.password_hash = hp
+    db.commit()
+    return {"token": create_supplier_token(data.email), "email": data.email, "name": sups[0].name}
+
+@app.post("/api/supplier/login")
+def supplier_login(data: SupplierAuth, db: Session = Depends(get_db)):
+    sups = db.query(Supplier).filter(Supplier.email == data.email).all()
+    if not sups:
+        raise HTTPException(status_code=401, detail="Bu e-posta ile tedarikçi kaydı yok")
+    hp = hash_password(data.password)
+    if not any(s.password_hash == hp for s in sups):
+        raise HTTPException(status_code=401, detail="Şifre hatalı")
+    return {"token": create_supplier_token(data.email), "email": data.email, "name": sups[0].name}
+
+@app.get("/api/supplier/panel")
+def supplier_panel(email: str = Depends(get_current_supplier_email),
+                   db: Session = Depends(get_db)):
+    sups = db.query(Supplier).filter(Supplier.email == email).all()
+    sup_ids = [s.id for s in sups]
+    if not sup_ids:
+        return {"name": email, "incoming": [], "my_quotes": []}
+
+    # Gelen talepler (MagicLink)
+    links = db.query(MagicLink).filter(MagicLink.supplier_id.in_(sup_ids)).order_by(MagicLink.created_at.desc()).all()
+    incoming = []
+    for l in links:
+        rfq = db.query(Rfq).filter(Rfq.id == l.rfq_id).first()
+        sme = db.query(Sme).filter(Sme.id == rfq.sme_id).first()
+        q = db.query(Quote).filter(Quote.rfq_id == rfq.id, Quote.supplier_id == l.supplier_id).first()
+        incoming.append({
+            "token": l.token,
+            "rfq_id": rfq.id,
+            "rfq_title": rfq.title,
+            "sme_name": sme.company_name,
+            "status": "quoted" if q else ("expired" if l.expires_at < utcnow() else "pending"),
+            "created_at": l.created_at.isoformat(),
+            "url": f"/teklif/{l.token}",
+        })
+
+    # Verdiğim teklifler
+    quotes = db.query(Quote).filter(Quote.supplier_id.in_(sup_ids)).order_by(Quote.created_at.desc()).all()
+    my_quotes = []
+    for q in quotes:
+        rfq = db.query(Rfq).filter(Rfq.id == q.rfq_id).first()
+        sme = db.query(Sme).filter(Sme.id == rfq.sme_id).first()
+        items_by_id = {i.id: i for i in db.query(RfqItem).filter(RfqItem.rfq_id == rfq.id).all()}
+        qis = db.query(QuoteItem).filter(QuoteItem.quote_id == q.id).all()
+        total = sum(qi.unit_price * items_by_id[qi.rfq_item_id].quantity
+                    for qi in qis if qi.rfq_item_id in items_by_id)
+        award = db.query(Award).filter(Award.rfq_id == rfq.id).first()
+        is_winner = bool(award and award.quote_id == q.id)
+        my_quotes.append({
+            "rfq_title": rfq.title,
+            "sme_name": sme.company_name,
+            "total": round(total, 2),
+            "delivery_days": q.delivery_days,
+            "payment_terms_days": q.payment_terms_days,
+            "status": "won" if is_winner else ("lost" if rfq.status == "awarded" else "pending"),
+        })
+
+    return {"name": sups[0].name, "incoming": incoming, "my_quotes": my_quotes}
+
+# ---------- HTML PAGES ----------
 INDEX_HTML = """<!DOCTYPE html>
 <html lang="tr">
 <head>
@@ -425,6 +529,7 @@ INDEX_HTML = """<!DOCTYPE html>
 body{font-family:-apple-system,"Segoe UI",Roboto,sans-serif;background:#f5f7fa;color:#1a202c;margin:0;line-height:1.5}
 header{background:#1e293b;color:#fff;padding:14px 24px;display:flex;justify-content:space-between;align-items:center}
 header h1{margin:0;font-size:20px}
+header a{color:#93c5fd;font-size:14px;margin-right:12px;text-decoration:none}
 header button{background:#ef4444;color:#fff;border:none;padding:6px 14px;border-radius:6px;cursor:pointer}
 main{max-width:1000px;margin:24px auto;padding:0 16px}
 .card{background:#fff;padding:20px;border-radius:12px;box-shadow:0 1px 3px rgba(0,0,0,.08);margin-bottom:16px}
@@ -449,7 +554,10 @@ th{background:#f1f5f9}
 </style>
 </head>
 <body>
-<header><h1>TeklifMotoru</h1><div id="userbar"></div></header>
+<header>
+  <h1>TeklifMotoru</h1>
+  <div id="userbar"></div>
+</header>
 <main>
 <section id="auth-view" class="card">
 <h2>Giriş / Kayıt</h2>
@@ -496,7 +604,7 @@ th{background:#f1f5f9}
 <h2>Tedarikçi Ekle</h2>
 <form id="supplier-form">
 <label>Ad <input type="text" id="sup_name" required/></label>
-<label>E-posta <input type="email" id="sup_email"/></label>
+<label>E-posta (paneli kullanabilmesi için gerekli) <input type="email" id="sup_email" required/></label>
 <label>Telefon <input type="text" id="sup_phone"/></label>
 <button type="submit">Ekle</button>
 </form>
@@ -513,86 +621,14 @@ document.querySelectorAll(".tab[data-tab]").forEach(btn=>{btn.onclick=()=>{docum
 document.getElementById("company-row").style.display="none";
 document.getElementById("auth-form").onsubmit=async(e)=>{e.preventDefault();const email=document.getElementById("email").value;const password=document.getElementById("password").value;try{let data;if(currentView==="register"){const company_name=document.getElementById("company_name").value;data=await api("/auth/register",{method:"POST",body:JSON.stringify({email,password,company_name})})}else{data=await api("/auth/login",{method:"POST",body:JSON.stringify({email,password})})}token=data.token;localStorage.setItem("token",token);localStorage.setItem("sme",JSON.stringify(data.sme));showApp()}catch(err){alert(err.message)}};
 function logout(){token=null;localStorage.clear();document.getElementById("auth-view").hidden=false;document.getElementById("app-view").hidden=true;document.getElementById("userbar").innerHTML=""}
-function showApp(){document.getElementById("auth-view").hidden=true;document.getElementById("app-view").hidden=false;const sme=JSON.parse(localStorage.getItem("sme")||"{}");document.getElementById("userbar").innerHTML=`<span>${sme.company_name||""}</span> <button onclick="logout()">Çıkış</button>`;loadRfqs();loadSuppliers()}
+function showApp(){document.getElementById("auth-view").hidden=true;document.getElementById("app-view").hidden=false;const sme=JSON.parse(localStorage.getItem("sme")||"{}");document.getElementById("userbar").innerHTML=`<a href="/tedarikci">Tedarikçi Paneli</a> <span>${sme.company_name||""}</span> <button onclick="logout()">Çıkış</button>`;loadRfqs();loadSuppliers()}
 document.querySelectorAll(".tab[data-view]").forEach(btn=>{btn.onclick=()=>{document.querySelectorAll(".tab[data-view]").forEach(b=>b.classList.remove("active"));btn.classList.add("active");const v=btn.dataset.view;document.getElementById("rfqs-view").hidden=v!=="rfqs";document.getElementById("suppliers-view").hidden=v!=="suppliers"}});
 function addItemRow(){const wrap=document.getElementById("items");const row=h("div",{class:"item-row"},h("input",{placeholder:"Ürün adı",class:"i-name"}),h("input",{type:"number",placeholder:"Miktar",class:"i-qty",step:"0.01"}),h("input",{placeholder:"Birim",class:"i-unit",value:"adet"}),h("button",{type:"button",onclick:()=>row.remove()},"×"));wrap.appendChild(row)}
 document.getElementById("add-item").onclick=addItemRow;addItemRow();
 document.getElementById("rfq-form").onsubmit=async(e)=>{e.preventDefault();const items=[...document.querySelectorAll(".item-row")].map(r=>({product_name:r.querySelector(".i-name").value,quantity:parseFloat(r.querySelector(".i-qty").value),unit:r.querySelector(".i-unit").value||"adet"})).filter(i=>i.product_name&&i.quantity>0);const body={title:document.getElementById("rfq_title").value,description:document.getElementById("rfq_desc").value||null,deadline:document.getElementById("rfq_deadline").value?new Date(document.getElementById("rfq_deadline").value).toISOString():null,weight_price:parseFloat(document.getElementById("w_price").value),weight_payment:parseFloat(document.getElementById("w_payment").value),weight_delivery:parseFloat(document.getElementById("w_delivery").value),weight_shipping:parseFloat(document.getElementById("w_shipping").value),items};try{await api("/rfqs",{method:"POST",body:JSON.stringify(body)});e.target.reset();document.getElementById("items").innerHTML="";addItemRow();loadRfqs()}catch(err){alert(err.message)}};
 async function loadRfqs(){const list=document.getElementById("rfq-list");try{const rfqs=await api("/rfqs");if(!rfqs.length){list.innerHTML="<p>Henüz talep yok.</p>";return}list.innerHTML="";rfqs.forEach(r=>{const row=h("div",{class:"row"},h("strong",{},r.title),h("span",{},` — ${r.items.length} kalem · ${r.quote_count} teklif · ${r.status}`),h("button",{onclick:()=>openRfq(r.id)},"Detay"));list.appendChild(row)})}catch(err){list.innerHTML=`<p class="err">${err.message}</p>`}}
-async function openRfq(id){
-  currentRfq = await api(`/rfqs/${id}`);
-  const detail = document.getElementById("rfq-detail");
-  detail.hidden = false;
-  detail.innerHTML = "";
-  detail.appendChild(h("h2", {}, currentRfq.title));
-  detail.appendChild(h("p", {}, currentRfq.description || ""));
-  const itemsList = h("ul", {});
-  currentRfq.items.forEach(i => itemsList.appendChild(h("li", {}, `${i.product_name} — ${i.quantity} ${i.unit}`)));
-  detail.appendChild(itemsList);
-
-  detail.appendChild(h("h3", {}, "Sihirli Link Üret"));
-  const sups = await api("/suppliers");
-  const supBox = h("div", { style: "border:1px solid #cbd5e1; padding:10px; border-radius:6px; margin-bottom:10px;" });
-  const checks = [];
-  sups.forEach(s => {
-    const cb = h("input", { type: "checkbox", value: s.id, style: "width:auto; margin-right:8px;" });
-    const lbl = h("label", { style: "display:block; margin:6px 0; cursor:pointer;" }, cb, s.name);
-    supBox.appendChild(lbl);
-    checks.push(cb);
-  });
-  detail.appendChild(supBox);
-
-  const linksArea = h("div", { style: "margin-top:10px;" });
-  detail.appendChild(h("button", { onclick: async () => {
-    const ids = checks.filter(c => c.checked).map(c => parseInt(c.value));
-    if (!ids.length) return alert("En az bir tedarikçi seçin");
-    const res = await api(`/rfqs/${id}/magic-links`, { method: "POST", body: JSON.stringify({ supplier_ids: ids }) });
-    linksArea.innerHTML = "";
-    linksArea.appendChild(h("h4", {}, "Oluşturulan Linkler:"));
-    res.links.forEach(l => {
-      const fullUrl = location.origin + l.url;
-      const inp = h("input", { type: "text", value: fullUrl, readonly: "true", style: "width:70%; margin-right:6px; display:inline-block;" });
-      const btn = h("button", { type: "button", style: "margin:0;", onclick: () => { inp.select(); navigator.clipboard.writeText(fullUrl); btn.textContent = "Kopyalandı ✓"; } }, "Kopyala");
-      linksArea.appendChild(h("div", { style: "margin-bottom:8px; padding:6px; background:#f8fafc; border-radius:6px;" },
-        h("div", { style: "font-weight:bold; font-size:13px; margin-bottom:4px;" }, l.supplier_name),
-        inp, btn
-      ));
-    });
-  } }, "Linkleri Üret"));
-  detail.appendChild(linksArea);
-
-  detail.appendChild(h("h3", {}, "Gelen Teklifler ve Puanlar"));
-  const scoreRes = await api(`/rfqs/${id}/score`);
-  if (!scoreRes.scores || !scoreRes.scores.length) {
-    detail.appendChild(h("p", {}, "Henüz teklif yok."));
-  } else {
-    const table = h("table", {});
-    table.innerHTML = `<thead><tr><th>Tedarikçi</th><th>Toplam</th><th>Fiyat P.</th><th>Vade P.</th><th>Hız P.</th><th>Nakliye P.</th><th>Final</th><th></th></tr></thead>`;
-    const tbody = h("tbody", {});
-    scoreRes.scores.forEach(s => {
-      const tr = h("tr", {},
-        h("td", {}, s.supplier_name + (s.recommended ? " ⭐" : "")),
-        h("td", {}, s.total.toLocaleString("tr-TR") + " TL"),
-        h("td", {}, String(s.score_price)),
-        h("td", {}, String(s.score_payment)),
-        h("td", {}, String(s.score_delivery)),
-        h("td", {}, String(s.score_shipping)),
-        h("td", {}, String(s.final_score)),
-        h("td", {}, ...(currentRfq.status === "awarded" ? [] : [
-          h("button", { onclick: async () => {
-            if (!confirm(`${s.supplier_name} seçilsin mi?`)) return;
-            await api(`/rfqs/${id}/award`, { method: "POST", body: JSON.stringify({ quote_id: s.quote_id }) });
-            alert("Seçildi");
-            openRfq(id);
-          } }, "Seç")
-        ]))
-      );
-      tbody.appendChild(tr);
-    });
-    table.appendChild(tbody);
-    detail.appendChild(table);
-  }
-}document.getElementById("supplier-form").onsubmit=async(e)=>{e.preventDefault();try{await api("/suppliers",{method:"POST",body:JSON.stringify({name:document.getElementById("sup_name").value,email:document.getElementById("sup_email").value||null,phone:document.getElementById("sup_phone").value||null})});e.target.reset();loadSuppliers()}catch(err){alert(err.message)}};
+async function openRfq(id){currentRfq=await api(`/rfqs/${id}`);const detail=document.getElementById("rfq-detail");detail.hidden=false;detail.innerHTML="";detail.appendChild(h("h2",{},currentRfq.title));detail.appendChild(h("p",{},currentRfq.description||""));const itemsList=h("ul",{});currentRfq.items.forEach(i=>itemsList.appendChild(h("li",{},`${i.product_name} — ${i.quantity} ${i.unit}`)));detail.appendChild(itemsList);detail.appendChild(h("h3",{},"Sihirli Link Üret"));const sups=await api("/suppliers");const supBox=h("div",{style:"border:1px solid #cbd5e1;padding:10px;border-radius:6px;margin-bottom:10px;"});const checks=[];sups.forEach(s=>{const cb=h("input",{type:"checkbox",value:s.id,style:"width:auto;margin-right:8px;"});const lbl=h("label",{style:"display:block;margin:6px 0;cursor:pointer;"},cb,s.name+(s.email?" ("+s.email+")":""));supBox.appendChild(lbl);checks.push(cb)});detail.appendChild(supBox);const linksArea=h("div",{style:"margin-top:10px;"});detail.appendChild(h("button",{onclick:async()=>{const ids=checks.filter(c=>c.checked).map(c=>parseInt(c.value));if(!ids.length)return alert("En az bir tedarikçi seçin");const res=await api(`/rfqs/${id}/magic-links`,{method:"POST",body:JSON.stringify({supplier_ids:ids})});linksArea.innerHTML="";linksArea.appendChild(h("h4",{},"Oluşturulan Linkler:"));res.links.forEach(l=>{const fullUrl=location.origin+l.url;const inp=h("input",{type:"text",value:fullUrl,readonly:"true",style:"width:70%;margin-right:6px;display:inline-block;"});const btn=h("button",{type:"button",style:"margin:0;",onclick:()=>{inp.select();navigator.clipboard.writeText(fullUrl);btn.textContent="Kopyalandı ✓"}},"Kopyala");linksArea.appendChild(h("div",{style:"margin-bottom:8px;padding:6px;background:#f8fafc;border-radius:6px;"},h("div",{style:"font-weight:bold;font-size:13px;margin-bottom:4px;"},l.supplier_name),inp,btn))})},"Linkleri Üret"));detail.appendChild(linksArea);detail.appendChild(h("h3",{},"Gelen Teklifler ve Puanlar"));const scoreRes=await api(`/rfqs/${id}/score`);if(!scoreRes.scores||!scoreRes.scores.length){detail.appendChild(h("p",{},"Henüz teklif yok."))}else{const table=h("table",{});table.innerHTML=`<thead><tr><th>Tedarikçi</th><th>Toplam</th><th>Fiyat P.</th><th>Vade P.</th><th>Hız P.</th><th>Nakliye P.</th><th>Final</th><th></th></tr></thead>`;const tbody=h("tbody",{});scoreRes.scores.forEach(s=>{const tr=h("tr",{},h("td",{},s.supplier_name+(s.recommended?" ⭐":"")),h("td",{},s.total.toLocaleString("tr-TR")+" TL"),h("td",{},String(s.score_price)),h("td",{},String(s.score_payment)),h("td",{},String(s.score_delivery)),h("td",{},String(s.score_shipping)),h("td",{},String(s.final_score)),h("td",{},...(currentRfq.status==="awarded"?[]:[h("button",{onclick:async()=>{if(!confirm(`${s.supplier_name} seçilsin mi?`))return;await api(`/rfqs/${id}/award`,{method:"POST",body:JSON.stringify({quote_id:s.quote_id})});alert("Seçildi");openRfq(id)}},"Seç")])));tbody.appendChild(tr)});table.appendChild(tbody);detail.appendChild(table)}}
+document.getElementById("supplier-form").onsubmit=async(e)=>{e.preventDefault();try{await api("/suppliers",{method:"POST",body:JSON.stringify({name:document.getElementById("sup_name").value,email:document.getElementById("sup_email").value||null,phone:document.getElementById("sup_phone").value||null})});e.target.reset();loadSuppliers()}catch(err){alert(err.message)}};
 async function loadSuppliers(){const list=document.getElementById("supplier-list");try{const sups=await api("/suppliers");list.innerHTML=sups.length?sups.map(s=>`<div class="row"><strong>${s.name}</strong><span>${s.email||""} ${s.phone||""}</span></div>`).join(""):"<p>Henüz tedarikçi yok.</p>"}catch(err){list.innerHTML=`<p class="err">${err.message}</p>`}}
 if(token){try{showApp()}catch{logout()}}
 </script>
@@ -607,8 +643,9 @@ SUPPLIER_HTML = """<!DOCTYPE html>
 <style>
 *{box-sizing:border-box}
 body{font-family:-apple-system,"Segoe UI",Roboto,sans-serif;background:#f5f7fa;color:#1a202c;margin:0;line-height:1.5}
-header{background:#1e293b;color:#fff;padding:14px 24px}
+header{background:#1e293b;color:#fff;padding:14px 24px;display:flex;justify-content:space-between;align-items:center}
 header h1{margin:0;font-size:20px}
+header a{color:#93c5fd;font-size:14px;text-decoration:none}
 main{max-width:700px;margin:24px auto;padding:0 16px}
 .card{background:#fff;padding:20px;border-radius:12px;box-shadow:0 1px 3px rgba(0,0,0,.08);margin-bottom:16px}
 h2{margin-top:0;font-size:18px}
@@ -627,7 +664,7 @@ hr{border:none;border-top:1px solid #e2e8f0;margin:16px 0}
 </style>
 </head>
 <body>
-<header><h1>TeklifMotoru</h1></header>
+<header><h1>TeklifMotoru</h1><a href="/tedarikci">Tedarikçi Paneli</a></header>
 <main>
 <div class="card" id="loading">Yükleniyor…</div>
 <div class="card" id="error" hidden></div>
@@ -648,13 +685,94 @@ hr{border:none;border-top:1px solid #e2e8f0;margin:16px 0}
 </div>
 <div class="card" id="success" hidden>
 <h2>✅ Teklifiniz alındı</h2>
-<p>KOBİ sizinle iletişime geçecektir.</p>
+<p>KOBİ sizinle iletişime geçecektir. <a href="/tedarikci">Tedarikçi Paneline git</a></p>
 </div>
 </main>
 <script>
 const token=location.pathname.split("/").pop();
 async function api(path,opts={}){const res=await fetch("/api"+path,{...opts,headers:{"Content-Type":"application/json",...(opts.headers||{})}});const text=await res.text();let data;try{data=JSON.parse(text)}catch{data={detail:text}}if(!res.ok)throw new Error(data.detail||"İstek başarısız");return data}
 (async()=>{try{const info=await api(`/public/magic/${token}`);document.getElementById("loading").hidden=true;if(info.used){const err=document.getElementById("error");err.hidden=false;err.innerHTML="<h2>Bu link daha önce kullanılmış</h2>";return}document.getElementById("form-view").hidden=false;document.getElementById("title").textContent=info.rfq.title;document.getElementById("desc").textContent=info.rfq.description||"";if(info.rfq.deadline){const dt=new Date(info.rfq.deadline);document.getElementById("deadline").textContent="Son teklif tarihi: "+dt.toLocaleString("tr-TR")}const rowsWrap=document.getElementById("item-rows");info.rfq.items.forEach(it=>{const row=document.createElement("div");row.className="item-row";row.dataset.itemId=it.id;row.innerHTML=`<span>${it.product_name} — ${it.quantity} ${it.unit}</span> <input type="number" step="0.01" placeholder="Birim fiyat (TL)" class="price-input" required/>`;rowsWrap.appendChild(row)});document.getElementById("quote-form").onsubmit=async(e)=>{e.preventDefault();const items=[...document.querySelectorAll("#item-rows .item-row")].map(r=>({rfq_item_id:parseInt(r.dataset.itemId),unit_price:parseFloat(r.querySelector(".price-input").value)}));const body={delivery_days:parseInt(document.getElementById("delivery_days").value),payment_terms_days:parseInt(document.getElementById("payment_terms_days").value),shipping_included:document.getElementById("shipping_included").checked,notes:document.getElementById("notes").value||null,items};try{await api(`/public/magic/${token}/quote`,{method:"POST",body:JSON.stringify(body)});document.getElementById("form-view").hidden=true;document.getElementById("success").hidden=false}catch(err){alert(err.message)}}}catch(err){document.getElementById("loading").hidden=true;const errEl=document.getElementById("error");errEl.hidden=false;errEl.innerHTML=`<h2>Hata</h2><p>${err.message}</p>`}})();
+</script>
+</body>
+</html>"""
+
+SUPPLIER_PORTAL_HTML = """<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8"/>
+<title>Tedarikçi Paneli — TeklifMotoru</title>
+<style>
+*{box-sizing:border-box}
+body{font-family:-apple-system,"Segoe UI",Roboto,sans-serif;background:#f5f7fa;color:#1a202c;margin:0;line-height:1.5}
+header{background:#1e293b;color:#fff;padding:14px 24px;display:flex;justify-content:space-between;align-items:center}
+header h1{margin:0;font-size:20px}
+header button{background:#ef4444;color:#fff;border:none;padding:6px 14px;border-radius:6px;cursor:pointer}
+main{max-width:900px;margin:24px auto;padding:0 16px}
+.card{background:#fff;padding:20px;border-radius:12px;box-shadow:0 1px 3px rgba(0,0,0,.08);margin-bottom:16px}
+h2{margin-top:0;font-size:18px}
+h3{font-size:15px;margin:16px 0 8px}
+label{display:block;margin-bottom:10px;font-size:14px}
+input{width:100%;padding:8px 10px;border:1px solid #cbd5e1;border-radius:6px;font-size:14px;margin-top:4px}
+button{background:#2563eb;color:#fff;border:none;padding:8px 16px;border-radius:6px;cursor:pointer;font-size:14px;margin-right:8px}
+button:hover{background:#1d4ed8}
+.tabs{display:flex;gap:4px;margin-bottom:12px}
+.tab{background:#e2e8f0;color:#475569;border:none;padding:8px 16px;border-radius:6px 6px 0 0;cursor:pointer;margin-right:0}
+.tab.active{background:#2563eb;color:#fff}
+.row{display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid #e2e8f0;gap:10px}
+.badge{padding:2px 8px;border-radius:99px;font-size:12px;font-weight:bold}
+.badge.pending{background:#fef3c7;color:#92400e}
+.badge.quoted{background:#dbeafe;color:#1e40af}
+.badge.expired{background:#fee2e2;color:#991b1b}
+.badge.won{background:#dcfce7;color:#166534}
+.badge.lost{background:#f1f5f9;color:#475569}
+a.btn{display:inline-block;background:#2563eb;color:#fff;text-decoration:none;padding:6px 12px;border-radius:6px;font-size:13px}
+a.btn:hover{background:#1d4ed8}
+table{width:100%;border-collapse:collapse;font-size:13px;margin-top:10px}
+th,td{padding:8px;border-bottom:1px solid #e2e8f0;text-align:left}
+th{background:#f1f5f9}
+.muted{color:#64748b;font-size:13px}
+</style>
+</head>
+<body>
+<header><h1>Tedarikçi Paneli</h1><div id="userbar"></div></header>
+<main>
+<section id="auth-view" class="card">
+<h2>Tedarikçi Girişi</h2>
+<p class="muted">Bir KOBİ sizi listesine eklediyse, e-posta adresinizle şifre belirleyip giriş yapabilirsiniz.</p>
+<div class="tabs">
+<button class="tab active" data-tab="login">Giriş Yap</button>
+<button class="tab" data-tab="register">İlk Kez Şifre Belirle</button>
+</div>
+<form id="auth-form">
+<label>E-posta <input type="email" id="email" required/></label>
+<label>Şifre <input type="password" id="password" required/></label>
+<button type="submit">Devam Et</button>
+</form>
+</section>
+<section id="panel-view" hidden>
+<div class="card">
+<h2>Size Gelen Teklif Talepleri</h2>
+<div id="incoming-list"></div>
+</div>
+<div class="card">
+<h2>Verdiğiniz Teklifler</h2>
+<div id="quotes-list"></div>
+</div>
+</section>
+</main>
+<script>
+const API="/api";let token=localStorage.getItem("sup_token");let mode="login";
+document.querySelectorAll(".tab").forEach(btn=>{btn.onclick=()=>{document.querySelectorAll(".tab").forEach(b=>b.classList.remove("active"));btn.classList.add("active");mode=btn.dataset.tab}});
+async function api(path,opts={}){const headers={"Content-Type":"application/json",...(opts.headers||{})};if(token)headers["Authorization"]="Bearer "+token;const res=await fetch(API+path,{...opts,headers});const text=await res.text();let data;try{data=JSON.parse(text)}catch{data={detail:text}}if(!res.ok)throw new Error(data.detail||"İstek başarısız");return data}
+document.getElementById("auth-form").onsubmit=async(e)=>{e.preventDefault();const email=document.getElementById("email").value;const password=document.getElementById("password").value;try{const path=mode==="register"?"/supplier/register":"/supplier/login";const data=await api(path,{method:"POST",body:JSON.stringify({email,password})});token=data.token;localStorage.setItem("sup_token",token);localStorage.setItem("sup_name",data.name);loadPanel()}catch(err){alert(err.message)}};
+function logout(){token=null;localStorage.removeItem("sup_token");location.reload()}
+async function loadPanel(){document.getElementById("auth-view").hidden=true;document.getElementById("panel-view").hidden=false;document.getElementById("userbar").innerHTML=`<span>${localStorage.getItem("sup_name")||""}</span> <button onclick="logout()">Çıkış</button>`;
+const data=await api("/supplier/panel");
+const inc=document.getElementById("incoming-list");
+if(!data.incoming.length){inc.innerHTML='<p class="muted">Henüz size gönderilmiş talep yok.</p>'}else{inc.innerHTML="";data.incoming.forEach(i=>{const div=document.createElement("div");div.className="row";const badgeText={pending:"Bekliyor",quoted:"Teklif Verildi",expired:"Süresi Doldu"}[i.status];div.innerHTML=`<div><strong>${i.rfq_title}</strong><br><span class="muted">${i.sme_name}</span></div><div><span class="badge ${i.status}">${badgeText}</span> ${i.status==="pending"?`<a class="btn" href="${i.url}">Teklif Ver</a>`:""}</div>`;inc.appendChild(div)})}
+const ql=document.getElementById("quotes-list");
+if(!data.my_quotes.length){ql.innerHTML='<p class="muted">Henüz teklif vermediniz.</p>'}else{let html='<table><thead><tr><th>Talep</th><th>KOBİ</th><th>Toplam</th><th>Vade</th><th>Teslim</th><th>Durum</th></tr></thead><tbody>';data.my_quotes.forEach(q=>{const st={pending:"Değerlendiriliyor",won:"Kazandınız 🎉",lost:"Kazanılmadı"}[q.status];html+=`<tr><td>${q.rfq_title}</td><td>${q.sme_name}</td><td>${q.total.toLocaleString("tr-TR")} TL</td><td>${q.payment_terms_days} gün</td><td>${q.delivery_days} gün</td><td><span class="badge ${q.status}">${st}</span></td></tr>`});html+='</tbody></table>';ql.innerHTML=html}}
+if(token){loadPanel().catch(()=>{localStorage.removeItem("sup_token");location.reload()})}
 </script>
 </body>
 </html>"""
@@ -666,6 +784,10 @@ def index():
 @app.get("/teklif/{token}", response_class=HTMLResponse)
 def supplier_form(token: str):
     return SUPPLIER_HTML
+
+@app.get("/tedarikci", response_class=HTMLResponse)
+def supplier_portal():
+    return SUPPLIER_PORTAL_HTML
 
 if __name__ == "__main__":
     import uvicorn
