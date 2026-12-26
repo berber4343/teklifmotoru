@@ -519,8 +519,80 @@ function addItemRow(){const wrap=document.getElementById("items");const row=h("d
 document.getElementById("add-item").onclick=addItemRow;addItemRow();
 document.getElementById("rfq-form").onsubmit=async(e)=>{e.preventDefault();const items=[...document.querySelectorAll(".item-row")].map(r=>({product_name:r.querySelector(".i-name").value,quantity:parseFloat(r.querySelector(".i-qty").value),unit:r.querySelector(".i-unit").value||"adet"})).filter(i=>i.product_name&&i.quantity>0);const body={title:document.getElementById("rfq_title").value,description:document.getElementById("rfq_desc").value||null,deadline:document.getElementById("rfq_deadline").value?new Date(document.getElementById("rfq_deadline").value).toISOString():null,weight_price:parseFloat(document.getElementById("w_price").value),weight_payment:parseFloat(document.getElementById("w_payment").value),weight_delivery:parseFloat(document.getElementById("w_delivery").value),weight_shipping:parseFloat(document.getElementById("w_shipping").value),items};try{await api("/rfqs",{method:"POST",body:JSON.stringify(body)});e.target.reset();document.getElementById("items").innerHTML="";addItemRow();loadRfqs()}catch(err){alert(err.message)}};
 async function loadRfqs(){const list=document.getElementById("rfq-list");try{const rfqs=await api("/rfqs");if(!rfqs.length){list.innerHTML="<p>Henüz talep yok.</p>";return}list.innerHTML="";rfqs.forEach(r=>{const row=h("div",{class:"row"},h("strong",{},r.title),h("span",{},` — ${r.items.length} kalem · ${r.quote_count} teklif · ${r.status}`),h("button",{onclick:()=>openRfq(r.id)},"Detay"));list.appendChild(row)})}catch(err){list.innerHTML=`<p class="err">${err.message}</p>`}}
-async function openRfq(id){currentRfq=await api(`/rfqs/${id}`);const detail=document.getElementById("rfq-detail");detail.hidden=false;detail.innerHTML="";detail.appendChild(h("h2",{},currentRfq.title));detail.appendChild(h("p",{},currentRfq.description||""));const itemsList=h("ul",{});currentRfq.items.forEach(i=>itemsList.appendChild(h("li",{},`${i.product_name} — ${i.quantity} ${i.unit}`)));detail.appendChild(itemsList);detail.appendChild(h("h3",{},"Sihirli Link Üret"));const supSel=h("select",{multiple:"true",size:"4",id:"sup-select"});const sups=await api("/suppliers");sups.forEach(s=>supSel.appendChild(h("option",{value:s.id},s.name)));detail.appendChild(supSel);detail.appendChild(h("button",{onclick:async()=>{const ids=[...supSel.selectedOptions].map(o=>parseInt(o.value));if(!ids.length)return alert("Tedarikçi seç");const res=await api(`/rfqs/${id}/magic-links`,{method:"POST",body:JSON.stringify({supplier_ids:ids})});alert("Linkler üretildi:\\n"+res.links.map(l=>`${l.supplier_name}: ${location.origin}${l.url}`).join("\\n"));openRfq(id)}},"Linkleri Üret"));detail.appendChild(h("h3",{},"Gelen Teklifler ve Puanlar"));const scoreRes=await api(`/rfqs/${id}/score`);if(!scoreRes.scores||!scoreRes.scores.length){detail.appendChild(h("p",{},"Henüz teklif yok."))}else{const table=h("table",{});table.innerHTML=`<thead><tr><th>Tedarikçi</th><th>Toplam</th><th>Fiyat P.</th><th>Vade P.</th><th>Hız P.</th><th>Nakliye P.</th><th>Final</th><th></th></tr></thead>`;const tbody=h("tbody",{});scoreRes.scores.forEach(s=>{const tr=h("tr",{},h("td",{},s.supplier_name+(s.recommended?" ⭐":"")),h("td",{},s.total.toLocaleString("tr-TR")+" TL"),h("td",{},String(s.score_price)),h("td",{},String(s.score_payment)),h("td",{},String(s.score_delivery)),h("td",{},String(s.score_shipping)),h("td",{},String(s.final_score)),h("td",{},...(currentRfq.status==="awarded"?[]:[h("button",{onclick:async()=>{if(!confirm(`${s.supplier_name} seçilsin mi?`))return;await api(`/rfqs/${id}/award`,{method:"POST",body:JSON.stringify({quote_id:s.quote_id})});alert("Seçildi");openRfq(id)}},"Seç")])));tbody.appendChild(tr)});table.appendChild(tbody);detail.appendChild(table)}}
-document.getElementById("supplier-form").onsubmit=async(e)=>{e.preventDefault();try{await api("/suppliers",{method:"POST",body:JSON.stringify({name:document.getElementById("sup_name").value,email:document.getElementById("sup_email").value||null,phone:document.getElementById("sup_phone").value||null})});e.target.reset();loadSuppliers()}catch(err){alert(err.message)}};
+async function openRfq(id){
+  currentRfq = await api(`/rfqs/${id}`);
+  const detail = document.getElementById("rfq-detail");
+  detail.hidden = false;
+  detail.innerHTML = "";
+  detail.appendChild(h("h2", {}, currentRfq.title));
+  detail.appendChild(h("p", {}, currentRfq.description || ""));
+  const itemsList = h("ul", {});
+  currentRfq.items.forEach(i => itemsList.appendChild(h("li", {}, `${i.product_name} — ${i.quantity} ${i.unit}`)));
+  detail.appendChild(itemsList);
+
+  detail.appendChild(h("h3", {}, "Sihirli Link Üret"));
+  const sups = await api("/suppliers");
+  const supBox = h("div", { style: "border:1px solid #cbd5e1; padding:10px; border-radius:6px; margin-bottom:10px;" });
+  const checks = [];
+  sups.forEach(s => {
+    const cb = h("input", { type: "checkbox", value: s.id, style: "width:auto; margin-right:8px;" });
+    const lbl = h("label", { style: "display:block; margin:6px 0; cursor:pointer;" }, cb, s.name);
+    supBox.appendChild(lbl);
+    checks.push(cb);
+  });
+  detail.appendChild(supBox);
+
+  const linksArea = h("div", { style: "margin-top:10px;" });
+  detail.appendChild(h("button", { onclick: async () => {
+    const ids = checks.filter(c => c.checked).map(c => parseInt(c.value));
+    if (!ids.length) return alert("En az bir tedarikçi seçin");
+    const res = await api(`/rfqs/${id}/magic-links`, { method: "POST", body: JSON.stringify({ supplier_ids: ids }) });
+    linksArea.innerHTML = "";
+    linksArea.appendChild(h("h4", {}, "Oluşturulan Linkler:"));
+    res.links.forEach(l => {
+      const fullUrl = location.origin + l.url;
+      const inp = h("input", { type: "text", value: fullUrl, readonly: "true", style: "width:70%; margin-right:6px; display:inline-block;" });
+      const btn = h("button", { type: "button", style: "margin:0;", onclick: () => { inp.select(); navigator.clipboard.writeText(fullUrl); btn.textContent = "Kopyalandı ✓"; } }, "Kopyala");
+      linksArea.appendChild(h("div", { style: "margin-bottom:8px; padding:6px; background:#f8fafc; border-radius:6px;" },
+        h("div", { style: "font-weight:bold; font-size:13px; margin-bottom:4px;" }, l.supplier_name),
+        inp, btn
+      ));
+    });
+  } }, "Linkleri Üret"));
+  detail.appendChild(linksArea);
+
+  detail.appendChild(h("h3", {}, "Gelen Teklifler ve Puanlar"));
+  const scoreRes = await api(`/rfqs/${id}/score`);
+  if (!scoreRes.scores || !scoreRes.scores.length) {
+    detail.appendChild(h("p", {}, "Henüz teklif yok."));
+  } else {
+    const table = h("table", {});
+    table.innerHTML = `<thead><tr><th>Tedarikçi</th><th>Toplam</th><th>Fiyat P.</th><th>Vade P.</th><th>Hız P.</th><th>Nakliye P.</th><th>Final</th><th></th></tr></thead>`;
+    const tbody = h("tbody", {});
+    scoreRes.scores.forEach(s => {
+      const tr = h("tr", {},
+        h("td", {}, s.supplier_name + (s.recommended ? " ⭐" : "")),
+        h("td", {}, s.total.toLocaleString("tr-TR") + " TL"),
+        h("td", {}, String(s.score_price)),
+        h("td", {}, String(s.score_payment)),
+        h("td", {}, String(s.score_delivery)),
+        h("td", {}, String(s.score_shipping)),
+        h("td", {}, String(s.final_score)),
+        h("td", {}, ...(currentRfq.status === "awarded" ? [] : [
+          h("button", { onclick: async () => {
+            if (!confirm(`${s.supplier_name} seçilsin mi?`)) return;
+            await api(`/rfqs/${id}/award`, { method: "POST", body: JSON.stringify({ quote_id: s.quote_id }) });
+            alert("Seçildi");
+            openRfq(id);
+          } }, "Seç")
+        ]))
+      );
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    detail.appendChild(table);
+  }
+}document.getElementById("supplier-form").onsubmit=async(e)=>{e.preventDefault();try{await api("/suppliers",{method:"POST",body:JSON.stringify({name:document.getElementById("sup_name").value,email:document.getElementById("sup_email").value||null,phone:document.getElementById("sup_phone").value||null})});e.target.reset();loadSuppliers()}catch(err){alert(err.message)}};
 async function loadSuppliers(){const list=document.getElementById("supplier-list");try{const sups=await api("/suppliers");list.innerHTML=sups.length?sups.map(s=>`<div class="row"><strong>${s.name}</strong><span>${s.email||""} ${s.phone||""}</span></div>`).join(""):"<p>Henüz tedarikçi yok.</p>"}catch(err){list.innerHTML=`<p class="err">${err.message}</p>`}}
 if(token){try{showApp()}catch{logout()}}
 </script>
