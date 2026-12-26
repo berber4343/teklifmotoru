@@ -119,6 +119,14 @@ class Award(Base):
 
 Base.metadata.create_all(bind=engine)
 
+# Mevcut (eski) SQLite veritabanlarında password_hash sütunu yoksa ekle.
+with engine.connect() as _conn:
+    try:
+        _conn.exec_driver_sql("ALTER TABLE supplier ADD COLUMN password_hash VARCHAR")
+        _conn.commit()
+    except Exception:
+        pass
+
 # ---------- SCHEMAS ----------
 class SmeRegister(BaseModel):
     email: EmailStr
@@ -240,13 +248,14 @@ def rfq_dict(rfq: Rfq, db: Session) -> dict:
     }
 
 # ---------- APP ----------
-app = FastAPI(title="TeklifMotoru API", version="0.2.0")
+APP_VERSION = "0.2.1"
+app = FastAPI(title="TeklifMotoru API", version=APP_VERSION)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True,
                    allow_methods=["*"], allow_headers=["*"])
 
 @app.get("/health")
 def health():
-    return {"ok": True}
+    return {"ok": True, "version": APP_VERSION}
 
 # ---------- KOBİ AUTH ----------
 @app.post("/api/auth/register")
@@ -616,7 +625,7 @@ th{background:#f1f5f9}
 <script>
 const API="/api";let token=localStorage.getItem("token");let currentView="login";let currentRfq=null;
 function h(tag,attrs={},...children){const el=document.createElement(tag);for(const[k,v]of Object.entries(attrs)){if(k==="class")el.className=v;else if(k.startsWith("on"))el.addEventListener(k.slice(2),v);else el.setAttribute(k,v)}for(const c of children){if(typeof c==="string")el.appendChild(document.createTextNode(c));else if(c)el.appendChild(c)}return el}
-async function api(path,opts={}){const headers={"Content-Type":"application/json",...(opts.headers||{})};if(token)headers["Authorization"]="Bearer "+token;const res=await fetch(API+path,{...opts,headers});const text=await res.text();let data;try{data=JSON.parse(text)}catch{data={detail:text}}if(!res.ok)throw new Error(data.detail||"İstek başarısız");return data}
+async function api(path,opts={}){const headers={"Content-Type":"application/json",...(opts.headers||{})};if(token)headers["Authorization"]="Bearer "+token;const res=await fetch(API+path,{...opts,headers});const text=await res.text();let data;try{data=JSON.parse(text)}catch{data={detail:text}}if(!res.ok)throw new Error(Array.isArray(data.detail)?data.detail.map(x=>x.msg||JSON.stringify(x)).join("; "):(data.detail||"İstek başarısız"));return data}
 document.querySelectorAll(".tab[data-tab]").forEach(btn=>{btn.onclick=()=>{document.querySelectorAll(".tab[data-tab]").forEach(b=>b.classList.remove("active"));btn.classList.add("active");currentView=btn.dataset.tab;document.getElementById("company-row").style.display=currentView==="register"?"":"none"}});
 document.getElementById("company-row").style.display="none";
 document.getElementById("auth-form").onsubmit=async(e)=>{e.preventDefault();const email=document.getElementById("email").value;const password=document.getElementById("password").value;try{let data;if(currentView==="register"){const company_name=document.getElementById("company_name").value;data=await api("/auth/register",{method:"POST",body:JSON.stringify({email,password,company_name})})}else{data=await api("/auth/login",{method:"POST",body:JSON.stringify({email,password})})}token=data.token;localStorage.setItem("token",token);localStorage.setItem("sme",JSON.stringify(data.sme));showApp()}catch(err){alert(err.message)}};
@@ -627,7 +636,95 @@ function addItemRow(){const wrap=document.getElementById("items");const row=h("d
 document.getElementById("add-item").onclick=addItemRow;addItemRow();
 document.getElementById("rfq-form").onsubmit=async(e)=>{e.preventDefault();const items=[...document.querySelectorAll(".item-row")].map(r=>({product_name:r.querySelector(".i-name").value,quantity:parseFloat(r.querySelector(".i-qty").value),unit:r.querySelector(".i-unit").value||"adet"})).filter(i=>i.product_name&&i.quantity>0);const body={title:document.getElementById("rfq_title").value,description:document.getElementById("rfq_desc").value||null,deadline:document.getElementById("rfq_deadline").value?new Date(document.getElementById("rfq_deadline").value).toISOString():null,weight_price:parseFloat(document.getElementById("w_price").value),weight_payment:parseFloat(document.getElementById("w_payment").value),weight_delivery:parseFloat(document.getElementById("w_delivery").value),weight_shipping:parseFloat(document.getElementById("w_shipping").value),items};try{await api("/rfqs",{method:"POST",body:JSON.stringify(body)});e.target.reset();document.getElementById("items").innerHTML="";addItemRow();loadRfqs()}catch(err){alert(err.message)}};
 async function loadRfqs(){const list=document.getElementById("rfq-list");try{const rfqs=await api("/rfqs");if(!rfqs.length){list.innerHTML="<p>Henüz talep yok.</p>";return}list.innerHTML="";rfqs.forEach(r=>{const row=h("div",{class:"row"},h("strong",{},r.title),h("span",{},` — ${r.items.length} kalem · ${r.quote_count} teklif · ${r.status}`),h("button",{onclick:()=>openRfq(r.id)},"Detay"));list.appendChild(row)})}catch(err){list.innerHTML=`<p class="err">${err.message}</p>`}}
-async function openRfq(id){currentRfq=await api(`/rfqs/${id}`);const detail=document.getElementById("rfq-detail");detail.hidden=false;detail.innerHTML="";detail.appendChild(h("h2",{},currentRfq.title));detail.appendChild(h("p",{},currentRfq.description||""));const itemsList=h("ul",{});currentRfq.items.forEach(i=>itemsList.appendChild(h("li",{},`${i.product_name} — ${i.quantity} ${i.unit}`)));detail.appendChild(itemsList);detail.appendChild(h("h3",{},"Sihirli Link Üret"));const sups=await api("/suppliers");const supBox=h("div",{style:"border:1px solid #cbd5e1;padding:10px;border-radius:6px;margin-bottom:10px;"});const checks=[];sups.forEach(s=>{const cb=h("input",{type:"checkbox",value:s.id,style:"width:auto;margin-right:8px;"});const lbl=h("label",{style:"display:block;margin:6px 0;cursor:pointer;"},cb,s.name+(s.email?" ("+s.email+")":""));supBox.appendChild(lbl);checks.push(cb)});detail.appendChild(supBox);const linksArea=h("div",{style:"margin-top:10px;"});detail.appendChild(h("button",{onclick:async()=>{const ids=checks.filter(c=>c.checked).map(c=>parseInt(c.value));if(!ids.length)return alert("En az bir tedarikçi seçin");const res=await api(`/rfqs/${id}/magic-links`,{method:"POST",body:JSON.stringify({supplier_ids:ids})});linksArea.innerHTML="";linksArea.appendChild(h("h4",{},"Oluşturulan Linkler:"));res.links.forEach(l=>{const fullUrl=location.origin+l.url;const inp=h("input",{type:"text",value:fullUrl,readonly:"true",style:"width:70%;margin-right:6px;display:inline-block;"});const btn=h("button",{type:"button",style:"margin:0;",onclick:()=>{inp.select();navigator.clipboard.writeText(fullUrl);btn.textContent="Kopyalandı ✓"}},"Kopyala");linksArea.appendChild(h("div",{style:"margin-bottom:8px;padding:6px;background:#f8fafc;border-radius:6px;"},h("div",{style:"font-weight:bold;font-size:13px;margin-bottom:4px;"},l.supplier_name),inp,btn))})},"Linkleri Üret"));detail.appendChild(linksArea);detail.appendChild(h("h3",{},"Gelen Teklifler ve Puanlar"));const scoreRes=await api(`/rfqs/${id}/score`);if(!scoreRes.scores||!scoreRes.scores.length){detail.appendChild(h("p",{},"Henüz teklif yok."))}else{const table=h("table",{});table.innerHTML=`<thead><tr><th>Tedarikçi</th><th>Toplam</th><th>Fiyat P.</th><th>Vade P.</th><th>Hız P.</th><th>Nakliye P.</th><th>Final</th><th></th></tr></thead>`;const tbody=h("tbody",{});scoreRes.scores.forEach(s=>{const tr=h("tr",{},h("td",{},s.supplier_name+(s.recommended?" ⭐":"")),h("td",{},s.total.toLocaleString("tr-TR")+" TL"),h("td",{},String(s.score_price)),h("td",{},String(s.score_payment)),h("td",{},String(s.score_delivery)),h("td",{},String(s.score_shipping)),h("td",{},String(s.final_score)),h("td",{},...(currentRfq.status==="awarded"?[]:[h("button",{onclick:async()=>{if(!confirm(`${s.supplier_name} seçilsin mi?`))return;await api(`/rfqs/${id}/award`,{method:"POST",body:JSON.stringify({quote_id:s.quote_id})});alert("Seçildi");openRfq(id)}},"Seç")])));tbody.appendChild(tr)});table.appendChild(tbody);detail.appendChild(table)}}
+async function openRfq(id) {
+  currentRfq = await api(`/rfqs/${id}`);
+  const detail = document.getElementById("rfq-detail");
+  detail.hidden = false;
+  detail.innerHTML = "";
+
+  detail.appendChild(h("h2", {}, currentRfq.title));
+  detail.appendChild(h("p", {}, currentRfq.description || ""));
+
+  const itemsList = h("ul", {});
+  currentRfq.items.forEach(i => itemsList.appendChild(h("li", {}, `${i.product_name} — ${i.quantity} ${i.unit}`)));
+  detail.appendChild(itemsList);
+
+  detail.appendChild(h("h3", {}, "Sihirli Link Üret"));
+
+  const sups = await api("/suppliers");
+  const supBox = h("div", { style: "border:1px solid #cbd5e1;padding:10px;border-radius:6px;margin-bottom:10px;" });
+  const checks = [];
+  sups.forEach(s => {
+    const cb = h("input", { type: "checkbox", value: s.id, style: "width:auto;margin-right:8px;" });
+    const lbl = h("label", { style: "display:block;margin:6px 0;cursor:pointer;" }, cb, s.name + (s.email ? " (" + s.email + ")" : ""));
+    supBox.appendChild(lbl);
+    checks.push(cb);
+  });
+  detail.appendChild(supBox);
+
+  const linksArea = h("div", { style: "margin-top:10px;" });
+  const generateBtn = h("button", {}, "Linkleri Üret");
+  generateBtn.addEventListener("click", async () => {
+    const ids = checks.filter(c => c.checked).map(c => parseInt(c.value));
+    if (!ids.length) { alert("En az bir tedarikçi seçin"); return; }
+    const res = await api(`/rfqs/${id}/magic-links`, { method: "POST", body: JSON.stringify({ supplier_ids: ids }) });
+    linksArea.innerHTML = "";
+    linksArea.appendChild(h("h4", {}, "Oluşturulan Linkler:"));
+    res.links.forEach(l => {
+      const fullUrl = location.origin + l.url;
+      const inp = h("input", { type: "text", value: fullUrl, readonly: "true", style: "width:70%;margin-right:6px;display:inline-block;" });
+      const btn = h("button", { type: "button", style: "margin:0;" }, "Kopyala");
+      btn.addEventListener("click", () => {
+        inp.select();
+        if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(fullUrl);
+        else { try { document.execCommand("copy"); } catch (e) {} }
+        btn.textContent = "Kopyalandı ✓";
+      });
+      const row = h("div", { style: "margin-bottom:8px;padding:6px;background:#f8fafc;border-radius:6px;" },
+        h("div", { style: "font-weight:bold;font-size:13px;margin-bottom:4px;" }, l.supplier_name), inp, btn);
+      linksArea.appendChild(row);
+    });
+  });
+  detail.appendChild(generateBtn);
+  detail.appendChild(linksArea);
+
+  detail.appendChild(h("h3", {}, "Gelen Teklifler ve Puanlar"));
+  const scoreRes = await api(`/rfqs/${id}/score`);
+  if (!scoreRes.scores || !scoreRes.scores.length) {
+    detail.appendChild(h("p", {}, "Henüz teklif yok."));
+  } else {
+    const table = h("table", {});
+    const thead = h("thead", {});
+    thead.innerHTML = "<tr><th>Tedarikçi</th><th>Toplam</th><th>Fiyat P.</th><th>Vade P.</th><th>Hız P.</th><th>Nakliye P.</th><th>Final</th><th></th></tr>";
+    table.appendChild(thead);
+    const tbody = h("tbody", {});
+    scoreRes.scores.forEach(s => {
+      const tr = h("tr", {});
+      tr.appendChild(h("td", {}, s.supplier_name + (s.recommended ? " ⭐" : "")));
+      tr.appendChild(h("td", {}, s.total.toLocaleString("tr-TR") + " TL"));
+      tr.appendChild(h("td", {}, String(s.score_price)));
+      tr.appendChild(h("td", {}, String(s.score_payment)));
+      tr.appendChild(h("td", {}, String(s.score_delivery)));
+      tr.appendChild(h("td", {}, String(s.score_shipping)));
+      tr.appendChild(h("td", {}, String(s.final_score)));
+      const actionTd = h("td", {});
+      if (currentRfq.status !== "awarded") {
+        const awardBtn = h("button", {}, "Seç");
+        awardBtn.addEventListener("click", async () => {
+          if (!confirm(`${s.supplier_name} seçilsin mi?`)) return;
+          await api(`/rfqs/${id}/award`, { method: "POST", body: JSON.stringify({ quote_id: s.quote_id }) });
+          alert("Seçildi");
+          openRfq(id);
+        });
+        actionTd.appendChild(awardBtn);
+      }
+      tr.appendChild(actionTd);
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    detail.appendChild(table);
+  }
+}
 document.getElementById("supplier-form").onsubmit=async(e)=>{e.preventDefault();try{await api("/suppliers",{method:"POST",body:JSON.stringify({name:document.getElementById("sup_name").value,email:document.getElementById("sup_email").value||null,phone:document.getElementById("sup_phone").value||null})});e.target.reset();loadSuppliers()}catch(err){alert(err.message)}};
 async function loadSuppliers(){const list=document.getElementById("supplier-list");try{const sups=await api("/suppliers");list.innerHTML=sups.length?sups.map(s=>`<div class="row"><strong>${s.name}</strong><span>${s.email||""} ${s.phone||""}</span></div>`).join(""):"<p>Henüz tedarikçi yok.</p>"}catch(err){list.innerHTML=`<p class="err">${err.message}</p>`}}
 if(token){try{showApp()}catch{logout()}}
@@ -690,7 +787,7 @@ hr{border:none;border-top:1px solid #e2e8f0;margin:16px 0}
 </main>
 <script>
 const token=location.pathname.split("/").pop();
-async function api(path,opts={}){const res=await fetch("/api"+path,{...opts,headers:{"Content-Type":"application/json",...(opts.headers||{})}});const text=await res.text();let data;try{data=JSON.parse(text)}catch{data={detail:text}}if(!res.ok)throw new Error(data.detail||"İstek başarısız");return data}
+async function api(path,opts={}){const res=await fetch("/api"+path,{...opts,headers:{"Content-Type":"application/json",...(opts.headers||{})}});const text=await res.text();let data;try{data=JSON.parse(text)}catch{data={detail:text}}if(!res.ok)throw new Error(Array.isArray(data.detail)?data.detail.map(x=>x.msg||JSON.stringify(x)).join("; "):(data.detail||"İstek başarısız"));return data}
 (async()=>{try{const info=await api(`/public/magic/${token}`);document.getElementById("loading").hidden=true;if(info.used){const err=document.getElementById("error");err.hidden=false;err.innerHTML="<h2>Bu link daha önce kullanılmış</h2>";return}document.getElementById("form-view").hidden=false;document.getElementById("title").textContent=info.rfq.title;document.getElementById("desc").textContent=info.rfq.description||"";if(info.rfq.deadline){const dt=new Date(info.rfq.deadline);document.getElementById("deadline").textContent="Son teklif tarihi: "+dt.toLocaleString("tr-TR")}const rowsWrap=document.getElementById("item-rows");info.rfq.items.forEach(it=>{const row=document.createElement("div");row.className="item-row";row.dataset.itemId=it.id;row.innerHTML=`<span>${it.product_name} — ${it.quantity} ${it.unit}</span> <input type="number" step="0.01" placeholder="Birim fiyat (TL)" class="price-input" required/>`;rowsWrap.appendChild(row)});document.getElementById("quote-form").onsubmit=async(e)=>{e.preventDefault();const items=[...document.querySelectorAll("#item-rows .item-row")].map(r=>({rfq_item_id:parseInt(r.dataset.itemId),unit_price:parseFloat(r.querySelector(".price-input").value)}));const body={delivery_days:parseInt(document.getElementById("delivery_days").value),payment_terms_days:parseInt(document.getElementById("payment_terms_days").value),shipping_included:document.getElementById("shipping_included").checked,notes:document.getElementById("notes").value||null,items};try{await api(`/public/magic/${token}/quote`,{method:"POST",body:JSON.stringify(body)});document.getElementById("form-view").hidden=true;document.getElementById("success").hidden=false}catch(err){alert(err.message)}}}catch(err){document.getElementById("loading").hidden=true;const errEl=document.getElementById("error");errEl.hidden=false;errEl.innerHTML=`<h2>Hata</h2><p>${err.message}</p>`}})();
 </script>
 </body>
@@ -763,7 +860,7 @@ th{background:#f1f5f9}
 <script>
 const API="/api";let token=localStorage.getItem("sup_token");let mode="login";
 document.querySelectorAll(".tab").forEach(btn=>{btn.onclick=()=>{document.querySelectorAll(".tab").forEach(b=>b.classList.remove("active"));btn.classList.add("active");mode=btn.dataset.tab}});
-async function api(path,opts={}){const headers={"Content-Type":"application/json",...(opts.headers||{})};if(token)headers["Authorization"]="Bearer "+token;const res=await fetch(API+path,{...opts,headers});const text=await res.text();let data;try{data=JSON.parse(text)}catch{data={detail:text}}if(!res.ok)throw new Error(data.detail||"İstek başarısız");return data}
+async function api(path,opts={}){const headers={"Content-Type":"application/json",...(opts.headers||{})};if(token)headers["Authorization"]="Bearer "+token;const res=await fetch(API+path,{...opts,headers});const text=await res.text();let data;try{data=JSON.parse(text)}catch{data={detail:text}}if(!res.ok)throw new Error(Array.isArray(data.detail)?data.detail.map(x=>x.msg||JSON.stringify(x)).join("; "):(data.detail||"İstek başarısız"));return data}
 document.getElementById("auth-form").onsubmit=async(e)=>{e.preventDefault();const email=document.getElementById("email").value;const password=document.getElementById("password").value;try{const path=mode==="register"?"/supplier/register":"/supplier/login";const data=await api(path,{method:"POST",body:JSON.stringify({email,password})});token=data.token;localStorage.setItem("sup_token",token);localStorage.setItem("sup_name",data.name);loadPanel()}catch(err){alert(err.message)}};
 function logout(){token=null;localStorage.removeItem("sup_token");location.reload()}
 async function loadPanel(){document.getElementById("auth-view").hidden=true;document.getElementById("panel-view").hidden=false;document.getElementById("userbar").innerHTML=`<span>${localStorage.getItem("sup_name")||""}</span> <button onclick="logout()">Çıkış</button>`;
