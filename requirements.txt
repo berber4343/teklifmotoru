@@ -5,3 +5,4 @@ pydantic[email]==2.9.2
 pyjwt==2.9.0
 python-multipart==0.0.12
 psycopg2-binary==2.9.10
+pywebpush==2.5.0
