@@ -174,6 +174,15 @@ class SupplierRating(Base):
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
+class QuoteRejection(Base):
+    __tablename__ = "quote_rejection"
+    id = Column(Integer, primary_key=True)
+    quote_id = Column(Integer, ForeignKey("quote.id"), nullable=False, unique=True, index=True)
+    rfq_id = Column(Integer, ForeignKey("rfq.id"), nullable=False, index=True)
+    sme_id = Column(Integer, ForeignKey("sme.id"), nullable=False)
+    reason = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=utcnow)
+
 Base.metadata.create_all(bind=engine)
 
 # Mevcut (eski) veritabanlarına eksik sütunları ekle.
@@ -262,6 +271,9 @@ class RatingInput(BaseModel):
     score: int
     comment: Optional[str] = None
 
+class RejectRequest(BaseModel):
+    reason: Optional[str] = None
+
 # ---------- HELPERS ----------
 def get_db():
     db = SessionLocal()
@@ -335,6 +347,10 @@ def rfq_dict(rfq: Rfq, db: Session) -> dict:
     items = db.query(RfqItem).filter(RfqItem.rfq_id == rfq.id).all()
     links = db.query(MagicLink).filter(MagicLink.rfq_id == rfq.id).all()
     quote_count = db.query(Quote).filter(Quote.rfq_id == rfq.id).count()
+    rejected_quote_count = db.query(QuoteRejection).filter(QuoteRejection.rfq_id == rfq.id).count()
+    unread_messages = db.query(Message).filter(Message.rfq_id == rfq.id,
+                                                Message.sender == "supplier",
+                                                Message.read_by_sme == False).count()
     award = db.query(Award).filter(Award.rfq_id == rfq.id).first()
     award_payload = None
     rating_payload = None
@@ -361,6 +377,9 @@ def rfq_dict(rfq: Rfq, db: Session) -> dict:
                          "supplier_name": l.supplier.name, "used": l.used,
                          "expires_at": l.expires_at.isoformat()} for l in links],
         "quote_count": quote_count,
+        "active_quote_count": max(quote_count - rejected_quote_count, 0),
+        "rejected_quote_count": rejected_quote_count,
+        "unread_messages": unread_messages,
         "award": award_payload,
         "rating": rating_payload,
     }
@@ -461,7 +480,7 @@ def send_notification_email(to_email: Optional[str], title: str, body: str, link
 
 
 # ---------- APP ----------
-APP_VERSION = "0.9.0"
+APP_VERSION = "0.10.0"
 app = FastAPI(title="TeklifMotoru API", version=APP_VERSION)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True,
                    allow_methods=["*"], allow_headers=["*"])
@@ -594,11 +613,16 @@ def list_quotes(rfq_id: int, sme: Sme = Depends(get_current_sme), db: Session = 
         qis = db.query(QuoteItem).filter(QuoteItem.quote_id == q.id).all()
         total = sum(qi.unit_price * items_by_id[qi.rfq_item_id].quantity
                     for qi in qis if qi.rfq_item_id in items_by_id)
-        out.append({"id": q.id, "supplier": {"id": q.supplier.id, "name": q.supplier.name},
+        rejection = db.query(QuoteRejection).filter(QuoteRejection.quote_id == q.id).first()
+        out.append({"id": q.id,
+                    "supplier": {"id": q.supplier.id, "name": q.supplier.name,
+                                 "email": q.supplier.email or "", "phone": q.supplier.phone or ""},
                     "delivery_days": q.delivery_days, "payment_terms_days": q.payment_terms_days,
                     "shipping_included": q.shipping_included, "notes": q.notes,
                     "total": round(total, 2),
                     "items": [{"rfq_item_id": qi.rfq_item_id, "unit_price": qi.unit_price} for qi in qis],
+                    "rejected": bool(rejection),
+                    "rejection_reason": (rejection.reason or "") if rejection else "",
                     "created_at": q.created_at.isoformat()})
     return {"quotes": out}
 
@@ -607,9 +631,12 @@ def score_rfq(rfq_id: int, sme: Sme = Depends(get_current_sme), db: Session = De
     rfq = db.query(Rfq).filter(Rfq.id == rfq_id, Rfq.sme_id == sme.id).first()
     if not rfq:
         raise HTTPException(status_code=404, detail="RFQ bulunamadı")
-    quotes = db.query(Quote).filter(Quote.rfq_id == rfq_id).all()
+    rejected_ids = {row[0] for row in db.query(QuoteRejection.quote_id).filter(
+        QuoteRejection.rfq_id == rfq_id).all()}
+    quotes = [q for q in db.query(Quote).filter(Quote.rfq_id == rfq_id).all()
+              if q.id not in rejected_ids]
     if not quotes:
-        return {"scores": [], "message": "Henüz teklif yok"}
+        return {"scores": [], "message": "Değerlendirilecek aktif teklif yok"}
     items_by_id = {i.id: i for i in db.query(RfqItem).filter(RfqItem.rfq_id == rfq_id).all()}
     qdata = []
     for q in quotes:
@@ -657,6 +684,9 @@ def award_rfq(rfq_id: int, data: AwardRequest, sme: Sme = Depends(get_current_sm
         raise HTTPException(status_code=404, detail="Teklif bulunamadı")
     if db.query(Award).filter(Award.rfq_id == rfq_id).first():
         raise HTTPException(status_code=409, detail="Bu talep için kazanan zaten seçildi")
+    if db.query(QuoteRejection).filter(QuoteRejection.quote_id == q.id).first():
+        raise HTTPException(status_code=409,
+                            detail="Bu teklif reddedilmiş. Tedarikçi revize ettikten sonra onaylayabilirsiniz.")
     db.add(Award(rfq_id=rfq_id, quote_id=q.id))
     rfq.status = "awarded"
     notices = []
@@ -681,6 +711,45 @@ def award_rfq(rfq_id: int, data: AwardRequest, sme: Sme = Depends(get_current_sm
         send_notification_email(email, title, body, "/tedarikci")
     return {"ok": True, "awarded_supplier": q.supplier.name, "quote_id": q.id}
 
+
+@app.post("/api/rfqs/{rfq_id}/quotes/{quote_id}/reject")
+def reject_quote(rfq_id: int, quote_id: int, data: RejectRequest,
+                 sme: Sme = Depends(get_current_sme), db: Session = Depends(get_db)):
+    rfq = db.query(Rfq).filter(Rfq.id == rfq_id, Rfq.sme_id == sme.id).first()
+    if not rfq:
+        raise HTTPException(status_code=404, detail="RFQ bulunamadı")
+    q = db.query(Quote).filter(Quote.id == quote_id, Quote.rfq_id == rfq_id).first()
+    if not q:
+        raise HTTPException(status_code=404, detail="Teklif bulunamadı")
+    if db.query(Award).filter(Award.rfq_id == rfq_id).first():
+        raise HTTPException(status_code=409, detail="Talep sonuçlandığı için teklif reddedilemez")
+    reason = (data.reason or "").strip()
+    if len(reason) > 1000:
+        raise HTTPException(status_code=400, detail="Reddetme nedeni en fazla 1000 karakter olabilir")
+    rejection = db.query(QuoteRejection).filter(QuoteRejection.quote_id == quote_id).first()
+    if not rejection:
+        rejection = QuoteRejection(quote_id=quote_id, rfq_id=rfq_id, sme_id=sme.id,
+                                   reason=reason or None)
+        db.add(rejection)
+    else:
+        rejection.reason = reason or None
+    link = db.query(MagicLink).filter(MagicLink.rfq_id == rfq_id,
+                                      MagicLink.supplier_id == q.supplier_id).order_by(
+                                          MagicLink.created_at.desc(), MagicLink.id.desc()).first()
+    mail_target = None
+    if link and link.supplier.email:
+        title = "Teklifiniz reddedildi"
+        body = f"{sme.company_name}, '{rfq.title}' talebi için teklifinizi reddetti."
+        if reason:
+            body += f" Neden: {reason}."
+        body += " Teklifinizi gözden geçirip aynı linkten revize edebilirsiniz."
+        add_notification(db, "supplier", link.supplier.email, title, body, f"/teklif/{link.token}")
+        mail_target = (link.supplier.email, title, body, f"/teklif/{link.token}")
+    db.commit()
+    if mail_target:
+        send_notification_email(*mail_target)
+    return {"ok": True, "rejected": True}
+
 # ---------- PUBLIC / MAGIC LINK ----------
 @app.get("/api/public/magic/{token}")
 def public_magic(token: str, db: Session = Depends(get_db)):
@@ -694,8 +763,10 @@ def public_magic(token: str, db: Session = Depends(get_db)):
     existing = db.query(Quote).filter(Quote.rfq_id == rfq.id,
                                        Quote.supplier_id == link.supplier_id).first()
     existing_payload = None
+    rejection = None
     if existing:
         qitems = db.query(QuoteItem).filter(QuoteItem.quote_id == existing.id).all()
+        rejection = db.query(QuoteRejection).filter(QuoteRejection.quote_id == existing.id).first()
         existing_payload = {
             "delivery_days": existing.delivery_days,
             "payment_terms_days": existing.payment_terms_days,
@@ -711,7 +782,9 @@ def public_magic(token: str, db: Session = Depends(get_db)):
                     "items": [{"id": i.id, "product_name": i.product_name,
                                "quantity": i.quantity, "unit": i.unit} for i in items]},
             "supplier": {"id": link.supplier.id, "name": link.supplier.name},
-            "used": link.used, "can_edit": can_edit, "existing_quote": existing_payload}
+            "used": link.used, "can_edit": can_edit, "existing_quote": existing_payload,
+            "rejected": bool(rejection),
+            "rejection_reason": (rejection.reason or "") if rejection else ""}
 
 @app.post("/api/public/magic/{token}/quote")
 def submit_quote(token: str, data: QuoteInput, db: Session = Depends(get_db)):
@@ -737,6 +810,7 @@ def submit_quote(token: str, data: QuoteInput, db: Session = Depends(get_db)):
     existing = db.query(Quote).filter(Quote.rfq_id == link.rfq_id,
                                        Quote.supplier_id == link.supplier_id).first()
     if existing:
+        had_rejection = db.query(QuoteRejection).filter(QuoteRejection.quote_id == existing.id).first() is not None
         existing.delivery_days = data.delivery_days
         existing.payment_terms_days = data.payment_terms_days
         existing.shipping_included = data.shipping_included
@@ -744,13 +818,20 @@ def submit_quote(token: str, data: QuoteInput, db: Session = Depends(get_db)):
         db.query(QuoteItem).filter(QuoteItem.quote_id == existing.id).delete()
         for it in validated:
             db.add(QuoteItem(quote_id=existing.id, rfq_item_id=it.rfq_item_id, unit_price=it.unit_price))
+        db.query(QuoteRejection).filter(QuoteRejection.quote_id == existing.id).delete()
         link.used = True
-        title = "Teklif güncellendi"
-        body = (f"{link.supplier.name}, '{rfq.title}' talebine teklifini güncelledi. "
-                f"Yeni toplam: {total:.2f} TL.")
-        add_notification(db, "sme", rfq.sme_id, title, body, "/kobi")
+        if had_rejection:
+            title = "Reddedilen teklif revize edildi"
+            body = (f"{link.supplier.name}, '{rfq.title}' talebine teklifini revize etti. "
+                    f"Yeni toplam: {total:.2f} TL.")
+        else:
+            title = "Teklif güncellendi"
+            body = (f"{link.supplier.name}, '{rfq.title}' talebine teklifini güncelledi. "
+                    f"Yeni toplam: {total:.2f} TL.")
+        target_link = f"/kobi#rfq-{rfq.id}-offers"
+        add_notification(db, "sme", rfq.sme_id, title, body, target_link)
         db.commit()
-        send_notification_email(rfq.sme.email, title, body, "/kobi")
+        send_notification_email(rfq.sme.email, title, body, target_link)
         return {"ok": True, "quote_id": existing.id, "updated": True}
     q = Quote(rfq_id=link.rfq_id, supplier_id=link.supplier_id,
               delivery_days=data.delivery_days, payment_terms_days=data.payment_terms_days,
@@ -763,9 +844,10 @@ def submit_quote(token: str, data: QuoteInput, db: Session = Depends(get_db)):
     body = (f"{link.supplier.name}, '{rfq.title}' talebine teklif verdi. "
             f"Toplam: {total:.2f} TL, teslim: {data.delivery_days} gün, "
             f"vade: {data.payment_terms_days} gün.")
-    add_notification(db, "sme", rfq.sme_id, title, body, "/kobi")
+    target_link = f"/kobi#rfq-{rfq.id}-offers"
+    add_notification(db, "sme", rfq.sme_id, title, body, target_link)
     db.commit()
-    send_notification_email(rfq.sme.email, title, body, "/kobi")
+    send_notification_email(rfq.sme.email, title, body, target_link)
     return {"ok": True, "quote_id": q.id, "updated": False}
 
 # ---------- SUPPLIER PORTAL AUTH & PANEL ----------
@@ -840,6 +922,7 @@ def supplier_panel(email: str = Depends(get_current_supplier_email),
             continue
         sme = db.query(Sme).filter(Sme.id == rfq.sme_id).first()
         q = db.query(Quote).filter(Quote.rfq_id == rfq.id, Quote.supplier_id == l.supplier_id).first()
+        rejection = db.query(QuoteRejection).filter(QuoteRejection.quote_id == q.id).first() if q else None
         unread_msgs = db.query(Message).filter(Message.rfq_id == rfq.id,
                                                Message.supplier_id == l.supplier_id,
                                                Message.sender == "sme",
@@ -854,7 +937,8 @@ def supplier_panel(email: str = Depends(get_current_supplier_email),
             "sme_name": sme.company_name,
             "category": rfq.category,
             "category_label": CATEGORY_LABELS.get(rfq.category, rfq.category),
-            "status": "quoted" if q else ("expired" if l.expires_at < utcnow() else "pending"),
+            "status": "rejected" if rejection else ("quoted" if q else ("expired" if l.expires_at < utcnow() else "pending")),
+            "rejection_reason": (rejection.reason or "") if rejection else "",
             "can_edit": rfq.status == "open" and (rfq.deadline is None or rfq.deadline > utcnow()),
             "created_at": l.created_at.isoformat(),
             "url": f"/teklif/{l.token}",
@@ -874,13 +958,15 @@ def supplier_panel(email: str = Depends(get_current_supplier_email),
                     for qi in qis if qi.rfq_item_id in items_by_id)
         award = db.query(Award).filter(Award.rfq_id == rfq.id).first()
         is_winner = bool(award and award.quote_id == q.id)
+        rejection = db.query(QuoteRejection).filter(QuoteRejection.quote_id == q.id).first()
         my_quotes.append({
             "rfq_title": rfq.title,
             "sme_name": sme.company_name,
             "total": round(total, 2),
             "delivery_days": q.delivery_days,
             "payment_terms_days": q.payment_terms_days,
-            "status": "won" if is_winner else ("lost" if rfq.status == "awarded" else "pending"),
+            "status": "won" if is_winner else ("lost" if rfq.status == "awarded" else ("rejected" if rejection else "pending")),
+            "rejection_reason": (rejection.reason or "") if rejection else "",
         })
 
     display_name = next((s.name for s in sups if s.sme_id is None), sups[0].name)
@@ -1028,13 +1114,14 @@ def public_send_message(token: str, data: MessageInput, db: Session = Depends(ge
     m = Message(rfq_id=rfq.id, supplier_id=link.supplier_id, sender="supplier", body=body,
                 read_by_sme=False, read_by_supplier=True)
     db.add(m)
+    target_link = f"/kobi#rfq-{rfq.id}-messages-{link.supplier_id}"
     add_notification(db, "sme", rfq.sme_id, f"{link.supplier.name} mesaj gönderdi",
-                     f"{rfq.title}: {message_preview(body)}", "/kobi")
+                     f"{rfq.title}: {message_preview(body)}", target_link)
     db.commit(); db.refresh(m)
     mail_title = "Teklif talebinizde yeni mesaj var"
     mail_body = (f"{link.supplier.name}, '{rfq.title}' talebi hakkında size mesaj gönderdi. "
                  "Mesajı görüntülemek ve yanıtlamak için KOBİ panelinizi açın.")
-    send_notification_email(rfq.sme.email, mail_title, mail_body, "/kobi")
+    send_notification_email(rfq.sme.email, mail_title, mail_body, target_link)
     return {"ok": True, "message": message_dict(m)}
 
 # ---------- BİLDİRİMLER ----------
@@ -1836,11 +1923,13 @@ hr { border: none; border-top: 1px solid var(--line); margin: 18px 0; }
 <label>Açıklama <textarea id="rfq_desc"></textarea></label>
 <label>Son Teklif Tarihi <input type="datetime-local" id="rfq_deadline"/></label>
 <div class="grid-2">
-<label>Fiyat Ağırlığı <input type="number" id="w_price" value="50"/></label>
-<label>Vade Ağırlığı <input type="number" id="w_payment" value="20"/></label>
-<label>Teslim Hızı Ağırlığı <input type="number" id="w_delivery" value="20"/></label>
-<label>Nakliye Ağırlığı <input type="number" id="w_shipping" value="10"/></label>
+<label>Fiyat önceliği <span class="muted" style="font-weight:400;">— en düşük fiyat ne kadar önemli?</span><input type="number" id="w_price" value="50" min="0" step="1"/></label>
+<label>Vade önceliği <span class="muted" style="font-weight:400;">— uzun ödeme vadesi ne kadar önemli?</span><input type="number" id="w_payment" value="20" min="0" step="1"/></label>
+<label>Teslim hızı önceliği <span class="muted" style="font-weight:400;">— kısa teslim süresi ne kadar önemli?</span><input type="number" id="w_delivery" value="20" min="0" step="1"/></label>
+<label>Nakliye dahilliği önceliği <span class="muted" style="font-weight:400;">— nakliyenin fiyata dahil olması ne kadar önemli?</span><input type="number" id="w_shipping" value="10" min="0" step="1"/></label>
 </div>
+<p class="muted" style="margin-top:-4px;">Bu sayılar oransal önem puanıdır; toplamının 100 olması gerekmez. Sistem oranları otomatik hesaplar.</p>
+<div id="weight-summary" class="muted" style="margin-bottom:12px;font-weight:600;"></div>
 <h3>Ürünler</h3>
 <div id="items"></div>
 <button type="button" id="add-item">+ Ürün Ekle</button>
@@ -1890,12 +1979,26 @@ document.querySelectorAll(".tab[data-tab]").forEach(btn=>{btn.onclick=()=>{docum
 document.getElementById("company-row").style.display="none";
 document.getElementById("auth-form").onsubmit=async(e)=>{e.preventDefault();const email=document.getElementById("email").value;const password=document.getElementById("password").value;try{let data;if(currentView==="register"){const company_name=document.getElementById("company_name").value;data=await api("/auth/register",{method:"POST",body:JSON.stringify({email,password,company_name})})}else{data=await api("/auth/login",{method:"POST",body:JSON.stringify({email,password})})}token=data.token;localStorage.setItem("token",token);localStorage.setItem("sme",JSON.stringify(data.sme));showApp()}catch(err){alert(err.message)}};
 function logout(){token=null;localStorage.clear();document.getElementById("auth-view").hidden=false;document.getElementById("app-view").hidden=true;document.getElementById("userbar").innerHTML=""}
-function showApp(){document.getElementById("auth-view").hidden=true;document.getElementById("app-view").hidden=false;const sme=JSON.parse(localStorage.getItem("sme")||"{}");document.getElementById("userbar").innerHTML=`<span class="chip">KOBİ Paneli</span><span class="company">${sme.company_name||""}</span><button class="notif-bell" onclick="toggleNotifications()">🔔 <span id="notif-count"></span></button><button onclick="logout()">Çıkış</button>`;loadRfqs();loadSuppliers();loadNotifications()}
+function showApp(){document.getElementById("auth-view").hidden=true;document.getElementById("app-view").hidden=false;const sme=JSON.parse(localStorage.getItem("sme")||"{}");document.getElementById("userbar").innerHTML=`<span class="chip">KOBİ Paneli</span><span class="company">${sme.company_name||""}</span><button class="notif-bell" onclick="toggleNotifications()">🔔 <span id="notif-count"></span></button><button onclick="logout()">Çıkış</button>`;loadRfqs();loadSuppliers();loadNotifications();if(location.hash&&location.hash.startsWith("#rfq-"))setTimeout(()=>openKobiDeepLink("/kobi"+location.hash).catch(()=>{}),200)}
 document.querySelectorAll(".tab[data-view]").forEach(btn=>{btn.onclick=()=>{document.querySelectorAll(".tab[data-view]").forEach(b=>b.classList.remove("active"));btn.classList.add("active");const v=btn.dataset.view;document.getElementById("rfqs-view").hidden=v!=="rfqs";document.getElementById("suppliers-view").hidden=v!=="suppliers";document.getElementById("directory-view").hidden=v!=="directory";if(v==="directory")loadDirectory()}});
 function addItemRow(){const wrap=document.getElementById("items");const row=h("div",{class:"item-row"},h("input",{placeholder:"Ürün adı",class:"i-name"}),h("input",{type:"number",placeholder:"Miktar",class:"i-qty",step:"0.01"}),h("input",{placeholder:"Birim",class:"i-unit",value:"adet"}),h("button",{type:"button",onclick:()=>row.remove()},"×"));wrap.appendChild(row)}
 document.getElementById("add-item").onclick=addItemRow;addItemRow();
 document.getElementById("rfq_category").innerHTML = CATEGORIES.map(c => `<option value="${c.key}">${c.label}</option>`).join("");
 document.getElementById("sup_categories").innerHTML = CATEGORIES.map(c => `<label class="checkbox" style="margin:0;"><input type="checkbox" class="sup-cat" value="${c.key}"/> ${c.label}</label>`).join("");
+
+const weightIds = ["w_price", "w_payment", "w_delivery", "w_shipping"];
+function updateWeightSummary() {
+  const vals = weightIds.map(id => Math.max(0, parseFloat(document.getElementById(id).value) || 0));
+  const total = vals.reduce((a, b) => a + b, 0);
+  const el = document.getElementById("weight-summary");
+  if (!el) return;
+  if (total <= 0) { el.textContent = "En az bir önceliğe sıfırdan büyük bir puan verin."; return; }
+  const labels = ["Fiyat", "Vade", "Teslim", "Nakliye"];
+  const parts = vals.map((v, i) => labels[i] + " %" + Math.round(v / total * 100));
+  el.textContent = "Ağırlık dağılımı: " + parts.join(" · ");
+}
+weightIds.forEach(id => document.getElementById(id).addEventListener("input", updateWeightSummary));
+updateWeightSummary();
 const RFQ_TEMPLATES = {
   sebze_meyve: { title: "Sebze & Meyve Siparişi", desc: "Haftalık taze sebze ve meyve alımı", category: "sebze_meyve", items: [["Domates", 100, "kg"], ["Salatalık", 50, "kg"], ["Biber", 40, "kg"]] },
   temizlik: { title: "Temizlik Malzemeleri Siparişi", desc: "Aylık temizlik ve hijyen ürünleri alımı", category: "temizlik", items: [["Sıvı Deterjan", 10, "adet"], ["Kağıt Havlu", 20, "adet"], ["Çöp Poşeti", 5, "rulo"]] },
@@ -1920,7 +2023,27 @@ document.getElementById("rfq_template").addEventListener("change", function () {
   this.value = "";
 });
 document.getElementById("rfq-form").onsubmit=async(e)=>{e.preventDefault();const items=[...document.querySelectorAll(".item-row")].map(r=>({product_name:r.querySelector(".i-name").value,quantity:parseFloat(r.querySelector(".i-qty").value),unit:r.querySelector(".i-unit").value||"adet"})).filter(i=>i.product_name&&i.quantity>0);if(!items.length){alert("En az bir ürün adı ve geçerli miktar girin.");return}const body={title:document.getElementById("rfq_title").value,description:document.getElementById("rfq_desc").value||null,category:document.getElementById("rfq_category").value,deadline:document.getElementById("rfq_deadline").value?new Date(document.getElementById("rfq_deadline").value).toISOString():null,weight_price:parseFloat(document.getElementById("w_price").value),weight_payment:parseFloat(document.getElementById("w_payment").value),weight_delivery:parseFloat(document.getElementById("w_delivery").value),weight_shipping:parseFloat(document.getElementById("w_shipping").value),items};try{await api("/rfqs",{method:"POST",body:JSON.stringify(body)});e.target.reset();document.getElementById("items").innerHTML="";addItemRow();loadRfqs()}catch(err){alert(err.message)}};
-async function loadRfqs(){const list=document.getElementById("rfq-list");try{const rfqs=await api("/rfqs");if(!rfqs.length){list.innerHTML="<p>Henüz talep yok.</p>";return}list.innerHTML="";rfqs.forEach(r=>{const row=h("div",{class:"row"},h("strong",{},r.title),h("span",{},` — ${r.category_label||""} · ${r.items.length} kalem · ${r.quote_count} teklif · ${r.status}`),h("button",{onclick:()=>openRfq(r.id)},"Detay"));list.appendChild(row)})}catch(err){list.innerHTML=`<p class="err">${err.message}</p>`}}
+async function loadRfqs(){
+  const list=document.getElementById("rfq-list");
+  try{
+    const rfqs=await api("/rfqs");
+    list.innerHTML="";
+    if(!rfqs.length){list.appendChild(h("p",{},"Henüz talep yok."));return;}
+    rfqs.forEach(r=>{
+      const row=h("div",{class:"row"});
+      const left=h("div",{});
+      left.appendChild(h("strong",{},r.title));
+      const active=r.active_quote_count!==undefined?r.active_quote_count:r.quote_count;
+      const statusText=r.status==="awarded"?"Kazanan seçildi":"Açık";
+      left.appendChild(h("div",{class:"muted"},`${r.category_label||""} · ${r.items.length} kalem · ${active} aktif teklif · ${statusText}`));
+      if(r.unread_messages) left.appendChild(h("span",{class:"badge pending",style:"margin-top:4px;"},`${r.unread_messages} yeni mesaj`));
+      if(r.rejected_quote_count) left.appendChild(h("span",{class:"badge lost",style:"margin-left:6px;margin-top:4px;"},`${r.rejected_quote_count} reddedildi`));
+      row.appendChild(left);
+      row.appendChild(h("button",{type:"button",onclick:()=>openRfq(r.id)},"Detay"));
+      list.appendChild(row);
+    });
+  }catch(err){list.innerHTML=`<p class="err">${err.message}</p>`}
+}
 async function openRfq(id) {
   currentRfq = await api(`/rfqs/${id}`);
   const detail = document.getElementById("rfq-detail");
@@ -1933,6 +2056,17 @@ async function openRfq(id) {
   const itemsList = h("ul", {});
   currentRfq.items.forEach(i => itemsList.appendChild(h("li", {}, `${i.product_name} — ${i.quantity} ${i.unit}`)));
   detail.appendChild(itemsList);
+
+  const activeOffers = currentRfq.active_quote_count !== undefined ? currentRfq.active_quote_count : currentRfq.quote_count;
+  const summaryBar = h("div", { style: "display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 12px;" });
+  const jumpOffers = h("button", { type: "button", style: "background:#dcfce7;color:#166534;box-shadow:none;" }, "Teklifleri Gör (" + activeOffers + ")");
+  jumpOffers.addEventListener("click", () => { const el=document.getElementById("offer-section"); if(el) el.scrollIntoView({behavior:"smooth",block:"start"}); });
+  const jumpMessages = h("button", { type: "button", style: "background:#dbeafe;color:#1e40af;box-shadow:none;" }, currentRfq.unread_messages ? `Mesajlar (${currentRfq.unread_messages} yeni)` : "Mesajlar");
+  jumpMessages.addEventListener("click", () => { const el=document.getElementById("messages-section"); if(el) el.scrollIntoView({behavior:"smooth",block:"start"}); });
+  const jumpInvite = h("button", { type: "button", style: "background:#e2e8f0;color:#334155;box-shadow:none;" }, "Tedarikçi Davet Et");
+  jumpInvite.addEventListener("click", () => { const el=document.getElementById("invite-section"); if(el) el.scrollIntoView({behavior:"smooth",block:"start"}); });
+  summaryBar.appendChild(jumpOffers); summaryBar.appendChild(jumpMessages); summaryBar.appendChild(jumpInvite);
+  detail.appendChild(summaryBar);
 
   const duplicateBtn = h("button", { type: "button", style: "background:#0f766e;box-shadow:none;" }, "Bu Talebi Tekrarla");
   duplicateBtn.addEventListener("click", async () => {
@@ -1954,7 +2088,7 @@ async function openRfq(id) {
   detail.appendChild(csvBtn);
   detail.appendChild(duplicateBtn);
 
-  detail.appendChild(h("h3", {}, "Tedarikçi Seç ve Link Üret"));
+  detail.appendChild(h("h3", { id: "invite-section" }, "Tedarikçi Seç ve Link Üret"));
   const allSups = await api("/suppliers");
   const sups = allSups.filter(s => (s.categories || "").split(",").includes(currentRfq.category));
   const supBox = h("div", { style: "border:1px solid #cbd5e1;padding:10px;border-radius:10px;margin-bottom:10px;background:#f8fafc;" });
@@ -2010,50 +2144,136 @@ async function openRfq(id) {
   detail.appendChild(generateBtn);
   detail.appendChild(linksArea);
 
-  detail.appendChild(h("h3", {}, "Tedarikçilerle Mesajlaşma"));
+  detail.appendChild(h("h3", { id: "messages-section" }, "Tedarikçilerle Mesajlaşma"));
   detail.appendChild(h("p", { class: "muted" }, "Sorular ve cevaplar platform içinde kalır. Fiyat veya teslim süresi revizyonları tedarikçinin teklif formundan güncellenmelidir."));
   convList = h("div", {});
   msgThread = h("div", { style: "margin-top:10px;" });
   detail.appendChild(convList);
   detail.appendChild(msgThread);
-  loadRfqConversations(id, convList, msgThread);
+  await loadRfqConversations(id, convList, msgThread);
 
-  detail.appendChild(h("h3", {}, "Gelen Teklifler ve Puanlar"));
-  const scoreRes = await api(`/rfqs/${id}/score`);
+  const offerSection = h("div", {});
+  offerSection.id = "offer-section";
+  offerSection.appendChild(h("h3", {}, "Gelen Teklifler ve Puanlar"));
+  offerSection.appendChild(h("p", { class: "muted" }, "Teklifler final puanına göre sıralanır. Sistem önerisi yol gösterir; nihai kararı siz verirsiniz. Onaylamak için Onayla, yeniden teklif istemek için Reddet'i kullanın."));
+  const [scoreRes, quotesRes] = await Promise.all([api(`/rfqs/${id}/score`), api(`/rfqs/${id}/quotes`)]);
+  const quoteById = {};
+  (quotesRes.quotes || []).forEach(q => { quoteById[q.id] = q; });
+  const rejectedQuotes = (quotesRes.quotes || []).filter(q => q.rejected);
   if (!scoreRes.scores || !scoreRes.scores.length) {
-    detail.appendChild(h("p", {}, "Henüz teklif yok."));
+    offerSection.appendChild(h("p", { class: "muted" }, rejectedQuotes.length ? "Değerlendirilecek aktif teklif kalmadı. Reddedilen teklifler aşağıda listeleniyor." : (scoreRes.message || "Henüz teklif yok.")));
   } else {
-    const table = h("table", {});
-    const thead = h("thead", {});
-    thead.innerHTML = "<tr><th>Tedarikçi</th><th>Toplam</th><th>Fiyat P.</th><th>Vade P.</th><th>Hız P.</th><th>Nakliye P.</th><th>Final</th><th></th></tr>";
-    table.appendChild(thead);
-    const tbody = h("tbody", {});
-    scoreRes.scores.forEach(s => {
-      const tr = h("tr", {});
-      tr.appendChild(h("td", {}, s.supplier_name + (s.recommended ? " ⭐" : "")));
-      tr.appendChild(h("td", {}, s.total.toLocaleString("tr-TR") + " TL"));
-      tr.appendChild(h("td", {}, String(s.score_price)));
-      tr.appendChild(h("td", {}, String(s.score_payment)));
-      tr.appendChild(h("td", {}, String(s.score_delivery)));
-      tr.appendChild(h("td", {}, String(s.score_shipping)));
-      tr.appendChild(h("td", {}, String(s.final_score)));
-      const actionTd = h("td", {});
+    scoreRes.scores.forEach((s, idx) => {
+      const q = quoteById[s.quote_id] || {};
+      const isWinner = !!(currentRfq.award && currentRfq.award.quote_id === s.quote_id);
+      const card = h("div", { style: `border:1px solid ${isWinner ? "#10b981" : s.recommended ? "#60a5fa" : "#e2e8f0"};border-radius:14px;padding:14px;margin-bottom:12px;background:${isWinner ? "#f0fdf4" : s.recommended ? "#eff6ff" : "#ffffff"};` });
+      const head = h("div", { style: "display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;" });
+      const titleBox = h("div", {});
+      titleBox.appendChild(h("div", { style: "font-size:17px;font-weight:800;" }, `#${idx + 1} ${s.supplier_name}`));
+      const badgeLine = h("div", { style: "display:flex;gap:6px;flex-wrap:wrap;margin-top:4px;" });
+      badgeLine.appendChild(h("span", { class: "badge quoted" }, `Final: ${s.final_score} / 100`));
+      if (s.recommended) badgeLine.appendChild(h("span", { class: "badge won" }, "⭐ Sistem önerisi"));
+      if (isWinner) badgeLine.appendChild(h("span", { class: "badge won" }, "🏆 Onaylandı"));
+      titleBox.appendChild(badgeLine);
+      head.appendChild(titleBox);
+      head.appendChild(h("div", { style: "font-size:21px;font-weight:800;color:#1d4ed8;white-space:nowrap;" }, s.total.toLocaleString("tr-TR") + " TL"));
+      card.appendChild(head);
+      const metaGrid = h("div", { style: "display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin:12px 0;" });
+      const dateText = q.created_at ? new Date(q.created_at).toLocaleString("tr-TR") : "-";
+      [["Teslim", s.delivery_days + " gün"], ["Ödeme vadesi", s.payment_terms_days + " gün"], ["Nakliye", s.shipping_included ? "Fiyata dahil" : "Fiyata dahil değil"], ["Teklif tarihi", dateText]].forEach(([label, value]) => {
+        const cell = h("div", { style: "background:#f8fafc;border:1px solid #e2e8f0;border-radius:9px;padding:7px 9px;" });
+        cell.appendChild(h("div", { class: "muted", style: "font-size:11px;" }, label));
+        cell.appendChild(h("strong", { style: "font-size:13px;" }, value));
+        metaGrid.appendChild(cell);
+      });
+      card.appendChild(metaGrid);
+      const scoresBox = h("div", { style: "display:grid;grid-template-columns:1fr 1fr;gap:6px 18px;font-size:12px;margin-bottom:10px;" });
+      [["Fiyat", s.score_price, "#2563eb"], ["Vade", s.score_payment, "#7c3aed"], ["Teslim hızı", s.score_delivery, "#0d9488"], ["Nakliye", s.score_shipping, "#f59e0b"]].forEach(([label, value, color]) => {
+        const line = h("div", {});
+        const top = h("div", { style: "display:flex;justify-content:space-between;align-items:center;" });
+        top.appendChild(h("span", { class: "muted" }, label));
+        top.appendChild(h("strong", {}, Number(value).toFixed(1)));
+        line.appendChild(top);
+        const bar = h("div", { style: "height:6px;background:#e2e8f0;border-radius:999px;overflow:hidden;margin-top:3px;" });
+        bar.appendChild(h("div", { style: `height:100%;width:${Math.max(0, Math.min(100, Number(value)))}%;background:${color};` }));
+        line.appendChild(bar);
+        scoresBox.appendChild(line);
+      });
+      card.appendChild(scoresBox);
+      const actions = h("div", { style: "display:flex;gap:8px;flex-wrap:wrap;align-items:center;" });
+      const detailBox = h("div", { style: "display:none;margin-top:12px;border-top:1px dashed #cbd5e1;padding-top:10px;" });
+      const detailBtn = h("button", { type: "button", style: "background:#e2e8f0;color:#0f172a;box-shadow:none;" }, "Teklifi İncele");
+      detailBtn.addEventListener("click", () => {
+        const isOpen = detailBox.style.display !== "none";
+        detailBox.style.display = isOpen ? "none" : "block";
+        detailBtn.textContent = isOpen ? "Teklifi İncele" : "Detayı Kapat";
+      });
+      actions.appendChild(detailBtn);
       if (currentRfq.status !== "awarded") {
-        const awardBtn = h("button", {}, "Seç");
-        awardBtn.addEventListener("click", async () => {
-          if (!confirm(`${s.supplier_name} seçilsin mi?`)) return;
-          await api(`/rfqs/${id}/award`, { method: "POST", body: JSON.stringify({ quote_id: s.quote_id }) });
-          alert("Seçildi");
-          openRfq(id);
+        const acceptBtn = h("button", { type: "button", style: "background:#16a34a;" }, "✅ Onayla");
+        acceptBtn.addEventListener("click", async () => {
+          if (!confirm(`${s.supplier_name} teklifi onaylansın mı? Bu seçimle talep kapanır ve diğer tedarikçiler bilgilendirilir.`)) return;
+          acceptBtn.disabled = true;
+          try {
+            await api(`/rfqs/${id}/award`, { method: "POST", body: JSON.stringify({ quote_id: s.quote_id }) });
+            alert("Teklif onaylandı.");
+            await openRfq(id);
+          } catch (err) { alert(err.message); acceptBtn.disabled = false; }
         });
-        actionTd.appendChild(awardBtn);
+        const rejectBtn = h("button", { type: "button", style: "background:#fff;color:#b91c1c;border:1px solid #fca5a5;box-shadow:none;" }, "Reddet");
+        rejectBtn.addEventListener("click", async () => {
+          const reason = prompt("Reddetme nedeninizi yazın (isteğe bağlı). Tedarikçi aynı linkten teklifini revize edebilir:", "");
+          if (reason === null) return;
+          rejectBtn.disabled = true;
+          try {
+            await api(`/rfqs/${id}/quotes/${s.quote_id}/reject`, { method: "POST", body: JSON.stringify({ reason }) });
+            alert("Teklif reddedildi. Tedarikçi revize edebilir.");
+            await openRfq(id);
+          } catch (err) { alert(err.message); rejectBtn.disabled = false; }
+        });
+        actions.appendChild(acceptBtn);
+        actions.appendChild(rejectBtn);
+      } else if (isWinner) {
+        actions.appendChild(h("span", { class: "badge won" }, "Bu teklif onaylandı"));
+      } else {
+        actions.appendChild(h("span", { class: "badge lost" }, "Başka teklif onaylandı"));
       }
-      tr.appendChild(actionTd);
-      tbody.appendChild(tr);
+      card.appendChild(actions);
+      detailBox.appendChild(h("h4", { style: "margin:0 0 8px;" }, "Teklif Detayı"));
+      const detailTable = h("table", {});
+      const dtHead = h("thead", {});
+      dtHead.innerHTML = "<tr><th>Ürün</th><th>Miktar</th><th>Birim fiyat</th><th>Satır toplamı</th></tr>";
+      detailTable.appendChild(dtHead);
+      const dtBody = h("tbody", {});
+      currentRfq.items.forEach(it => {
+        const qi = (q.items || []).find(x => x.rfq_item_id === it.id);
+        const unit = qi ? Number(qi.unit_price) : null;
+        dtBody.appendChild(h("tr", {}, h("td", {}, it.product_name), h("td", {}, `${it.quantity} ${it.unit}`), h("td", {}, unit !== null ? unit.toLocaleString("tr-TR") + " TL" : "-"), h("td", {}, unit !== null ? (unit * it.quantity).toLocaleString("tr-TR") + " TL" : "-")));
+      });
+      detailTable.appendChild(dtBody);
+      detailBox.appendChild(detailTable);
+      detailBox.appendChild(h("p", { style: "margin:8px 0 2px;" }, h("strong", {}, "Tedarikçi notu: "), q.notes || "Not girilmemiş."));
+      const contact = [q.supplier && q.supplier.email, q.supplier && q.supplier.phone].filter(Boolean).join(" · ");
+      if (contact) detailBox.appendChild(h("p", { class: "muted", style: "margin:2px 0;" }, "İletişim: " + contact));
+      detailBox.appendChild(h("p", { class: "muted", style: "margin:2px 0;" }, "Fiyat değişikliği tedarikçi tarafından teklif formundan yapılmalıdır."));
+      card.appendChild(detailBox);
+      offerSection.appendChild(card);
     });
-    table.appendChild(tbody);
-    detail.appendChild(table);
   }
+  if (rejectedQuotes.length) {
+    const rejectedBox = h("div", { style: "margin-top:16px;" });
+    rejectedBox.appendChild(h("h4", {}, `Reddedilen Teklifler (${rejectedQuotes.length})`));
+    rejectedBox.appendChild(h("p", { class: "muted" }, "Reddedilen teklifler puanlamaya dahil edilmez. Tedarikçi aynı linkten teklifini revize ederse yeniden aktif listeye döner."));
+    rejectedQuotes.forEach(q => {
+      const item = h("div", { style: "border:1px dashed #fca5a5;background:#fef2f2;border-radius:10px;padding:10px;margin-bottom:8px;" });
+      item.appendChild(h("strong", {}, `${q.supplier.name} · ${Number(q.total).toLocaleString("tr-TR")} TL`));
+      item.appendChild(h("div", { class: "muted" }, "Reddetme nedeni: " + (q.rejection_reason || "Belirtilmedi")));
+      item.appendChild(h("div", { class: "muted" }, "Tedarikçi revize edebilir. Yeni teklif geldiğinde burada otomatik olarak aktif listeye döner."));
+      rejectedBox.appendChild(item);
+    });
+    offerSection.appendChild(rejectedBox);
+  }
+  detail.appendChild(offerSection);
 
   if (currentRfq.award) {
     detail.appendChild(h("h3", {}, "Kazanan Tedarikçiyi Değerlendir"));
@@ -2102,6 +2322,38 @@ async function loadSuppliers(){
   } catch (err) { list.innerHTML = `<p class="err">${err.message}</p>`; }
 }
 
+
+function parseKobiDeepLink(link) {
+  const m = String(link || "").match(/^\/kobi#rfq-(\d+)(?:-(offers|messages)-(\d+))?$/);
+  if (!m) return null;
+  return { rfqId: parseInt(m[1]), kind: m[2] || "detail", supplierId: m[3] ? parseInt(m[3]) : null };
+}
+async function openKobiDeepLink(link) {
+  const target = parseKobiDeepLink(link);
+  if (!target) return false;
+  await openRfq(target.rfqId);
+  if (target.kind === "offers") {
+    const el = document.getElementById("offer-section");
+    if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+    return true;
+  }
+  if (target.kind === "messages") {
+    const sec = document.getElementById("messages-section");
+    if (sec) sec.scrollIntoView({ behavior: "smooth", block: "start" });
+    if (target.supplierId) {
+      const btn = document.querySelector(`button[data-conv-supplier="${target.supplierId}"]`);
+      if (btn) btn.click();
+    }
+    return true;
+  }
+  const detail = document.getElementById("rfq-detail");
+  if (detail) detail.scrollIntoView({ behavior: "smooth", block: "start" });
+  return true;
+}
+window.addEventListener("hashchange", () => {
+  if (location.hash && location.hash.startsWith("#rfq-")) openKobiDeepLink("/kobi" + location.hash).catch(() => {});
+});
+
 function toggleNotifications(){const p=document.getElementById("notif-panel");p.hidden=!p.hidden;if(!p.hidden)loadNotifications()}
 async function loadNotifications(){
   const list=document.getElementById("notif-list");
@@ -2119,8 +2371,29 @@ async function loadNotifications(){
       const when=n.created_at?new Date(n.created_at).toLocaleString("tr-TR"):"";
       left.appendChild(h("div",{class:"muted"},when));
       row.appendChild(left);
-      if(!n.read){
-        const btn=h("button",{type:"button",onclick:async()=>{try{await api(`/notifications/${n.id}/read`,{method:"POST"});loadNotifications()}catch(err){alert(err.message)}}},"Okundu");
+      if (parseKobiDeepLink(n.link)) {
+        const openBtn = h("button", { type: "button" }, "Aç");
+        openBtn.addEventListener("click", async () => {
+          openBtn.disabled = true;
+          try {
+            if (!n.read) await api(`/notifications/${n.id}/read`, { method: "POST" });
+            await openKobiDeepLink(n.link);
+            loadNotifications();
+          } catch (err) { alert(err.message); openBtn.disabled = false; }
+        });
+        row.appendChild(openBtn);
+      } else if (n.link === "/kobi") {
+        const goBtn = h("button", { type: "button" }, "Taleplere Git");
+        goBtn.addEventListener("click", async () => {
+          try { if (!n.read) await api(`/notifications/${n.id}/read`, { method: "POST" }); } catch (err) {}
+          const el = document.getElementById("rfq-list");
+          if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+          loadNotifications();
+        });
+        row.appendChild(goBtn);
+      } else if (!n.read) {
+        const btn = h("button", { type: "button" }, "Okundu");
+        btn.addEventListener("click", async () => { try { await api(`/notifications/${n.id}/read`, { method: "POST" }); loadNotifications(); } catch (err) { alert(err.message); } });
         row.appendChild(btn);
       }
       list.appendChild(row);
@@ -2181,6 +2454,7 @@ async function loadRfqConversations(rfqId, listEl, threadEl) {
       }
       if (c.last_message_at) left.appendChild(h("div", { class: "muted", style: "font-size:11px;" }, new Date(c.last_message_at).toLocaleString("tr-TR")));
       const btn = h("button", { type: "button" }, c.last_message ? "Sohbeti Aç" : "Mesaj Gönder");
+      btn.dataset.convSupplier = String(c.supplier_id);
       btn.addEventListener("click", () => openSmeConversation(rfqId, c.supplier_id, c.supplier_name, listEl, threadEl));
       row.appendChild(left);
       row.appendChild(btn);
@@ -2661,6 +2935,11 @@ main { max-width: 760px; }
 <h2 id="title"></h2>
 <p id="desc"></p>
 <p id="deadline" class="muted"></p>
+<div id="rejected-banner" hidden style="background:#fef2f2;border:1px solid #fca5a5;color:#991b1b;border-radius:10px;padding:12px;margin:12px 0;">
+<strong>KOBİ bu teklifi reddetti.</strong>
+<div id="rejection-reason" style="margin-top:4px;"></div>
+<div style="margin-top:4px;">Talebi gözden geçirip aşağıdaki formdan teklifinizi revize edebilirsiniz.</div>
+</div>
 <hr/>
 <form id="quote-form">
 <h3>Kalem Fiyatları (KDV Hariç, Birim Fiyat)</h3>
@@ -2698,7 +2977,11 @@ async function api(path,opts={}){const res=await fetch("/api"+path,{...opts,head
     if(!info.can_edit){
       const err=document.getElementById("error");
       err.hidden=false;
-      err.innerHTML="<h2>Bu teklif artık güncellenemiyor</h2><p>"+(info.used?"Talep kapandı veya süresi doldu.":"Bu link kullanılamıyor.")+"</p>";
+      if(info.rejected){
+        err.innerHTML="<h2>Teklifiniz reddedildi</h2><p>Talep kapandığı veya süresi dolduğu için teklifiniz artık revize edilemiyor.</p>";
+      } else {
+        err.innerHTML="<h2>Bu teklif artık güncellenemiyor</h2><p>"+(info.used?"Talep kapandı veya süresi doldu.":"Bu link kullanılamıyor.")+"</p>";
+      }
       return;
     }
     const existing=info.existing_quote;
@@ -2712,7 +2995,13 @@ async function api(path,opts={}){const res=await fetch("/api"+path,{...opts,head
       document.getElementById("shipping_included").checked=existing.shipping_included;
       document.getElementById("notes").value=existing.notes||"";
       const submitBtn=document.querySelector("#quote-form button[type=submit]");
-      if(submitBtn) submitBtn.textContent="Teklifi Güncelle";
+      if(submitBtn) submitBtn.textContent=info.rejected?"Teklifi Revize Et":"Teklifi Güncelle";
+    }
+    if(info.rejected){
+      const rb=document.getElementById("rejected-banner");
+      rb.hidden=false;
+      const rr=document.getElementById("rejection-reason");
+      if(rr) rr.textContent=info.rejection_reason?"Neden: "+info.rejection_reason:"Neden belirtilmedi.";
     }
     const priceByItem={};
     if(existing) existing.items.forEach(it=>{priceByItem[it.rfq_item_id]=it.unit_price});
@@ -3130,11 +3419,13 @@ async function loadPanel() {
     data.incoming.forEach(i => {
       const div = document.createElement("div");
       div.className = "row";
-      const badgeText = { pending: "Bekliyor", quoted: "Teklif Verildi", expired: "Süresi Doldu" }[i.status];
+      const badgeText = { pending: "Bekliyor", quoted: "Teklif Verildi", rejected: "Reddedildi", expired: "Süresi Doldu" }[i.status];
+      const badgeClass = i.status === "rejected" ? "expired" : i.status;
+      const rejNote = i.status === "rejected" && i.rejection_reason ? `<div class="muted">Neden: ${esc(i.rejection_reason)}</div>` : "";
       const msgBadge = i.unread_messages ? `<span class="badge pending">${i.unread_messages} yeni mesaj</span> ` : "";
       const lastMsg = i.last_message ? `<div class="muted" style="max-width:420px;">Son mesaj: ${esc(i.last_message)}</div>` : "";
-      const quoteAction = i.status === "pending" ? `<a class="btn" href="${i.url}">Teklif Ver</a>` : (i.status === "quoted" && i.can_edit ? `<a class="btn" href="${i.url}">Teklifi Güncelle</a>` : "");
-      div.innerHTML = `<div><strong>${esc(i.rfq_title)}</strong><br><span class="muted">${esc(i.sme_name)}${i.category_label ? " · " + esc(i.category_label) : ""}</span>${lastMsg}</div><div><span class="badge ${i.status}">${badgeText}</span> ${msgBadge}<a class="btn" href="${i.url}#messages">Mesajlar</a> ${quoteAction}</div>`;
+      const quoteAction = i.status === "pending" ? `<a class="btn" href="${i.url}">Teklif Ver</a>` : (((i.status === "quoted" || i.status === "rejected") && i.can_edit) ? `<a class="btn" href="${i.url}">${i.status === "rejected" ? "Teklifi Revize Et" : "Teklifi Güncelle"}</a>` : "");
+      div.innerHTML = `<div><strong>${esc(i.rfq_title)}</strong><br><span class="muted">${esc(i.sme_name)}${i.category_label ? " · " + esc(i.category_label) : ""}</span>${lastMsg}${rejNote}</div><div><span class="badge ${badgeClass}">${badgeText}</span> ${msgBadge}<a class="btn" href="${i.url}#messages">Mesajlar</a> ${quoteAction}</div>`;
       inc.appendChild(div);
     });
   }
@@ -3144,8 +3435,10 @@ async function loadPanel() {
   } else {
     let html = '<table><thead><tr><th>Talep</th><th>KOBİ</th><th>Toplam</th><th>Vade</th><th>Teslim</th><th>Durum</th></tr></thead><tbody>';
     data.my_quotes.forEach(q => {
-      const st = { pending: "Değerlendiriliyor", won: "Kazandınız 🎉", lost: "Kazanılmadı" }[q.status];
-      html += `<tr><td>${q.rfq_title}</td><td>${q.sme_name}</td><td>${q.total.toLocaleString("tr-TR")} TL</td><td>${q.payment_terms_days} gün</td><td>${q.delivery_days} gün</td><td><span class="badge ${q.status}">${st}</span></td></tr>`;
+      const st = { pending: "Değerlendiriliyor", won: "Kazandınız 🎉", lost: "Kazanılmadı", rejected: "Reddedildi – revize edebilirsiniz" }[q.status];
+      const badgeClass = q.status === "rejected" ? "expired" : q.status;
+      const reason = q.status === "rejected" && q.rejection_reason ? `<div class="muted">Neden: ${esc(q.rejection_reason)}</div>` : "";
+      html += `<tr><td>${esc(q.rfq_title)}</td><td>${esc(q.sme_name)}</td><td>${q.total.toLocaleString("tr-TR")} TL</td><td>${q.payment_terms_days} gün</td><td>${q.delivery_days} gün</td><td><span class="badge ${badgeClass}">${st}</span>${reason}</td></tr>`;
     });
     html += "</tbody></table>";
     ql.innerHTML = html;
