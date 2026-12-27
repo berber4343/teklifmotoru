@@ -861,7 +861,7 @@ def send_push_to(audience: str, user_key: str, title: str, body: str, link: str 
 
 
 # ---------- APP ----------
-APP_VERSION = "0.19.0"
+APP_VERSION = "0.20.0"
 CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", APP_BASE_URL).split(",") if o.strip()]
 app = FastAPI(title="TeklifMotoru API", version=APP_VERSION,
               docs_url=None, redoc_url=None, openapi_url=None)
@@ -3305,9 +3305,14 @@ async function openRfq(id) {
     catch (err) { alert(err.message); }
   });
   reportPanel.appendChild(h("h3", {}, "Rapor ve İşlemler"));
-  reportPanel.appendChild(h("p", { class: "muted" }, "Teklifleri PDF/Excel olarak indirin, bu talebi kopyalayın veya yönetin."));
+  reportPanel.appendChild(h("p", { class: "muted" }, "Teklifleri PDF/Excel olarak indirin, kazanan seçildiyse sipariş formu oluşturun, bu talebi kopyalayın veya yönetin."));
   reportPanel.appendChild(reportBtn);
   reportPanel.appendChild(csvBtn);
+  if (currentRfq.award) {
+    const orderBtn = h("button", { type: "button", style: "background:#1d4ed8;box-shadow:none;" }, "🧾 Sipariş Formu / PDF");
+    orderBtn.addEventListener("click", () => openOrderForm(id));
+    reportPanel.appendChild(orderBtn);
+  }
   reportPanel.appendChild(duplicateBtn);
 
   suppliersPanel.appendChild(h("h3", {}, "Tedarikçi Seç ve Link Üret"));
@@ -3351,9 +3356,7 @@ async function openRfq(id) {
       if (phone.length === 10) phone = "90" + phone;
       else if (phone.startsWith("0")) phone = "90" + phone.slice(1);
       const msg = "Merhaba " + l.supplier_name + ", '" + currentRfq.title + "' için fiyat teklifi isteğimiz var. Teklif vermek için: " + fullUrl;
-      if (phone) {
-        actions.push(h("a", { href: "https://wa.me/" + phone + "?text=" + encodeURIComponent(msg), target: "_blank", rel: "noopener", style: "display:inline-block;background:#16a34a;color:#fff;padding:9px 13px;border-radius:9px;text-decoration:none;font-size:13px;font-weight:600;margin:0 4px;" }, "WhatsApp"));
-      }
+      actions.push(h("a", { href: "https://wa.me/" + (phone || "") + "?text=" + encodeURIComponent(msg), target: "_blank", rel: "noopener", style: "display:inline-block;background:#16a34a;color:#fff;padding:9px 13px;border-radius:9px;text-decoration:none;font-size:13px;font-weight:600;margin:0 4px;" }, phone ? "WhatsApp" : "WhatsApp'ta Paylaş"));
       if (l.supplier_email) {
         actions.push(h("a", { href: "mailto:" + l.supplier_email + "?subject=" + encodeURIComponent("Teklif isteği: " + currentRfq.title) + "&body=" + encodeURIComponent(msg), style: "display:inline-block;background:#0f172a;color:#fff;padding:9px 13px;border-radius:9px;text-decoration:none;font-size:13px;font-weight:600;margin:0 4px;" }, "E-posta"));
       }
@@ -3389,6 +3392,17 @@ async function openRfq(id) {
     offerSection.appendChild(h("p", { class: "muted" }, rejectedQuotes.length ? "Değerlendirilecek aktif teklif kalmadı. Reddedilen teklifler aşağıda listeleniyor." : (scoreRes.message || "Henüz teklif yok.")));
   } else {
     const cardsWrap = h("div", {});
+    const compareDetails = h("details", { style: "margin-bottom:12px;border:1px solid #e2e8f0;border-radius:10px;padding:10px 12px;background:#fff;" });
+    compareDetails.appendChild(h("summary", { style: "cursor:pointer;font-weight:700;" }, "📊 Karşılaştırma tablosu"));
+    const compareWrap = h("div", { class: "table-wrap" });
+    const compareTable = h("table", {});
+    const ctHead = h("thead", {});
+    ctHead.innerHTML = "<tr><th>Tedarikçi</th><th>Toplam</th><th>Teslim</th><th>Vade</th><th>Nakliye</th><th>Final</th></tr>";
+    compareTable.appendChild(ctHead);
+    const tableBody = h("tbody", {});
+    compareTable.appendChild(tableBody);
+    compareWrap.appendChild(compareTable);
+    compareDetails.appendChild(compareWrap);
     scoreRes.scores.forEach((s, idx) => {
       const q = quoteById[s.quote_id] || {};
       const isWinner = !!(currentRfq.award && currentRfq.award.quote_id === s.quote_id);
@@ -3402,6 +3416,23 @@ async function openRfq(id) {
       card.dataset.scorePayment = s.score_payment;
       card.dataset.scoreDelivery = s.score_delivery;
       card.dataset.scoreShipping = s.score_shipping;
+      const comparisonRow = h("tr", {});
+      comparisonRow.dataset.final = s.final_score;
+      comparisonRow.dataset.total = s.total;
+      comparisonRow.dataset.delivery = s.delivery_days;
+      comparisonRow.dataset.payment = s.payment_terms_days;
+      comparisonRow.dataset.shipping = s.shipping_included ? "1" : "0";
+      comparisonRow.dataset.scorePrice = s.score_price;
+      comparisonRow.dataset.scorePayment = s.score_payment;
+      comparisonRow.dataset.scoreDelivery = s.score_delivery;
+      comparisonRow.dataset.scoreShipping = s.score_shipping;
+      comparisonRow.appendChild(h("td", { style: "font-weight:700;" }, s.supplier_name + (isWinner ? " 🏆" : "") + (s.recommended ? " ⭐" : "")));
+      comparisonRow.appendChild(h("td", { style: "text-align:right;white-space:nowrap;" }, s.total.toLocaleString("tr-TR") + " TL"));
+      comparisonRow.appendChild(h("td", { style: "text-align:right;white-space:nowrap;" }, s.delivery_days + " gün"));
+      comparisonRow.appendChild(h("td", { style: "text-align:right;white-space:nowrap;" }, s.payment_terms_days + " gün"));
+      comparisonRow.appendChild(h("td", {}, s.shipping_included ? "Dahil" : "Dahil değil"));
+      comparisonRow.appendChild(h("td", { style: "text-align:right;font-weight:800;" }, String(s.final_score)));
+      tableBody.appendChild(comparisonRow);
       const head = h("div", { style: "display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;" });
       const titleBox = h("div", {});
       titleBox.appendChild(h("div", { style: "font-size:17px;font-weight:800;" }, `Sistem sırası #${idx + 1} · ${s.supplier_name}`));
@@ -3502,12 +3533,16 @@ async function openRfq(id) {
     sortDir.value = "desc";
     function sortOfferCards() {
       const key = sortKey.value, dir = sortDir.value;
-      const cards = Array.from(cardsWrap.children);
-      cards.sort((a, b) => {
-        const av = parseFloat(a.dataset[key] || "0"), bv = parseFloat(b.dataset[key] || "0");
-        return dir === "asc" ? av - bv : bv - av;
-      });
-      cards.forEach(c => cardsWrap.appendChild(c));
+      const sortItems = (parent) => {
+        const items = Array.from(parent.children);
+        items.sort((a, b) => {
+          const av = parseFloat(a.dataset[key] || "0"), bv = parseFloat(b.dataset[key] || "0");
+          return dir === "asc" ? av - bv : bv - av;
+        });
+        items.forEach(c => parent.appendChild(c));
+      };
+      sortItems(cardsWrap);
+      sortItems(tableBody);
     }
     sortKey.addEventListener("change", () => {
       sortDir.value = ["total", "delivery"].includes(sortKey.value) ? "asc" : "desc";
@@ -3518,6 +3553,7 @@ async function openRfq(id) {
       h("span", { class: "muted", style: "font-weight:600;" }, "Sırala:"), sortKey, sortDir,
       h("span", { class: "muted" }, "Sistem sırası final puanına göre sabittir. Fiyat artan = en düşük önce; teslim artan = en kısa önce."));
     offerSection.appendChild(sortBar);
+    offerSection.appendChild(compareDetails);
     offerSection.appendChild(cardsWrap);
     sortOfferCards();
   }
@@ -3964,6 +4000,125 @@ ${scores.length ? `<h2>Tedarikçi Notları</h2>${notesHtml}` : ""}
     } catch (err) {
       w.document.open();
       w.document.write("<!doctype html><html lang='tr'><head><meta charset='utf-8'><title>Rapor hatası</title></head><body style='font-family:Segoe UI,Arial,sans-serif;padding:32px;'><h2>Rapor oluşturulamadı</h2><p>" + escapeReportHtml(err.message) + "</p></body></html>");
+      w.document.close();
+    }
+  })();
+}
+function openOrderForm(id) {
+  const w = window.open("", "_blank");
+  if (!w) {
+    alert("Sipariş formu penceresi açılamadı. Tarayıcınızın açılır pencerelere izin verdiğinden emin olun.");
+    return;
+  }
+  w.document.write("<!doctype html><html lang='tr'><head><meta charset='utf-8'><title>Sipariş formu hazırlanıyor...</title></head><body style='font-family:Segoe UI,Arial,sans-serif;padding:32px;'>Sipariş formu hazırlanıyor...</body></html>");
+  w.document.close();
+  (async () => {
+    try {
+      const [rfq, quoteRes] = await Promise.all([api(`/rfqs/${id}`), api(`/rfqs/${id}/quotes`)]);
+      const award = rfq.award;
+      if (!award) throw new Error("Sipariş formu için önce bir teklifin onaylanması gerekir.");
+      const quotes = quoteRes.quotes || [];
+      const quote = quotes.find(q => q.id === award.quote_id);
+      if (!quote) throw new Error("Onaylanan teklif bulunamadı.");
+      const sme = JSON.parse(localStorage.getItem("sme") || "{}");
+      const e = escapeReportHtml;
+      const items = rfq.items || [];
+      const qiByItem = {};
+      (quote.items || []).forEach(x => { qiByItem[x.rfq_item_id] = x; });
+      const rowsHtml = items.map((it, i) => {
+        const qi = qiByItem[it.id];
+        const unit = qi ? Number(qi.unit_price) : null;
+        return `<tr><td class="num">${i + 1}</td><td>${e(it.product_name)}</td><td class="num">${e(it.quantity)} ${e(it.unit)}</td><td class="num">${unit === null ? "-" : reportMoney(unit)}</td><td class="num">${unit === null ? "-" : reportMoney(unit * it.quantity)}</td></tr>`;
+      }).join("");
+      const total = items.reduce((sum, it) => { const qi = qiByItem[it.id]; return sum + (qi ? Number(qi.unit_price) * it.quantity : 0); }, 0);
+      const now = new Date();
+      const created = now.toLocaleString("tr-TR");
+      const orderNo = "TM-" + rfq.id + "-" + now.getFullYear() + String(now.getMonth() + 1).padStart(2, "0") + String(now.getDate()).padStart(2, "0");
+      const html = `<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Sipariş Formu</title>
+<style>
+@page { size: A4 portrait; margin: 14mm; }
+* { box-sizing: border-box; }
+body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; color: #0f172a; margin: 0; padding: 28px 32px; line-height: 1.45; font-size: 12px; }
+h1 { font-size: 24px; margin: 4px 0 6px; }
+h2 { font-size: 15px; margin: 22px 0 8px; padding-bottom: 5px; border-bottom: 1px solid #cbd5e1; }
+.brand { font-size: 13px; font-weight: 800; color: #1d4ed8; letter-spacing: 0.04em; text-transform: uppercase; }
+.header { display: flex; justify-content: space-between; align-items: flex-start; gap: 20px; border-bottom: 3px solid #1e3a8a; padding-bottom: 14px; }
+.print-btn { background: #2563eb; color: #fff; border: 0; border-radius: 8px; padding: 11px 18px; font-size: 13px; font-weight: 700; cursor: pointer; }
+.hint { font-size: 11px; color: #64748b; margin-top: 6px; text-align: right; }
+.parties { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin: 14px 0; }
+.party { border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px 14px; background: #f8fafc; }
+.party h3 { margin: 0 0 6px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: #64748b; }
+.meta { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 24px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px 14px; margin: 14px 0; }
+.label { color: #64748b; font-weight: 600; }
+table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 11.5px; }
+th, td { border: 1px solid #cbd5e1; padding: 7px 8px; text-align: left; vertical-align: top; }
+th { background: #eaf0f9; font-size: 10px; text-transform: uppercase; letter-spacing: 0.02em; }
+td.num, th.num { text-align: right; white-space: nowrap; }
+.total-row td { font-weight: 800; background: #f8fafc; }
+.terms { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px 12px; margin-top: 12px; }
+.signatures { display: grid; grid-template-columns: 1fr 1fr; gap: 32px; margin-top: 46px; }
+.sign { border-top: 1px solid #475569; padding-top: 6px; font-size: 11px; color: #475569; }
+.footer { margin-top: 26px; padding-top: 10px; border-top: 1px solid #cbd5e1; color: #64748b; font-size: 10px; }
+@media print { .no-print { display: none !important; } body { padding: 0; } .party, .meta, .terms { background: #fff; } }
+</style>
+</head>
+<body>
+<div class="header">
+  <div>
+    <div class="brand">TeklifMotoru</div>
+    <h1>Sipariş Formu</h1>
+  </div>
+  <div class="no-print" style="text-align:right;">
+    <button class="print-btn" onclick="window.print()">🖨️ Yazdır / PDF Kaydet</button>
+    <div class="hint">Yazdır penceresinde “PDF olarak kaydet” seçin.</div>
+  </div>
+</div>
+<div class="meta">
+  <div><span class="label">Sipariş No:</span> ${e(orderNo)}</div>
+  <div><span class="label">Form tarihi:</span> ${e(created)}</div>
+  <div><span class="label">Talep:</span> ${e(rfq.title)}</div>
+  <div><span class="label">Kategori:</span> ${e(rfq.category_label || rfq.category || "-")}</div>
+  <div><span class="label">Son teklif tarihi:</span> ${e(reportDate(rfq.deadline))}</div>
+  <div><span class="label">Teklif tarihi:</span> ${e(reportDate(quote.created_at))}</div>
+</div>
+<div class="parties">
+  <div class="party"><h3>Alıcı (KOBİ)</h3><strong>${e(sme.company_name || "-")}</strong><br>${e(sme.email || "")}</div>
+  <div class="party"><h3>Tedarikçi</h3><strong>${e(quote.supplier.name || "-")}</strong><br>${e(quote.supplier.email || "")}${quote.supplier.phone ? "<br>" + e(quote.supplier.phone) : ""}</div>
+</div>
+${rfq.description ? `<p><span class="label">Talep açıklaması:</span> ${e(rfq.description)}</p>` : ""}
+<h2>Sipariş Kalemleri</h2>
+<table>
+<thead><tr><th class="num">#</th><th>Ürün</th><th class="num">Miktar</th><th class="num">Birim Fiyat</th><th class="num">Satır Toplamı</th></tr></thead>
+<tbody>${rowsHtml || '<tr><td colspan="5" class="empty">Kalem yok</td></tr>'}
+<tr class="total-row"><td colspan="4" class="num">GENEL TOPLAM (KDV HARİÇ)</td><td class="num">${reportMoney(total)}</td></tr>
+</tbody>
+</table>
+<div class="terms">
+  <div><span class="label">Teslim süresi:</span> ${e(quote.delivery_days)} gün</div>
+  <div><span class="label">Ödeme vadesi:</span> ${e(quote.payment_terms_days)} gün</div>
+  <div><span class="label">Nakliye:</span> ${quote.shipping_included ? "Fiyata dahil" : "Fiyata dahil değil"}</div>
+  <div><span class="label">Tedarikçi notu:</span> ${e(quote.notes || "Not girilmemiş.")}</div>
+</div>
+<p style="margin-top:12px;font-size:11px;color:#475569;">Bu sipariş formu, TeklifMotoru üzerinde onaylanan teklif bilgileriyle otomatik oluşturulmuştur. Tarafların karşılıklı imzasıyla siparişe dönüşür. Tüm tutarlar KDV hariçtir.</p>
+<div class="signatures">
+  <div class="sign"><strong>Satın Alıcı (KOBİ)</strong><br><br><br>${e(sme.company_name || "")}</div>
+  <div class="sign"><strong>Satıcı (Tedarikçi)</strong><br><br><br>${e(quote.supplier.name || "")}</div>
+</div>
+<div class="footer">TeklifMotoru · ${e(rfq.title)} · Sipariş No: ${e(orderNo)}</div>
+</body>
+</html>`;
+      w.document.open();
+      w.document.write(html);
+      w.document.close();
+      w.document.title = "Sipariş Formu - " + rfq.title;
+      w.focus();
+    } catch (err) {
+      w.document.open();
+      w.document.write("<!doctype html><html lang='tr'><head><meta charset='utf-8'><title>Sipariş formu hatası</title></head><body style='font-family:Segoe UI,Arial,sans-serif;padding:32px;'><h2>Sipariş formu oluşturulamadı</h2><p>" + escapeReportHtml(err.message) + "</p></body></html>");
       w.document.close();
     }
   })();
