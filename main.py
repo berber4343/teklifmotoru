@@ -480,7 +480,7 @@ def send_notification_email(to_email: Optional[str], title: str, body: str, link
 
 
 # ---------- APP ----------
-APP_VERSION = "0.10.1"
+APP_VERSION = "0.10.2"
 app = FastAPI(title="TeklifMotoru API", version=APP_VERSION)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True,
                    allow_methods=["*"], allow_headers=["*"])
@@ -2350,6 +2350,26 @@ async function openKobiDeepLink(link) {
   if (detail) detail.scrollIntoView({ behavior: "smooth", block: "start" });
   return true;
 }
+async function openLegacyNotification(n) {
+  const title = n.title || "";
+  const isMessage = title.endsWith(" mesaj gönderdi");
+  const rfqs = await api("/rfqs");
+  const rfq = rfqs.find(r => (n.body || "").includes(r.title));
+  if (!rfq) {
+    const el = document.getElementById("rfq-list");
+    if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+    return false;
+  }
+  await openRfq(rfq.id);
+  if (isMessage) {
+    const supplierName = title.replace(/ mesaj gönderdi$/, "").trim();
+    const convBtn = [...document.querySelectorAll("button[data-conv-supplier]")].find(b => b.dataset.convName === supplierName);
+    if (convBtn) { convBtn.click(); return true; }
+  }
+  const target = document.getElementById("offer-section");
+  if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+  return true;
+}
 window.addEventListener("hashchange", () => {
   if (location.hash && location.hash.startsWith("#rfq-")) openKobiDeepLink("/kobi" + location.hash).catch(() => {});
 });
@@ -2383,12 +2403,14 @@ async function loadNotifications(){
         });
         row.appendChild(openBtn);
       } else if (n.link === "/kobi") {
-        const goBtn = h("button", { type: "button" }, "Taleplere Git");
+        const goBtn = h("button", { type: "button" }, "Aç");
         goBtn.addEventListener("click", async () => {
-          try { if (!n.read) await api(`/notifications/${n.id}/read`, { method: "POST" }); } catch (err) {}
-          const el = document.getElementById("rfq-list");
-          if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
-          loadNotifications();
+          goBtn.disabled = true;
+          try {
+            if (!n.read) await api(`/notifications/${n.id}/read`, { method: "POST" });
+            await openLegacyNotification(n);
+            loadNotifications();
+          } catch (err) { alert(err.message); goBtn.disabled = false; }
         });
         row.appendChild(goBtn);
       } else if (!n.read) {
@@ -2455,6 +2477,7 @@ async function loadRfqConversations(rfqId, listEl, threadEl) {
       if (c.last_message_at) left.appendChild(h("div", { class: "muted", style: "font-size:11px;" }, new Date(c.last_message_at).toLocaleString("tr-TR")));
       const btn = h("button", { type: "button" }, c.last_message ? "Sohbeti Aç" : "Mesaj Gönder");
       btn.dataset.convSupplier = String(c.supplier_id);
+      btn.dataset.convName = c.supplier_name;
       btn.addEventListener("click", () => openSmeConversation(rfqId, c.supplier_id, c.supplier_name, listEl, threadEl));
       row.appendChild(left);
       row.appendChild(btn);
