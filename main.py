@@ -152,6 +152,17 @@ class Notification(Base):
     read = Column(Boolean, default=False)
     created_at = Column(DateTime, default=utcnow)
 
+class Message(Base):
+    __tablename__ = "message"
+    id = Column(Integer, primary_key=True)
+    rfq_id = Column(Integer, ForeignKey("rfq.id"), nullable=False, index=True)
+    supplier_id = Column(Integer, ForeignKey("supplier.id"), nullable=False, index=True)
+    sender = Column(String, nullable=False)  # "sme" veya "supplier"
+    body = Column(Text, nullable=False)
+    read_by_sme = Column(Boolean, default=False)
+    read_by_supplier = Column(Boolean, default=False)
+    created_at = Column(DateTime, default=utcnow)
+
 Base.metadata.create_all(bind=engine)
 
 # Mevcut (eski) veritabanlarına eksik sütunları ekle.
@@ -232,6 +243,9 @@ class SupplierAuth(BaseModel):
 
 class SupplierCategories(BaseModel):
     categories: List[str]
+
+class MessageInput(BaseModel):
+    body: str
 
 # ---------- HELPERS ----------
 def get_db():
@@ -378,6 +392,25 @@ def send_email(to_email: Optional[str], subject: str, text: str) -> bool:
         return False
 
 
+def message_dict(m: Message) -> dict:
+    return {"id": m.id, "sender": m.sender, "body": m.body,
+            "created_at": m.created_at.isoformat() if m.created_at else None}
+
+
+def message_preview(text: str, limit: int = 180) -> str:
+    clean = " ".join((text or "").split())
+    return clean if len(clean) <= limit else clean[: limit - 1] + "…"
+
+
+def get_magic_link_or_error(db: Session, token: str) -> MagicLink:
+    link = db.query(MagicLink).filter(MagicLink.token == token).first()
+    if not link:
+        raise HTTPException(status_code=404, detail="Geçersiz link")
+    if link.expires_at < utcnow():
+        raise HTTPException(status_code=410, detail="Link süresi dolmuş")
+    return link
+
+
 def send_notification_email(to_email: Optional[str], title: str, body: str, link: str = "") -> bool:
     if not to_email or not RESEND_API_KEY:
         return False
@@ -386,7 +419,7 @@ def send_notification_email(to_email: Optional[str], title: str, body: str, link
 
 
 # ---------- APP ----------
-APP_VERSION = "0.6.0"
+APP_VERSION = "0.7.0"
 app = FastAPI(title="TeklifMotoru API", version=APP_VERSION)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True,
                    allow_methods=["*"], allow_headers=["*"])
@@ -763,6 +796,13 @@ def supplier_panel(email: str = Depends(get_current_supplier_email),
             continue
         sme = db.query(Sme).filter(Sme.id == rfq.sme_id).first()
         q = db.query(Quote).filter(Quote.rfq_id == rfq.id, Quote.supplier_id == l.supplier_id).first()
+        unread_msgs = db.query(Message).filter(Message.rfq_id == rfq.id,
+                                               Message.supplier_id == l.supplier_id,
+                                               Message.sender == "sme",
+                                               Message.read_by_supplier == False).count()
+        last_msg = db.query(Message).filter(Message.rfq_id == rfq.id,
+                                            Message.supplier_id == l.supplier_id).order_by(
+                                                Message.created_at.desc(), Message.id.desc()).first()
         incoming.append({
             "token": l.token,
             "rfq_id": rfq.id,
@@ -774,6 +814,8 @@ def supplier_panel(email: str = Depends(get_current_supplier_email),
             "can_edit": rfq.status == "open" and (rfq.deadline is None or rfq.deadline > utcnow()),
             "created_at": l.created_at.isoformat(),
             "url": f"/teklif/{l.token}",
+            "unread_messages": unread_msgs,
+            "last_message": message_preview(last_msg.body, 100) if last_msg else "",
         })
 
     # Verdiğim teklifler
@@ -799,7 +841,8 @@ def supplier_panel(email: str = Depends(get_current_supplier_email),
 
     display_name = next((s.name for s in sups if s.sme_id is None), sups[0].name)
     return {"name": display_name, "incoming": incoming, "my_quotes": my_quotes,
-            "categories": cats, "all_categories": CATEGORY_OPTIONS}
+            "categories": cats, "all_categories": CATEGORY_OPTIONS,
+            "unread_messages": sum(i["unread_messages"] for i in incoming)}
 
 @app.post("/api/supplier/categories")
 def set_supplier_categories(data: SupplierCategories,
@@ -817,6 +860,136 @@ def set_supplier_categories(data: SupplierCategories,
     db.commit()
     return {"categories": sorted(set(valid))}
 
+
+
+# ---------- PLATFORM İÇİ MESAJLAŞMA ----------
+@app.post("/api/rfqs/{rfq_id}/messages")
+def send_sme_message(rfq_id: int, supplier_id: int, data: MessageInput,
+                     sme: Sme = Depends(get_current_sme), db: Session = Depends(get_db)):
+    rfq = db.query(Rfq).filter(Rfq.id == rfq_id, Rfq.sme_id == sme.id).first()
+    if not rfq:
+        raise HTTPException(status_code=404, detail="RFQ bulunamadı")
+    link = db.query(MagicLink).filter(MagicLink.rfq_id == rfq_id,
+                                      MagicLink.supplier_id == supplier_id).order_by(
+                                          MagicLink.created_at.desc(), MagicLink.id.desc()).first()
+    if not link:
+        raise HTTPException(status_code=404, detail="Bu tedarikçi bu talebe henüz davet edilmemiş")
+    body = (data.body or "").strip()
+    if not body:
+        raise HTTPException(status_code=400, detail="Mesaj boş olamaz")
+    if len(body) > 4000:
+        raise HTTPException(status_code=400, detail="Mesaj en fazla 4000 karakter olabilir")
+    m = Message(rfq_id=rfq_id, supplier_id=supplier_id, sender="sme", body=body,
+                read_by_sme=True, read_by_supplier=False)
+    db.add(m)
+    if link.supplier.email:
+        add_notification(db, "supplier", link.supplier.email,
+                         f"Yeni mesaj: {rfq.title}",
+                         f"{sme.company_name}: {message_preview(body)}",
+                         f"/teklif/{link.token}#messages")
+    db.commit(); db.refresh(m)
+    if link.supplier.email:
+        mail_title = f"Yeni mesaj: {rfq.title}"
+        mail_body = (f"{sme.company_name}, '{rfq.title}' talebi hakkında size mesaj gönderdi. "
+                     "Mesajı görüntülemek ve yanıtlamak için TeklifMotoru panelini açın.")
+        send_notification_email(link.supplier.email, mail_title, mail_body,
+                                f"/teklif/{link.token}#messages")
+    return {"ok": True, "message": message_dict(m)}
+
+
+@app.get("/api/rfqs/{rfq_id}/messages")
+def list_sme_messages(rfq_id: int, supplier_id: int,
+                      sme: Sme = Depends(get_current_sme), db: Session = Depends(get_db)):
+    rfq = db.query(Rfq).filter(Rfq.id == rfq_id, Rfq.sme_id == sme.id).first()
+    if not rfq:
+        raise HTTPException(status_code=404, detail="RFQ bulunamadı")
+    link = db.query(MagicLink).filter(MagicLink.rfq_id == rfq_id,
+                                      MagicLink.supplier_id == supplier_id).first()
+    if not link:
+        raise HTTPException(status_code=404, detail="Bu tedarikçi bu talebe henüz davet edilmemiş")
+    rows = db.query(Message).filter(Message.rfq_id == rfq_id,
+                                    Message.supplier_id == supplier_id).order_by(
+                                        Message.created_at.asc(), Message.id.asc()).all()
+    changed = False
+    for m in rows:
+        if m.sender == "supplier" and not m.read_by_sme:
+            m.read_by_sme = True
+            changed = True
+    if changed:
+        db.commit()
+    return {"supplier": {"id": link.supplier.id, "name": link.supplier.name},
+            "messages": [message_dict(m) for m in rows]}
+
+
+@app.get("/api/rfqs/{rfq_id}/conversations")
+def list_sme_conversations(rfq_id: int, sme: Sme = Depends(get_current_sme),
+                           db: Session = Depends(get_db)):
+    rfq = db.query(Rfq).filter(Rfq.id == rfq_id, Rfq.sme_id == sme.id).first()
+    if not rfq:
+        raise HTTPException(status_code=404, detail="RFQ bulunamadı")
+    links = db.query(MagicLink).filter(MagicLink.rfq_id == rfq_id).order_by(
+        MagicLink.created_at.desc(), MagicLink.id.desc()).all()
+    latest = {}
+    for link in links:
+        if link.supplier_id not in latest:
+            latest[link.supplier_id] = link
+    out = []
+    for sid, link in latest.items():
+        last = db.query(Message).filter(Message.rfq_id == rfq_id,
+                                        Message.supplier_id == sid).order_by(
+                                            Message.created_at.desc(), Message.id.desc()).first()
+        unread = db.query(Message).filter(Message.rfq_id == rfq_id,
+                                          Message.supplier_id == sid,
+                                          Message.sender == "supplier",
+                                          Message.read_by_sme == False).count()
+        out.append({"supplier_id": sid, "supplier_name": link.supplier.name,
+                    "supplier_email": link.supplier.email,
+                    "last_message": message_preview(last.body) if last else "",
+                    "last_message_at": last.created_at.isoformat() if last else None,
+                    "last_sender": last.sender if last else None,
+                    "unread": unread})
+    out.sort(key=lambda x: x["last_message_at"] or "", reverse=True)
+    return out
+
+
+@app.get("/api/public/magic/{token}/messages")
+def public_messages(token: str, db: Session = Depends(get_db)):
+    link = get_magic_link_or_error(db, token)
+    rfq = db.query(Rfq).filter(Rfq.id == link.rfq_id).first()
+    rows = db.query(Message).filter(Message.rfq_id == link.rfq_id,
+                                    Message.supplier_id == link.supplier_id).order_by(
+                                        Message.created_at.asc(), Message.id.asc()).all()
+    changed = False
+    for m in rows:
+        if m.sender == "sme" and not m.read_by_supplier:
+            m.read_by_supplier = True
+            changed = True
+    if changed:
+        db.commit()
+    return {"rfq_title": rfq.title, "supplier_name": link.supplier.name,
+            "messages": [message_dict(m) for m in rows]}
+
+
+@app.post("/api/public/magic/{token}/messages")
+def public_send_message(token: str, data: MessageInput, db: Session = Depends(get_db)):
+    link = get_magic_link_or_error(db, token)
+    rfq = db.query(Rfq).filter(Rfq.id == link.rfq_id).first()
+    body = (data.body or "").strip()
+    if not body:
+        raise HTTPException(status_code=400, detail="Mesaj boş olamaz")
+    if len(body) > 4000:
+        raise HTTPException(status_code=400, detail="Mesaj en fazla 4000 karakter olabilir")
+    m = Message(rfq_id=rfq.id, supplier_id=link.supplier_id, sender="supplier", body=body,
+                read_by_sme=False, read_by_supplier=True)
+    db.add(m)
+    add_notification(db, "sme", rfq.sme_id, f"{link.supplier.name} mesaj gönderdi",
+                     f"{rfq.title}: {message_preview(body)}", "/kobi")
+    db.commit(); db.refresh(m)
+    mail_title = "Teklif talebinizde yeni mesaj var"
+    mail_body = (f"{link.supplier.name}, '{rfq.title}' talebi hakkında size mesaj gönderdi. "
+                 "Mesajı görüntülemek ve yanıtlamak için KOBİ panelinizi açın.")
+    send_notification_email(rfq.sme.email, mail_title, mail_body, "/kobi")
+    return {"ok": True, "message": message_dict(m)}
 
 # ---------- BİLDİRİMLER ----------
 @app.get("/api/notifications")
@@ -1677,6 +1850,7 @@ async function openRfq(id) {
   detail.appendChild(supBox);
 
   const linksArea = h("div", { style: "margin-top:10px;" });
+  let convList = null, msgThread = null;
   const generateBtn = h("button", {}, "Linkleri Üret");
   generateBtn.addEventListener("click", async () => {
     const ids = checks.filter(c => c.checked).map(c => parseInt(c.value));
@@ -1710,9 +1884,18 @@ async function openRfq(id) {
         inp, ...actions);
       linksArea.appendChild(row);
     });
+    if (convList) loadRfqConversations(id, convList, msgThread);
   });
   detail.appendChild(generateBtn);
   detail.appendChild(linksArea);
+
+  detail.appendChild(h("h3", {}, "Tedarikçilerle Mesajlaşma"));
+  detail.appendChild(h("p", { class: "muted" }, "Sorular ve cevaplar platform içinde kalır. Fiyat veya teslim süresi revizyonları tedarikçinin teklif formundan güncellenmelidir."));
+  convList = h("div", {});
+  msgThread = h("div", { style: "margin-top:10px;" });
+  detail.appendChild(convList);
+  detail.appendChild(msgThread);
+  loadRfqConversations(id, convList, msgThread);
 
   detail.appendChild(h("h3", {}, "Gelen Teklifler ve Puanlar"));
   const scoreRes = await api(`/rfqs/${id}/score`);
@@ -1828,6 +2011,66 @@ async function loadDirectory(){
       list.appendChild(row);
     });
   }catch(err){list.innerHTML=`<p class="err">${err.message}</p>`}
+}
+
+async function loadRfqConversations(rfqId, listEl, threadEl) {
+  listEl.innerHTML = "";
+  try {
+    const convs = await api(`/rfqs/${rfqId}/conversations`);
+    if (!convs.length) {
+      listEl.appendChild(h("p", { class: "muted" }, "Henüz davet edilmiş tedarikçi yok. Link ürettiğinizde burada sohbet başlatabilirsiniz."));
+      return;
+    }
+    convs.forEach(c => {
+      const row = h("div", { class: "row" });
+      const left = h("div", {});
+      left.appendChild(h("strong", {}, c.supplier_name));
+      if (c.unread) left.appendChild(h("span", { class: "badge pending", style: "margin-left:8px;" }, `${c.unread} yeni`));
+      if (c.last_message) {
+        const who = c.last_sender === "sme" ? "Siz" : "Tedarikçi";
+        left.appendChild(h("div", { class: "muted" }, who + ": " + c.last_message));
+      } else {
+        left.appendChild(h("div", { class: "muted" }, "Henüz mesaj yok."));
+      }
+      if (c.last_message_at) left.appendChild(h("div", { class: "muted", style: "font-size:11px;" }, new Date(c.last_message_at).toLocaleString("tr-TR")));
+      const btn = h("button", { type: "button" }, c.last_message ? "Sohbeti Aç" : "Mesaj Gönder");
+      btn.addEventListener("click", () => openSmeConversation(rfqId, c.supplier_id, c.supplier_name, listEl, threadEl));
+      row.appendChild(left);
+      row.appendChild(btn);
+      listEl.appendChild(row);
+    });
+  } catch (err) { listEl.innerHTML = `<p class="err">${err.message}</p>`; }
+}
+
+async function openSmeConversation(rfqId, supplierId, supplierName, listEl, threadEl) {
+  try {
+    const data = await api(`/rfqs/${rfqId}/messages?supplier_id=${supplierId}`);
+    threadEl.innerHTML = "";
+    threadEl.appendChild(h("h4", { style: "margin:10px 0 6px;" }, "💬 " + supplierName));
+    const thread = h("div", { style: "max-height:360px;overflow-y:auto;background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:12px;margin-bottom:10px;" });
+    if (!data.messages.length) thread.appendChild(h("p", { class: "muted", style: "margin:0;" }, "Henüz mesaj yok. İlk mesajı siz gönderin."));
+    data.messages.forEach(m => {
+      const mine = m.sender === "sme";
+      const bubble = h("div", { style: `margin:6px 0;padding:9px 12px;border-radius:12px;max-width:85%;white-space:pre-wrap;background:${mine ? "#dbeafe" : "#ffffff"};border:1px solid #e2e8f0;margin-left:${mine ? "auto" : "0"};` }, m.body);
+      thread.appendChild(bubble);
+      thread.appendChild(h("div", { class: "muted", style: `font-size:11px;text-align:${mine ? "right" : "left"};` }, (mine ? "Siz" : supplierName) + " · " + new Date(m.created_at).toLocaleString("tr-TR")));
+    });
+    threadEl.appendChild(thread);
+    const input = h("textarea", { placeholder: "Mesajınızı yazın...", style: "min-height:70px;" });
+    const send = h("button", { type: "button", style: "margin-top:8px;" }, "Gönder");
+    send.addEventListener("click", async () => {
+      const body = input.value.trim();
+      if (!body) { alert("Mesaj boş olamaz."); return; }
+      send.disabled = true;
+      try {
+        await api(`/rfqs/${rfqId}/messages?supplier_id=${supplierId}`, { method: "POST", body: JSON.stringify({ body }) });
+        await openSmeConversation(rfqId, supplierId, supplierName, listEl, threadEl);
+      } catch (err) { alert(err.message); send.disabled = false; }
+    });
+    threadEl.appendChild(h("label", {}, "Mesajınız", input));
+    threadEl.appendChild(send);
+    await loadRfqConversations(rfqId, listEl, threadEl);
+  } catch (err) { threadEl.innerHTML = `<p class="err">${err.message}</p>`; }
 }
 if(token){try{showApp()}catch{logout()}}
 </script>
@@ -2074,6 +2317,16 @@ main { max-width: 760px; }
 <h2>✅ Teklifiniz alındı</h2>
 <p>KOBİ sizinle iletişime geçecektir. <a href="/tedarikci">Tedarikçi Paneline git</a></p>
 </div>
+<div class="card" id="messages-view" hidden>
+<h2>Sorular ve Mesajlar</h2>
+<p class="muted">Bu konuşma TeklifMotoru içinde kalır. KOBİ'ye sorularınızı buradan yazın; fiyat, vade veya teslim süresi değişikliklerini lütfen yukarıdaki teklif formundan güncelleyin.</p>
+<div id="msg-thread"></div>
+<form id="msg-form" style="display:flex;gap:8px;align-items:flex-start;flex-wrap:wrap;">
+<textarea id="msg-body" placeholder="Mesajınızı yazın..." required style="flex:1;min-width:220px;min-height:70px;"></textarea>
+<button type="submit">Gönder</button>
+</form>
+<p class="muted" id="msg-note">Yazışmalarınız KOBİ panelinde görünür.</p>
+</div>
 <footer style="text-align:center;color:#64748b;font-size:12px;margin-top:24px;padding:12px;"><a href="/kvkk">KVKK</a> · <a href="/gizlilik">Gizlilik</a> · <a href="/kullanim-sartlari">Kullanım Şartları</a></footer>
 </main>
 <script>
@@ -2132,6 +2385,56 @@ async function api(path,opts={}){const res=await fetch("/api"+path,{...opts,head
     errEl.hidden=false;
     errEl.innerHTML=`<h2>Hata</h2><p>${err.message}</p>`;
   }
+})();
+</script>
+
+<script>
+(async()=>{
+  const msgToken = location.pathname.split("/").pop();
+  const msgView = document.getElementById("messages-view");
+  const threadEl = document.getElementById("msg-thread");
+  const form = document.getElementById("msg-form");
+  const input = document.getElementById("msg-body");
+  const note = document.getElementById("msg-note");
+  async function loadMessages(){
+    try{
+      const data=await api(`/public/magic/${msgToken}/messages`);
+      msgView.hidden=false;
+      threadEl.innerHTML="";
+      if(!data.messages.length){
+        const empty=document.createElement("p"); empty.className="muted"; empty.textContent="Henüz mesaj yok. KOBİ'ye ilk sorunuzu yazabilirsiniz."; threadEl.appendChild(empty);
+      }
+      data.messages.forEach(m=>{
+        const mine=m.sender==="supplier";
+        const wrap=document.createElement("div");
+        wrap.style.cssText="display:flex;flex-direction:column;margin:4px 0;";
+        const bubble=document.createElement("div");
+        bubble.style.cssText=`padding:9px 12px;border-radius:12px;max-width:85%;white-space:pre-wrap;border:1px solid #e2e8f0;background:${mine?"#ccfbf1":"#f8fafc"};margin-left:${mine?"auto":"0"};`;
+        bubble.textContent=m.body;
+        const meta=document.createElement("div");
+        meta.className="muted";
+        meta.style.cssText=`font-size:11px;text-align:${mine?"right":"left"};`;
+        meta.textContent=(mine?"Siz":"KOBİ")+" · "+new Date(m.created_at).toLocaleString("tr-TR");
+        wrap.appendChild(bubble); wrap.appendChild(meta); threadEl.appendChild(wrap);
+      });
+      if(location.hash==="#messages") msgView.scrollIntoView({behavior:"smooth"});
+    }catch(err){msgView.hidden=true;}
+  }
+  form.onsubmit=async(e)=>{
+    e.preventDefault();
+    const body=input.value.trim();
+    if(!body){alert("Mesaj boş olamaz.");return;}
+    const btn=form.querySelector("button[type=submit]");
+    btn.disabled=true;
+    try{
+      await api(`/public/magic/${msgToken}/messages`,{method:"POST",body:JSON.stringify({body})});
+      input.value="";
+      note.textContent="Mesajınız KOBİ panelinde görünecek.";
+      await loadMessages();
+    }catch(err){alert(err.message)}
+    finally{btn.disabled=false}
+  };
+  loadMessages();
 })();
 </script>
 <script>
@@ -2390,7 +2693,7 @@ main { max-width: 960px; }
 <button type="button" id="save-categories">Kategorileri Kaydet</button>
 </div>
 <div class="card">
-<h2>Size Gelen Teklif Talepleri</h2>
+<h2>Size Gelen Teklif Talepleri <span id="incoming-unread" class="badge" style="vertical-align:middle;"></span></h2>
 <div id="incoming-list"></div>
 </div>
 <div class="card">
@@ -2402,6 +2705,7 @@ main { max-width: 960px; }
 </main>
 <script>
 const API="/api";let token=localStorage.getItem("sup_token");let mode="login";
+const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const CATEGORIES = [{"key": "sebze_meyve", "label": "Sebze & Meyve"}, {"key": "et_tavuk", "label": "Et & Tavuk"}, {"key": "sut_urunleri", "label": "Süt Ürünleri"}, {"key": "temizlik", "label": "Temizlik & Hijyen"}, {"key": "ambalaj", "label": "Ambalaj"}, {"key": "kuru_gida", "label": "Kuru Gıda"}, {"key": "icecek", "label": "İçecek"}, {"key": "diger", "label": "Diğer"}];
 document.querySelectorAll(".tab").forEach(btn=>{btn.onclick=()=>{document.querySelectorAll(".tab").forEach(b=>b.classList.remove("active"));btn.classList.add("active");mode=btn.dataset.tab;document.getElementById("signup-fields").hidden=mode!=="register"}});
 document.getElementById("signup-fields").hidden=true;
@@ -2429,6 +2733,8 @@ async function loadPanel() {
   document.getElementById("userbar").innerHTML = `<span>${localStorage.getItem("sup_name") || ""}</span> <button onclick="logout()">Çıkış</button>`;
   loadSupplierNotifications();
   const data = await api("/supplier/panel");
+  const incomingUnread = document.getElementById("incoming-unread");
+  if (incomingUnread) incomingUnread.textContent = data.unread_messages ? data.unread_messages + " yeni mesaj" : "";
   const catWrap = document.getElementById("portal-categories");
   catWrap.innerHTML = (data.all_categories || []).map(c =>
     `<label class="checkbox" style="margin:0;"><input type="checkbox" class="portal-cat" value="${c.key}" ${(data.categories || []).includes(c.key) ? "checked" : ""}/> ${c.label}</label>`
@@ -2451,7 +2757,10 @@ async function loadPanel() {
       const div = document.createElement("div");
       div.className = "row";
       const badgeText = { pending: "Bekliyor", quoted: "Teklif Verildi", expired: "Süresi Doldu" }[i.status];
-      div.innerHTML = `<div><strong>${i.rfq_title}</strong><br><span class="muted">${i.sme_name}${i.category_label ? " · " + i.category_label : ""}</span></div><div><span class="badge ${i.status}">${badgeText}</span> ${i.status === "pending" ? `<a class="btn" href="${i.url}">Teklif Ver</a>` : (i.status === "quoted" && i.can_edit ? `<a class="btn" href="${i.url}">Teklifi Güncelle</a>` : "")}</div>`;
+      const msgBadge = i.unread_messages ? `<span class="badge pending">${i.unread_messages} yeni mesaj</span> ` : "";
+      const lastMsg = i.last_message ? `<div class="muted" style="max-width:420px;">Son mesaj: ${esc(i.last_message)}</div>` : "";
+      const quoteAction = i.status === "pending" ? `<a class="btn" href="${i.url}">Teklif Ver</a>` : (i.status === "quoted" && i.can_edit ? `<a class="btn" href="${i.url}">Teklifi Güncelle</a>` : "");
+      div.innerHTML = `<div><strong>${esc(i.rfq_title)}</strong><br><span class="muted">${esc(i.sme_name)}${i.category_label ? " · " + esc(i.category_label) : ""}</span>${lastMsg}</div><div><span class="badge ${i.status}">${badgeText}</span> ${msgBadge}<a class="btn" href="${i.url}#messages">Mesajlar</a> ${quoteAction}</div>`;
       inc.appendChild(div);
     });
   }
