@@ -1,4 +1,4 @@
-import os, secrets, hashlib, base64, hmac, json, time, threading, tempfile, csv, io, urllib.request, urllib.error
+import os, secrets, hashlib, base64, hmac, json, time, struct, threading, tempfile, csv, io, urllib.request, urllib.error, urllib.parse
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List
 
@@ -17,6 +17,12 @@ try:
 except Exception:
     webpush = None
     WebPushException = Exception
+
+try:
+    import qrcode
+    import qrcode.image.svg
+except Exception:
+    qrcode = None
 
 SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret-change-me-in-prod")
 ALGORITHM = "HS256"
@@ -37,6 +43,7 @@ VAPID_PUBLIC_KEY = os.getenv("VAPID_PUBLIC_KEY", "").strip()
 VAPID_PRIVATE_KEY_B64 = os.getenv("VAPID_PRIVATE_KEY_B64", "").strip()
 VAPID_SUBJECT = os.getenv("VAPID_SUBJECT", "mailto:dyttunahann@gmail.com").strip()
 PUSH_ENABLED = bool(VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY_B64 and webpush is not None)
+ADMIN_ALLOWED_IPS = [ip.strip() for ip in os.getenv("ADMIN_ALLOWED_IPS", "").split(",") if ip.strip()]
 
 def utcnow():
     return datetime.now(timezone.utc).replace(tzinfo=None)
@@ -213,6 +220,9 @@ class AdminUser(Base):
     email = Column(String, unique=True, index=True, nullable=False)
     password_hash = Column(String, nullable=False)
     token_version = Column(Integer, nullable=False, default=1)
+    totp_secret = Column(String, nullable=True)
+    totp_enabled = Column(Boolean, default=False)
+    totp_recovery = Column(Text, nullable=True)
     created_at = Column(DateTime, default=utcnow)
     last_login_at = Column(DateTime, nullable=True)
 
@@ -253,6 +263,9 @@ for _sql in (
     "ALTER TABLE rfq ADD COLUMN category VARCHAR DEFAULT 'sebze_meyve'",
     "ALTER TABLE sme ADD COLUMN is_active BOOLEAN DEFAULT TRUE",
     "ALTER TABLE supplier ADD COLUMN is_active BOOLEAN DEFAULT TRUE",
+    "ALTER TABLE admin_user ADD COLUMN totp_secret VARCHAR",
+    "ALTER TABLE admin_user ADD COLUMN totp_enabled BOOLEAN DEFAULT FALSE",
+    "ALTER TABLE admin_user ADD COLUMN totp_recovery TEXT",
 ):
     with engine.connect() as _conn:
         try:
@@ -344,6 +357,7 @@ class PasswordResetConfirm(BaseModel):
 class AdminLoginInput(BaseModel):
     email: EmailStr
     password: str
+    code: Optional[str] = None
 
 class AdminPasswordChange(BaseModel):
     current_password: str
@@ -382,6 +396,13 @@ class AdminSetActiveInput(BaseModel):
 class AdminSupplierSetActiveInput(BaseModel):
     email: EmailStr
     active: bool
+
+class AdminTwoFactorCodeInput(BaseModel):
+    code: str
+
+class AdminTwoFactorDisableInput(BaseModel):
+    password: str
+    code: Optional[str] = None
 
 # ---------- HELPERS ----------
 
@@ -610,7 +631,8 @@ def get_current_supplier_email(creds: HTTPAuthorizationCredentials = Depends(bea
         raise HTTPException(status_code=401, detail="Oturum geçersiz. Lütfen tekrar giriş yapın.")
     return email
 
-def get_current_admin(creds: HTTPAuthorizationCredentials = Depends(bearer),
+def get_current_admin(request: Request,
+                      creds: HTTPAuthorizationCredentials = Depends(bearer),
                       db: Session = Depends(get_db)) -> AdminUser:
     if not creds:
         raise HTTPException(status_code=401, detail="Yönetici oturumu gerekli")
@@ -627,6 +649,8 @@ def get_current_admin(creds: HTTPAuthorizationCredentials = Depends(bearer),
         raise HTTPException(status_code=401, detail="Oturum süresi doldu")
     except Exception:
         raise HTTPException(status_code=401, detail="Geçersiz yönetici oturumu")
+    if not _admin_ip_allowed(request):
+        raise HTTPException(status_code=403, detail="Bu IP adresinden yönetim paneline erişilemez.")
     return admin
 
 
@@ -861,7 +885,7 @@ def send_push_to(audience: str, user_key: str, title: str, body: str, link: str 
 
 
 # ---------- APP ----------
-APP_VERSION = "0.20.0"
+APP_VERSION = "0.21.0"
 CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", APP_BASE_URL).split(",") if o.strip()]
 app = FastAPI(title="TeklifMotoru API", version=APP_VERSION,
               docs_url=None, redoc_url=None, openapi_url=None)
@@ -1040,12 +1064,94 @@ def _admin_dummy_hash() -> str:
     return _ADMIN_DUMMY_HASH
 
 
+def _admin_ip_allowed(request: Request) -> bool:
+    if not ADMIN_ALLOWED_IPS:
+        return True
+    xff = request.headers.get("x-forwarded-for", "")
+    ip = xff.split(",")[0].strip() if xff else (request.client.host if request.client else "")
+    return ip in ADMIN_ALLOWED_IPS
+
+
+def _generate_totp_secret() -> str:
+    return base64.b32encode(secrets.token_bytes(20)).decode("ascii").rstrip("=")
+
+
+def _hotp(secret: str, counter: int, digits: int = 6) -> str:
+    key = base64.b32decode(secret + "=" * ((8 - len(secret) % 8) % 8))
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code = (struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF) % (10 ** digits)
+    return str(code).zfill(digits)
+
+
+def totp_now(secret: str) -> str:
+    return _hotp(secret, int(time.time()) // 30)
+
+
+def _verify_totp(secret: Optional[str], code: Optional[str], window: int = 1) -> bool:
+    if not secret or not code:
+        return False
+    candidate = str(code).strip().replace(" ", "")
+    if len(candidate) != 6 or not candidate.isdigit():
+        return False
+    now_counter = int(time.time()) // 30
+    for delta in (-window, 0, window):
+        if hmac.compare_digest(_hotp(secret, now_counter + delta), candidate):
+            return True
+    return False
+
+
+def _generate_recovery_codes() -> list:
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    return ["".join(secrets.choice(alphabet) for _ in range(4)) + "-" + "".join(secrets.choice(alphabet) for _ in range(4)) for _ in range(8)]
+
+
+def _hash_recovery(code: str) -> str:
+    raw = str(code or "").strip().upper().replace(" ", "").replace("-", "")
+    return hashlib.sha256((raw + SECRET_KEY).encode("utf-8")).hexdigest()
+
+
+def _use_recovery_code(admin: "AdminUser", code: str) -> bool:
+    if not code or not admin.totp_recovery:
+        return False
+    try:
+        hashes = json.loads(admin.totp_recovery)
+    except Exception:
+        return False
+    h = _hash_recovery(code)
+    if h in hashes:
+        hashes.remove(h)
+        admin.totp_recovery = json.dumps(hashes)
+        return True
+    return False
+
+
+def _recovery_left(admin: "AdminUser") -> int:
+    try:
+        return len(json.loads(admin.totp_recovery or "[]"))
+    except Exception:
+        return 0
+
+
+def _totp_qr_data_uri(uri: str) -> str:
+    if qrcode is None:
+        return ""
+    try:
+        img = qrcode.make(uri, image_factory=qrcode.image.svg.SvgPathImage)
+        buf = io.BytesIO()
+        img.save(buf)
+        return "data:image/svg+xml;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:
+        return ""
+
+
 def _admin_audit(db: Session, admin: "AdminUser", action: str, target: str = "", detail: str = ""):
     db.add(AdminAuditLog(admin_email=admin.email, action=action, target=target or "", detail=detail or ""))
 
 
 def _admin_dict(admin: "AdminUser") -> dict:
     return {"id": admin.id, "email": admin.email,
+            "twofa_enabled": bool(admin.totp_enabled),
             "created_at": admin.created_at.isoformat() if admin.created_at else None,
             "last_login_at": admin.last_login_at.isoformat() if admin.last_login_at else None}
 
@@ -1073,7 +1179,9 @@ _bootstrap_admin()
 
 
 @app.post("/api/admin/auth/login")
-def admin_login(data: AdminLoginInput, db: Session = Depends(get_db)):
+def admin_login(data: AdminLoginInput, request: Request, db: Session = Depends(get_db)):
+    if not _admin_ip_allowed(request):
+        raise HTTPException(status_code=403, detail="Bu IP adresinden yönetim paneline erişilemez.")
     email = str(data.email).strip().lower()
     now = time.time()
     fails = [t for t in _ADMIN_LOGIN_FAILS.get(email, []) if now - t < _ADMIN_LOGIN_WINDOW_SECONDS]
@@ -1087,6 +1195,28 @@ def admin_login(data: AdminLoginInput, db: Session = Depends(get_db)):
         fails.append(now)
         _ADMIN_LOGIN_FAILS[email] = fails
         raise HTTPException(status_code=401, detail="E-posta veya şifre hatalı.")
+    if admin.totp_enabled:
+        code = (data.code or "").strip()
+        if not code:
+            return {"two_factor_required": True}
+        used_recovery = False
+        if _verify_totp(admin.totp_secret, code):
+            valid = True
+        else:
+            used_recovery = _use_recovery_code(admin, code)
+            valid = used_recovery
+        if not valid:
+            fails.append(now)
+            _ADMIN_LOGIN_FAILS[email] = fails
+            raise HTTPException(status_code=401, detail="Doğrulama kodu hatalı.")
+        _ADMIN_LOGIN_FAILS.pop(email, None)
+        admin.last_login_at = utcnow()
+        _admin_audit(db, admin, "admin_login", target=email,
+                     detail="2FA ile giriş" + (" (kurtarma kodu)" if used_recovery else ""))
+        db.commit()
+        return {"token": create_admin_token(admin.id, int(admin.token_version or 1)),
+                "admin": _admin_dict(admin), "used_recovery_code": used_recovery,
+                "recovery_codes_left": _recovery_left(admin)}
     _ADMIN_LOGIN_FAILS.pop(email, None)
     admin.last_login_at = utcnow()
     _admin_audit(db, admin, "admin_login", target=email)
@@ -1097,6 +1227,64 @@ def admin_login(data: AdminLoginInput, db: Session = Depends(get_db)):
 @app.get("/api/admin/me")
 def admin_me(admin: AdminUser = Depends(get_current_admin)):
     return {"admin": _admin_dict(admin)}
+
+
+@app.get("/api/admin/me/2fa")
+def admin_2fa_status(admin: AdminUser = Depends(get_current_admin)):
+    return {"enabled": bool(admin.totp_enabled)}
+
+
+@app.post("/api/admin/me/2fa/setup")
+def admin_2fa_setup(admin: AdminUser = Depends(get_current_admin), db: Session = Depends(get_db)):
+    if admin.totp_enabled:
+        raise HTTPException(status_code=400, detail="İki adımlı doğrulama zaten açık.")
+    secret = _generate_totp_secret()
+    admin.totp_secret = secret
+    admin.totp_enabled = False
+    admin.totp_recovery = None
+    db.commit()
+    issuer = "TeklifMotoru"
+    label = issuer + ":" + admin.email
+    uri = ("otpauth://totp/" + urllib.parse.quote(label) + "?secret=" + secret +
+           "&issuer=" + urllib.parse.quote(issuer) + "&digits=6&period=30")
+    return {"secret": secret, "otpauth_uri": uri, "qr_data_uri": _totp_qr_data_uri(uri)}
+
+
+@app.post("/api/admin/me/2fa/enable")
+def admin_2fa_enable(data: AdminTwoFactorCodeInput, admin: AdminUser = Depends(get_current_admin),
+                     db: Session = Depends(get_db)):
+    if admin.totp_enabled:
+        raise HTTPException(status_code=400, detail="İki adımlı doğrulama zaten açık.")
+    if not admin.totp_secret:
+        raise HTTPException(status_code=400, detail="Önce 2FA kurulumunu başlatın.")
+    if not _verify_totp(admin.totp_secret, data.code):
+        raise HTTPException(status_code=400, detail="Doğrulama kodu hatalı. Uygulamadaki güncel kodu girin.")
+    codes = _generate_recovery_codes()
+    admin.totp_enabled = True
+    admin.totp_recovery = json.dumps([_hash_recovery(c) for c in codes])
+    _admin_audit(db, admin, "admin_2fa_enabled", target=admin.email, detail="İki adımlı doğrulama açıldı")
+    db.commit()
+    return {"ok": True, "enabled": True, "recovery_codes": codes}
+
+
+@app.post("/api/admin/me/2fa/disable")
+def admin_2fa_disable(data: AdminTwoFactorDisableInput, admin: AdminUser = Depends(get_current_admin),
+                      db: Session = Depends(get_db)):
+    if not admin.totp_enabled:
+        raise HTTPException(status_code=400, detail="İki adımlı doğrulama kapalı.")
+    if not verify_password(data.password, admin.password_hash):
+        raise HTTPException(status_code=400, detail="Mevcut şifre hatalı.")
+    code = (data.code or "").strip()
+    if not _verify_totp(admin.totp_secret, code) and not _use_recovery_code(admin, code):
+        raise HTTPException(status_code=400, detail="Doğrulama kodu hatalı.")
+    admin.totp_enabled = False
+    admin.totp_secret = None
+    admin.totp_recovery = None
+    admin.token_version = int(admin.token_version or 1) + 1
+    _admin_audit(db, admin, "admin_2fa_disabled", target=admin.email, detail="İki adımlı doğrulama kapatıldı")
+    db.commit()
+    return {"ok": True, "enabled": False, "token": create_admin_token(admin.id, admin.token_version),
+            "admin": _admin_dict(admin)}
 
 
 @app.post("/api/admin/logout")
@@ -5694,6 +5882,10 @@ td.nowrap{white-space:nowrap}
     <form id="login-form">
       <label>E-posta <input type="email" id="login-email" autocomplete="username" required/></label>
       <label>Şifre <input type="password" id="login-password" autocomplete="current-password" required/></label>
+      <div id="twofa-row" hidden>
+        <label>Doğrulama kodu (6 haneli) <input type="text" id="login-code" inputmode="numeric" autocomplete="one-time-code" maxlength="14" placeholder="123456"/></label>
+        <p class="note" style="margin-top:-6px;">Authenticator uygulamanızdaki 6 haneli kodu veya bir kurtarma kodunu girin.</p>
+      </div>
       <button type="submit" class="btn primary wide">Giriş Yap</button>
     </form>
     <a class="back-link" href="/">← Ana sayfaya dön</a>
@@ -5763,6 +5955,33 @@ td.nowrap{white-space:nowrap}
         </div>
       </div>
       <div class="card table-card" style="margin-top:4px;"><div class="table-wrap"><table><thead><tr><th>E-posta</th><th>İlk kayıt</th><th>Son giriş</th></tr></thead><tbody id="admin-rows"></tbody></table></div></div>
+      <div class="card" id="twofa-card" style="margin-top:4px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <h2 style="margin:0;">İki adımlı doğrulama (2FA)</h2>
+          <span id="twofa-status" class="badge">Kontrol ediliyor...</span>
+        </div>
+        <p class="note" id="twofa-note" style="margin-top:8px;">Yönetim girişini Google Authenticator / Microsoft Authenticator gibi bir uygulamayla ikinci adıma çıkarın.</p>
+        <div id="twofa-setup-box" hidden>
+          <div style="display:flex;gap:18px;flex-wrap:wrap;align-items:flex-start;">
+            <img id="twofa-qr" alt="2FA kurulum QR kodu" style="width:180px;height:180px;border:1px solid #e2e8f0;border-radius:10px;background:#fff;"/>
+            <div style="flex:1;min-width:240px;">
+              <p class="note">QR kodu authenticator uygulamanızla tarayın veya aşağıdaki kodu elle girin.</p>
+              <div class="secret-box" style="margin:0 0 12px;font-size:13px;padding:11px 13px;"><span id="twofa-secret"></span><button type="button" class="btn small primary" id="twofa-copy">Kopyala</button></div>
+              <label>Uygulamadaki 6 haneli kod <input type="text" id="twofa-code" inputmode="numeric" autocomplete="one-time-code" maxlength="8" style="max-width:220px;"/></label>
+              <button type="button" class="btn primary" id="twofa-enable-btn">Doğrula ve Aç</button>
+            </div>
+          </div>
+        </div>
+        <div id="twofa-enabled-box" hidden>
+          <button type="button" class="btn danger small" id="twofa-disable-btn">2FA'yı Kapat</button>
+          <div id="twofa-disable-box" hidden style="margin-top:12px;max-width:420px;">
+            <label>Mevcut şifre <input type="password" id="twofa-disable-password" autocomplete="current-password"/></label>
+            <label>Uygulamadaki kod veya kurtarma kodu <input type="text" id="twofa-disable-code" autocomplete="one-time-code"/></label>
+            <button type="button" class="btn danger small" id="twofa-disable-confirm">2FA'yı Kapat</button>
+          </div>
+        </div>
+        <button type="button" class="btn primary" id="twofa-setup-btn">2FA'yı Aç</button>
+      </div>
     </section>
     <section data-panel="audit" hidden>
       <div class="panel-head"><div><h1>İşlem Kayıtları</h1><p class="muted">Yönetim panelinde yapılan işlemlerin denetim kaydı.</p></div><button type="button" class="btn ghost small" id="refresh-audit">Yenile</button></div>
@@ -5803,6 +6022,9 @@ td.nowrap{white-space:nowrap}
   var adminToken = localStorage.getItem("admin_token") || "";
   var currentView = "overview";
   var currentAdmin = null;
+  var twofaStep = false;
+  var pendingAdminEmail = "";
+  var pendingAdminPassword = "";
   var modalMode = "confirm";
   var modalRun = null;
   var modalDone = null;
@@ -5846,7 +6068,13 @@ td.nowrap{white-space:nowrap}
       supplier_password_reset: "Tedarikçi şifresi sıfırlandı",
       admin_added: "Yönetici eklendi",
       admin_password_changed: "Yönetici şifresi değiştirildi",
-      admin_logout: "Yönetici çıkışı"
+      admin_logout: "Yönetici çıkışı",
+      admin_2fa_enabled: "Yönetici 2FA açtı",
+      admin_2fa_disabled: "Yönetici 2FA kapattı",
+      sme_activated: "KOBİ aktifleştirildi",
+      sme_deactivated: "KOBİ pasife alındı",
+      supplier_activated: "Tedarikçi aktifleştirildi",
+      supplier_deactivated: "Tedarikçi pasife alındı"
     })[a] || a;
   }
   function toast(msg) {
@@ -5889,6 +6117,15 @@ td.nowrap{white-space:nowrap}
     loginView.hidden = false;
     document.getElementById("login-password").value = "";
     document.getElementById("login-email").value = "";
+    var codeRow = document.getElementById("twofa-row");
+    if (codeRow) codeRow.hidden = true;
+    var codeInput = document.getElementById("login-code");
+    if (codeInput) codeInput.value = "";
+    twofaStep = false;
+    pendingAdminEmail = "";
+    pendingAdminPassword = "";
+    var loginBtn = document.querySelector("#login-form button[type=submit]");
+    if (loginBtn) loginBtn.textContent = "Giriş Yap";
     loginError.hidden = true;
     if (message) {
       loginError.textContent = message;
@@ -5916,7 +6153,7 @@ td.nowrap{white-space:nowrap}
     else if (view === "smes") loadSmes();
     else if (view === "suppliers") loadSuppliers();
     else if (view === "rfqs") loadRfqs();
-    else if (view === "admins") loadAdmins();
+    else if (view === "admins") { loadAdmins(); loadTwofa(); }
     else if (view === "audit") loadAudit();
     window.scrollTo(0, 0);
   }
@@ -5972,7 +6209,7 @@ td.nowrap{white-space:nowrap}
     modalMessage.textContent = opts.message || "";
     modalSecret.textContent = opts.secret || "";
     modalSecretWrap.hidden = false;
-    modalSecretNote.textContent = "Bu şifreyi güvenli bir kanaldan kullanıcıya iletin. Pencere kapatıldıktan sonra şifre tekrar görüntülenemez; gerekirse yeni bir sıfırlama yapabilirsiniz.";
+    modalSecretNote.textContent = opts.note || "Bu şifreyi güvenli bir kanaldan kullanıcıya iletin. Pencere kapatıldıktan sonra şifre tekrar görüntülenemez; gerekirse yeni bir sıfırlama yapabilirsiniz.";
     modalCancel.textContent = "Kapat";
     modalCancel.hidden = false;
     modalOk.hidden = true;
@@ -6026,28 +6263,58 @@ td.nowrap{white-space:nowrap}
   document.getElementById("login-form").addEventListener("submit", async function (e) {
     e.preventDefault();
     var btn = e.target.querySelector("button[type=submit]");
-    var email = document.getElementById("login-email").value.trim();
-    var password = document.getElementById("login-password").value;
+    var email = twofaStep ? pendingAdminEmail : document.getElementById("login-email").value.trim();
+    var password = twofaStep ? pendingAdminPassword : document.getElementById("login-password").value;
+    var code = document.getElementById("login-code").value.trim();
     loginError.hidden = true;
+    if (twofaStep && !code) {
+      loginError.textContent = "Uygulamadaki 6 haneli doğrulama kodunu girin.";
+      loginError.hidden = false;
+      return;
+    }
     TMUI.busy(btn, true, "Giriş yapılıyor...");
     try {
+      var payload = { email: email, password: password };
+      if (twofaStep) payload.code = code;
       var res = await fetch(API + "/admin/auth/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: email, password: password })
+        body: JSON.stringify(payload)
       });
       var data = null;
       try { data = await res.json(); } catch (err) {}
       if (!res.ok) throw new Error((data && typeof data.detail === "string") ? data.detail : "Giriş yapılamadı.");
-      adminToken = data.token;
-      localStorage.setItem("admin_token", adminToken);
+      if (data.two_factor_required) {
+        twofaStep = true;
+        pendingAdminEmail = email;
+        pendingAdminPassword = password;
+        if (btn.dataset.tmBusy) {
+          btn.textContent = "Doğrula";
+        }
+        document.getElementById("twofa-row").hidden = false;
+        document.getElementById("login-code").value = "";
+        document.getElementById("login-password").value = "";
+        document.getElementById("login-code").focus();
+        loginError.textContent = "İki adımlı doğrulama açık. Authenticator uygulamanızdaki 6 haneli kodu girin.";
+        loginError.hidden = false;
+        return;
+      }
+      twofaStep = false;
+      document.getElementById("twofa-row").hidden = true;
       document.getElementById("login-password").value = "";
+      document.getElementById("login-code").value = "";
+      if (data.used_recovery_code) toast("Kurtarma kodu kullanıldı. Kalan kod: " + (data.recovery_codes_left || 0));
       showApp(data.admin);
     } catch (err) {
       loginError.textContent = err.message || "Giriş yapılamadı.";
       loginError.hidden = false;
+      if (twofaStep) {
+        document.getElementById("login-code").value = "";
+        document.getElementById("login-code").focus();
+      }
     } finally {
       TMUI.busy(btn, false);
+      btn.textContent = twofaStep ? "Doğrula" : "Giriş Yap";
     }
   });
   document.getElementById("logout-btn").addEventListener("click", async function () {
@@ -6377,6 +6644,94 @@ td.nowrap{white-space:nowrap}
       toast(err.message);
     }
   });
+
+  /* ---------- İki adımlı doğrulama (2FA) ---------- */
+  async function loadTwofa() {
+    try {
+      var s = await api("/admin/me/2fa");
+      var status = document.getElementById("twofa-status");
+      var setupBtn = document.getElementById("twofa-setup-btn");
+      var enabledBox = document.getElementById("twofa-enabled-box");
+      var setupBox = document.getElementById("twofa-setup-box");
+      if (!status) return;
+      if (s.enabled) {
+        status.textContent = "Açık"; status.className = "badge ok";
+        setupBtn.hidden = true; setupBox.hidden = true; enabledBox.hidden = false;
+        document.getElementById("twofa-note").textContent = "Yönetim girişinde şifreden sonra authenticator uygulamasındaki 6 haneli kod istenir.";
+      } else {
+        status.textContent = "Kapalı"; status.className = "badge warn";
+        setupBtn.hidden = false; enabledBox.hidden = true; setupBox.hidden = true;
+        document.getElementById("twofa-note").textContent = "Yönetim girişini Google Authenticator / Microsoft Authenticator gibi bir uygulamayla ikinci adıma çıkarın.";
+      }
+    } catch (err) { if (!err.auth) toast(err.message); }
+  }
+  var twofaSetupBtn = document.getElementById("twofa-setup-btn");
+  if (twofaSetupBtn) {
+    twofaSetupBtn.addEventListener("click", async function () {
+      var btn = this; btn.disabled = true;
+      try {
+        var data = await api("/admin/me/2fa/setup", { method: "POST", body: "{}" });
+        document.getElementById("twofa-secret").textContent = data.secret;
+        var qr = document.getElementById("twofa-qr");
+        if (data.qr_data_uri) { qr.src = data.qr_data_uri; qr.hidden = false; } else { qr.hidden = true; }
+        document.getElementById("twofa-setup-box").hidden = false;
+        btn.hidden = true;
+        document.getElementById("twofa-code").value = "";
+        document.getElementById("twofa-status").textContent = "Kurulum bekliyor";
+        document.getElementById("twofa-status").className = "badge warn";
+      } catch (err) { toast(err.message); } finally { btn.disabled = false; }
+    });
+  }
+  var twofaCopyBtn = document.getElementById("twofa-copy");
+  if (twofaCopyBtn) {
+    twofaCopyBtn.addEventListener("click", async function () {
+      var text = document.getElementById("twofa-secret").textContent || "";
+      try {
+        if (navigator.clipboard && window.isSecureContext) await navigator.clipboard.writeText(text);
+        else { var ta = document.createElement("textarea"); ta.value = text; document.body.appendChild(ta); ta.select(); document.execCommand("copy"); ta.remove(); }
+        toast("Kod kopyalandı.");
+      } catch (e) { toast("Kopyalanamadı. Kodu elle seçip kopyalayın."); }
+    });
+  }
+  var twofaEnableBtn = document.getElementById("twofa-enable-btn");
+  if (twofaEnableBtn) {
+    twofaEnableBtn.addEventListener("click", async function () {
+      var code = document.getElementById("twofa-code").value.trim();
+      if (!code) { toast("Uygulamadaki 6 haneli kodu girin."); return; }
+      var btn = this; btn.disabled = true;
+      try {
+        var data = await api("/admin/me/2fa/enable", { method: "POST", body: JSON.stringify({ code: code }) });
+        document.getElementById("twofa-setup-box").hidden = true;
+        await loadTwofa();
+        showSecret({ title: "2FA açıldı", message: "Kurtarma kodlarını güvenli bir yere kaydedin. Telefonunu kaybedersen bu kodlardan biriyle giriş yapabilirsin. Her kod yalnızca bir kez kullanılabilir.", secret: (data.recovery_codes || []).join("   "), note: "Bu kodlar bir daha gösterilmeyecek. Birini kopyalayıp güvenli bir yerde saklayın." });
+      } catch (err) { toast(err.message); } finally { btn.disabled = false; }
+    });
+  }
+  var twofaDisableBtn = document.getElementById("twofa-disable-btn");
+  if (twofaDisableBtn) {
+    twofaDisableBtn.addEventListener("click", function () {
+      document.getElementById("twofa-disable-box").hidden = false;
+      document.getElementById("twofa-disable-password").focus();
+    });
+  }
+  var twofaDisableConfirm = document.getElementById("twofa-disable-confirm");
+  if (twofaDisableConfirm) {
+    twofaDisableConfirm.addEventListener("click", async function () {
+      var password = document.getElementById("twofa-disable-password").value;
+      var code = document.getElementById("twofa-disable-code").value.trim();
+      if (!password || !code) { toast("Mevcut şifre ve doğrulama kodunu girin."); return; }
+      var btn = this; btn.disabled = true;
+      try {
+        var data = await api("/admin/me/2fa/disable", { method: "POST", body: JSON.stringify({ password: password, code: code }) });
+        if (data.token) { adminToken = data.token; localStorage.setItem("admin_token", adminToken); }
+        document.getElementById("twofa-disable-box").hidden = true;
+        document.getElementById("twofa-disable-password").value = "";
+        document.getElementById("twofa-disable-code").value = "";
+        toast("İki adımlı doğrulama kapatıldı.");
+        await loadTwofa();
+      } catch (err) { toast(err.message); } finally { btn.disabled = false; }
+    });
+  }
 
   /* ---------- İşlem kayıtları ---------- */
   async function loadAudit() {
