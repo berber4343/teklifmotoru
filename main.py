@@ -1,4 +1,4 @@
-import os, secrets, hashlib, base64
+import os, secrets, hashlib, base64, hmac
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List
 
@@ -17,6 +17,8 @@ ALGORITHM = "HS256"
 ACCESS_TOKEN_MINUTES = 60 * 24 * 7
 MAGIC_LINK_DAYS = 7
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./teklifmotoru.db")
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
 
 def utcnow():
     return datetime.now(timezone.utc).replace(tzinfo=None)
@@ -211,7 +213,22 @@ def get_db():
         db.close()
 
 def hash_password(pw: str) -> str:
-    return hashlib.sha256((pw + SECRET_KEY).encode()).hexdigest()
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), bytes.fromhex(salt), 120000)
+    return f"pbkdf2_sha256$120000${salt}${dk.hex()}"
+
+def verify_password(pw: str, stored: Optional[str]) -> bool:
+    if not stored:
+        return False
+    if stored.startswith("pbkdf2_sha256$"):
+        try:
+            _, iters, salt, expected = stored.split("$")
+            dk = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), bytes.fromhex(salt), int(iters))
+            return hmac.compare_digest(dk.hex(), expected)
+        except Exception:
+            return False
+    legacy = hashlib.sha256((pw + SECRET_KEY).encode()).hexdigest()
+    return hmac.compare_digest(stored, legacy)
 
 def parse_categories(raw: Optional[str]) -> List[str]:
     return [c for c in (raw or "").split(",") if c in CATEGORY_LABELS]
@@ -277,7 +294,7 @@ def rfq_dict(rfq: Rfq, db: Session) -> dict:
     }
 
 # ---------- APP ----------
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.5.0"
 app = FastAPI(title="TeklifMotoru API", version=APP_VERSION)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True,
                    allow_methods=["*"], allow_headers=["*"])
@@ -300,7 +317,7 @@ def register(data: SmeRegister, db: Session = Depends(get_db)):
 @app.post("/api/auth/login")
 def login(data: SmeLogin, db: Session = Depends(get_db)):
     sme = db.query(Sme).filter(Sme.email == data.email).first()
-    if not sme or sme.hashed_password != hash_password(data.password):
+    if not sme or not verify_password(data.password, sme.hashed_password):
         raise HTTPException(status_code=401, detail="Geçersiz kimlik bilgileri")
     return {"token": create_token(sme.id),
             "sme": {"id": sme.id, "email": sme.email, "company_name": sme.company_name}}
@@ -464,6 +481,19 @@ def public_magic(token: str, db: Session = Depends(get_db)):
         raise HTTPException(status_code=410, detail="Link süresi dolmuş")
     rfq = db.query(Rfq).filter(Rfq.id == link.rfq_id).first()
     items = db.query(RfqItem).filter(RfqItem.rfq_id == rfq.id).all()
+    existing = db.query(Quote).filter(Quote.rfq_id == rfq.id,
+                                       Quote.supplier_id == link.supplier_id).first()
+    existing_payload = None
+    if existing:
+        qitems = db.query(QuoteItem).filter(QuoteItem.quote_id == existing.id).all()
+        existing_payload = {
+            "delivery_days": existing.delivery_days,
+            "payment_terms_days": existing.payment_terms_days,
+            "shipping_included": existing.shipping_included,
+            "notes": existing.notes or "",
+            "items": [{"rfq_item_id": qi.rfq_item_id, "unit_price": qi.unit_price} for qi in qitems],
+        }
+    can_edit = rfq.status == "open" and (rfq.deadline is None or rfq.deadline > utcnow())
     return {"rfq": {"id": rfq.id, "title": rfq.title, "description": rfq.description,
                     "category": rfq.category,
                     "category_label": CATEGORY_LABELS.get(rfq.category, rfq.category),
@@ -471,7 +501,7 @@ def public_magic(token: str, db: Session = Depends(get_db)):
                     "items": [{"id": i.id, "product_name": i.product_name,
                                "quantity": i.quantity, "unit": i.unit} for i in items]},
             "supplier": {"id": link.supplier.id, "name": link.supplier.name},
-            "used": link.used}
+            "used": link.used, "can_edit": can_edit, "existing_quote": existing_payload}
 
 @app.post("/api/public/magic/{token}/quote")
 def submit_quote(token: str, data: QuoteInput, db: Session = Depends(get_db)):
@@ -480,25 +510,40 @@ def submit_quote(token: str, data: QuoteInput, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Geçersiz link")
     if link.expires_at < utcnow():
         raise HTTPException(status_code=410, detail="Link süresi dolmuş")
-    if link.used:
-        raise HTTPException(status_code=400, detail="Bu link zaten kullanılmış")
-    existing = db.query(Quote).filter(Quote.rfq_id == link.rfq_id,
-                                       Quote.supplier_id == link.supplier_id).first()
-    if existing:
-        raise HTTPException(status_code=400, detail="Bu tedarikçi zaten teklif vermiş")
-    q = Quote(rfq_id=link.rfq_id, supplier_id=link.supplier_id,
-              delivery_days=data.delivery_days, payment_terms_days=data.payment_terms_days,
-              shipping_included=data.shipping_included, notes=data.notes)
-    db.add(q); db.flush()
+    rfq = db.query(Rfq).filter(Rfq.id == link.rfq_id).first()
+    if rfq.status != "open":
+        raise HTTPException(status_code=409, detail="Bu talep kapandığı için teklif güncellenemez.")
+    if rfq.deadline and rfq.deadline < utcnow():
+        raise HTTPException(status_code=409, detail="Teklif süresi dolduğu için teklif verilemez veya güncellenemez.")
+    validated = []
     for it in data.items:
         rfq_item = db.query(RfqItem).filter(RfqItem.id == it.rfq_item_id,
                                              RfqItem.rfq_id == link.rfq_id).first()
         if not rfq_item:
             raise HTTPException(status_code=400, detail="Geçersiz ürün satırı")
+        validated.append(it)
+    existing = db.query(Quote).filter(Quote.rfq_id == link.rfq_id,
+                                       Quote.supplier_id == link.supplier_id).first()
+    if existing:
+        existing.delivery_days = data.delivery_days
+        existing.payment_terms_days = data.payment_terms_days
+        existing.shipping_included = data.shipping_included
+        existing.notes = data.notes
+        db.query(QuoteItem).filter(QuoteItem.quote_id == existing.id).delete()
+        for it in validated:
+            db.add(QuoteItem(quote_id=existing.id, rfq_item_id=it.rfq_item_id, unit_price=it.unit_price))
+        link.used = True
+        db.commit()
+        return {"ok": True, "quote_id": existing.id, "updated": True}
+    q = Quote(rfq_id=link.rfq_id, supplier_id=link.supplier_id,
+              delivery_days=data.delivery_days, payment_terms_days=data.payment_terms_days,
+              shipping_included=data.shipping_included, notes=data.notes)
+    db.add(q); db.flush()
+    for it in validated:
         db.add(QuoteItem(quote_id=q.id, rfq_item_id=it.rfq_item_id, unit_price=it.unit_price))
     link.used = True
     db.commit()
-    return {"ok": True, "quote_id": q.id}
+    return {"ok": True, "quote_id": q.id, "updated": False}
 
 # ---------- SUPPLIER PORTAL AUTH & PANEL ----------
 @app.post("/api/supplier/register")
@@ -518,8 +563,7 @@ def supplier_login(data: SupplierAuth, db: Session = Depends(get_db)):
     sups = db.query(Supplier).filter(Supplier.email == data.email).all()
     if not sups:
         raise HTTPException(status_code=401, detail="Bu e-posta ile tedarikçi kaydı yok")
-    hp = hash_password(data.password)
-    if not any(s.password_hash == hp for s in sups):
+    if not any(verify_password(data.password, s.password_hash) for s in sups):
         raise HTTPException(status_code=401, detail="Şifre hatalı")
     return {"token": create_supplier_token(data.email), "email": data.email, "name": sups[0].name}
 
@@ -550,6 +594,7 @@ def supplier_panel(email: str = Depends(get_current_supplier_email),
             "category": rfq.category,
             "category_label": CATEGORY_LABELS.get(rfq.category, rfq.category),
             "status": "quoted" if q else ("expired" if l.expires_at < utcnow() else "pending"),
+            "can_edit": rfq.status == "open" and (rfq.deadline is None or rfq.deadline > utcnow()),
             "created_at": l.created_at.isoformat(),
             "url": f"/teklif/{l.token}",
         })
@@ -985,6 +1030,7 @@ hr { border: none; border-top: 1px solid var(--line); margin: 18px 0; }
   <footer class="landing-footer">
     <span>© 2026 TeklifMotoru</span>
     <span>KOBİ'ler için akıllı teklif yönetimi.</span>
+    <span><a href="/kvkk">KVKK</a> · <a href="/gizlilik">Gizlilik</a> · <a href="/kullanim-sartlari">Kullanım Şartları</a></span>
   </footer>
 </main>
 
@@ -1273,6 +1319,7 @@ hr { border: none; border-top: 1px solid var(--line); margin: 18px 0; }
 <div class="card"><h2>Tedarikçi Listesi</h2><div id="supplier-list"></div></div>
 </div>
 </section>
+<footer style="text-align:center;color:#64748b;font-size:12px;margin-top:24px;padding:12px;"><a href="/kvkk">KVKK</a> · <a href="/gizlilik">Gizlilik</a> · <a href="/kullanim-sartlari">Kullanım Şartları</a></footer>
 </main>
 <script>
 const CATEGORIES = [{"key": "sebze_meyve", "label": "Sebze & Meyve"}, {"key": "et_tavuk", "label": "Et & Tavuk"}, {"key": "sut_urunleri", "label": "Süt Ürünleri"}, {"key": "temizlik", "label": "Temizlik & Hijyen"}, {"key": "ambalaj", "label": "Ambalaj"}, {"key": "kuru_gida", "label": "Kuru Gıda"}, {"key": "icecek", "label": "İçecek"}, {"key": "diger", "label": "Diğer"}];
@@ -1666,11 +1713,65 @@ main { max-width: 760px; }
 <h2>✅ Teklifiniz alındı</h2>
 <p>KOBİ sizinle iletişime geçecektir. <a href="/tedarikci">Tedarikçi Paneline git</a></p>
 </div>
+<footer style="text-align:center;color:#64748b;font-size:12px;margin-top:24px;padding:12px;"><a href="/kvkk">KVKK</a> · <a href="/gizlilik">Gizlilik</a> · <a href="/kullanim-sartlari">Kullanım Şartları</a></footer>
 </main>
 <script>
 const token=location.pathname.split("/").pop();
 async function api(path,opts={}){const res=await fetch("/api"+path,{...opts,headers:{"Content-Type":"application/json",...(opts.headers||{})}});const text=await res.text();let data;try{data=JSON.parse(text)}catch{data={detail:text}}if(!res.ok)throw new Error(Array.isArray(data.detail)?data.detail.map(x=>x.msg||JSON.stringify(x)).join("; "):(data.detail||"İstek başarısız"));return data}
-(async()=>{try{const info=await api(`/public/magic/${token}`);document.getElementById("loading").hidden=true;if(info.used){const err=document.getElementById("error");err.hidden=false;err.innerHTML="<h2>Bu link daha önce kullanılmış</h2>";return}document.getElementById("form-view").hidden=false;document.getElementById("title").textContent=info.rfq.title;document.getElementById("desc").textContent=(info.rfq.category_label?"Kategori: "+info.rfq.category_label+(info.rfq.description?" — ":""):"")+(info.rfq.description||"");if(info.rfq.deadline){const dt=new Date(info.rfq.deadline);document.getElementById("deadline").textContent="Son teklif tarihi: "+dt.toLocaleString("tr-TR")}const rowsWrap=document.getElementById("item-rows");info.rfq.items.forEach(it=>{const row=document.createElement("div");row.className="item-row";row.dataset.itemId=it.id;row.innerHTML=`<span>${it.product_name} — ${it.quantity} ${it.unit}</span> <input type="number" step="0.01" placeholder="Birim fiyat (TL)" class="price-input" required/>`;rowsWrap.appendChild(row)});document.getElementById("quote-form").onsubmit=async(e)=>{e.preventDefault();const items=[...document.querySelectorAll("#item-rows .item-row")].map(r=>({rfq_item_id:parseInt(r.dataset.itemId),unit_price:parseFloat(r.querySelector(".price-input").value)}));const body={delivery_days:parseInt(document.getElementById("delivery_days").value),payment_terms_days:parseInt(document.getElementById("payment_terms_days").value),shipping_included:document.getElementById("shipping_included").checked,notes:document.getElementById("notes").value||null,items};try{await api(`/public/magic/${token}/quote`,{method:"POST",body:JSON.stringify(body)});document.getElementById("form-view").hidden=true;document.getElementById("success").hidden=false}catch(err){alert(err.message)}}}catch(err){document.getElementById("loading").hidden=true;const errEl=document.getElementById("error");errEl.hidden=false;errEl.innerHTML=`<h2>Hata</h2><p>${err.message}</p>`}})();
+(async()=>{
+  try{
+    const info=await api(`/public/magic/${token}`);
+    document.getElementById("loading").hidden=true;
+    if(!info.can_edit){
+      const err=document.getElementById("error");
+      err.hidden=false;
+      err.innerHTML="<h2>Bu teklif artık güncellenemiyor</h2><p>"+(info.used?"Talep kapandı veya süresi doldu.":"Bu link kullanılamıyor.")+"</p>";
+      return;
+    }
+    const existing=info.existing_quote;
+    document.getElementById("form-view").hidden=false;
+    document.getElementById("title").textContent=info.rfq.title;
+    document.getElementById("desc").textContent=(info.rfq.category_label?"Kategori: "+info.rfq.category_label+(info.rfq.description?" — ":""):"")+(info.rfq.description||"");
+    if(info.rfq.deadline){const dt=new Date(info.rfq.deadline);document.getElementById("deadline").textContent="Son teklif tarihi: "+dt.toLocaleString("tr-TR")}
+    if(existing){
+      document.getElementById("delivery_days").value=existing.delivery_days;
+      document.getElementById("payment_terms_days").value=existing.payment_terms_days;
+      document.getElementById("shipping_included").checked=existing.shipping_included;
+      document.getElementById("notes").value=existing.notes||"";
+      const submitBtn=document.querySelector("#quote-form button[type=submit]");
+      if(submitBtn) submitBtn.textContent="Teklifi Güncelle";
+    }
+    const priceByItem={};
+    if(existing) existing.items.forEach(it=>{priceByItem[it.rfq_item_id]=it.unit_price});
+    const rowsWrap=document.getElementById("item-rows");
+    info.rfq.items.forEach(it=>{
+      const row=document.createElement("div");
+      row.className="item-row";
+      row.dataset.itemId=it.id;
+      const price=priceByItem[it.id]!==undefined?priceByItem[it.id]:"";
+      row.innerHTML=`<span>${it.product_name} — ${it.quantity} ${it.unit}</span> <input type="number" step="0.01" placeholder="Birim fiyat (TL)" class="price-input" value="${price}" required/>`;
+      rowsWrap.appendChild(row);
+    });
+    document.getElementById("quote-form").onsubmit=async(e)=>{
+      e.preventDefault();
+      const items=[...document.querySelectorAll("#item-rows .item-row")].map(r=>({rfq_item_id:parseInt(r.dataset.itemId),unit_price:parseFloat(r.querySelector(".price-input").value)}));
+      const body={delivery_days:parseInt(document.getElementById("delivery_days").value),payment_terms_days:parseInt(document.getElementById("payment_terms_days").value),shipping_included:document.getElementById("shipping_included").checked,notes:document.getElementById("notes").value||null,items};
+      try{
+        const res=await api(`/public/magic/${token}/quote`,{method:"POST",body:JSON.stringify(body)});
+        document.getElementById("form-view").hidden=true;
+        const success=document.getElementById("success");
+        success.hidden=false;
+        const h2=success.querySelector("h2");
+        if(h2) h2.textContent=res.updated?"✅ Teklifiniz güncellendi":"✅ Teklifiniz alındı";
+      }catch(err){alert(err.message)}
+    };
+  }catch(err){
+    document.getElementById("loading").hidden=true;
+    const errEl=document.getElementById("error");
+    errEl.hidden=false;
+    errEl.innerHTML=`<h2>Hata</h2><p>${err.message}</p>`;
+  }
+})();
 </script>
 <script>
 if ("serviceWorker" in navigator) {
@@ -1921,6 +2022,7 @@ main { max-width: 960px; }
 <div id="quotes-list"></div>
 </div>
 </section>
+<footer style="text-align:center;color:#64748b;font-size:12px;margin-top:24px;padding:12px;"><a href="/kvkk">KVKK</a> · <a href="/gizlilik">Gizlilik</a> · <a href="/kullanim-sartlari">Kullanım Şartları</a></footer>
 </main>
 <script>
 const API="/api";let token=localStorage.getItem("sup_token");let mode="login";
@@ -1955,7 +2057,7 @@ async function loadPanel() {
       const div = document.createElement("div");
       div.className = "row";
       const badgeText = { pending: "Bekliyor", quoted: "Teklif Verildi", expired: "Süresi Doldu" }[i.status];
-      div.innerHTML = `<div><strong>${i.rfq_title}</strong><br><span class="muted">${i.sme_name}${i.category_label ? " · " + i.category_label : ""}</span></div><div><span class="badge ${i.status}">${badgeText}</span> ${i.status === "pending" ? `<a class="btn" href="${i.url}">Teklif Ver</a>` : ""}</div>`;
+      div.innerHTML = `<div><strong>${i.rfq_title}</strong><br><span class="muted">${i.sme_name}${i.category_label ? " · " + i.category_label : ""}</span></div><div><span class="badge ${i.status}">${badgeText}</span> ${i.status === "pending" ? `<a class="btn" href="${i.url}">Teklif Ver</a>` : (i.status === "quoted" && i.can_edit ? `<a class="btn" href="${i.url}">Teklifi Güncelle</a>` : "")}</div>`;
       inc.appendChild(div);
     });
   }
@@ -1981,6 +2083,103 @@ if ("serviceWorker" in navigator) {
   });
 }
 </script>
+</body>
+</html>"""
+
+KVKK_HTML = r"""<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<meta name="theme-color" content="#1e3a8a"/>
+<link rel="manifest" href="/manifest.json"/>
+<link rel="apple-touch-icon" href="/icon-192.png"/>
+<title>KVKK Aydınlatma Metni — TeklifMotoru</title>
+<style>*{box-sizing:border-box}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;background:#f4f7fb;color:#0f172a;line-height:1.65}header{background:linear-gradient(135deg,#0f172a,#1e3a8a);color:#fff;padding:14px 24px}header a{color:#fff;font-weight:800;font-size:20px;text-decoration:none}.wrap{max-width:860px;margin:0 auto;padding:28px 18px 60px}.card{background:#fff;border:1px solid #e2e8f0;border-radius:16px;padding:28px;box-shadow:0 12px 32px rgba(15,23,42,.08)}h1{font-size:26px;margin:0 0 8px}h2{font-size:17px;margin:22px 0 8px}p,li{color:#334155;font-size:14px}.muted{color:#64748b;font-size:13px}a{color:#2563eb;text-decoration:none}</style>
+</head>
+<body>
+<header><a href="/">TeklifMotoru</a></header>
+<div class="wrap"><div class="card">
+<h1>KVKK Aydınlatma Metni</h1>
+<p class="muted">Son güncelleme: 27 Aralık 2026 · Taslak metin</p>
+
+<p>Bu aydınlatma metni, 6698 sayılı Kişisel Verilerin Korunması Kanunu kapsamında TeklifMotoru hizmetini kullanan işletmelerin ve tedarikçilerin verilerinin nasıl işlendiğini açıklamak amacıyla hazırlanmıştır.</p>
+<h2>İşlenen veriler</h2>
+<ul><li>Hesap bilgileri: ad, firma adı, e-posta, telefon</li><li>İşlem verileri: RFQ talepleri, teklifler, ürün ve fiyat bilgileri</li><li>Teknik veriler: oturum bilgileri, IP ve işlem güvenliği kayıtları</li></ul>
+<h2>İşleme amaçları</h2>
+<p>Teklif taleplerinin yönetilmesi, tedarikçiler ile iletişim kurulması, tekliflerin karşılaştırılması, hizmet güvenliğinin sağlanması ve yasal yükümlülüklerin yerine getirilmesi.</p>
+<h2>Hukuki sebepler</h2>
+<p>Sözleşmenin kurulması/ifası, hukuki yükümlülüklerin yerine getirilmesi ve meşru menfaat kapsamında işlenir.</p>
+<h2>Haklarınız</h2>
+<p>KVKK md. 11 kapsamında verilerinize erişme, düzeltme, silme, işlem kısıtlama ve itiraz haklarına sahipsiniz. Başvurularınızı hizmet iletişim kanalları üzerinden iletebilirsiniz.</p>
+
+<p class="muted" style="margin-top:28px;">Bu metin yayına almadan önce hukuk danışmanı tarafından incelenmelidir.</p>
+<p style="margin-top:24px;"><a href="/">← Ana sayfaya dön</a></p>
+</div></div>
+</body>
+</html>"""
+
+PRIVACY_HTML = r"""<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<meta name="theme-color" content="#1e3a8a"/>
+<link rel="manifest" href="/manifest.json"/>
+<link rel="apple-touch-icon" href="/icon-192.png"/>
+<title>Gizlilik Politikası — TeklifMotoru</title>
+<style>*{box-sizing:border-box}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;background:#f4f7fb;color:#0f172a;line-height:1.65}header{background:linear-gradient(135deg,#0f172a,#1e3a8a);color:#fff;padding:14px 24px}header a{color:#fff;font-weight:800;font-size:20px;text-decoration:none}.wrap{max-width:860px;margin:0 auto;padding:28px 18px 60px}.card{background:#fff;border:1px solid #e2e8f0;border-radius:16px;padding:28px;box-shadow:0 12px 32px rgba(15,23,42,.08)}h1{font-size:26px;margin:0 0 8px}h2{font-size:17px;margin:22px 0 8px}p,li{color:#334155;font-size:14px}.muted{color:#64748b;font-size:13px}a{color:#2563eb;text-decoration:none}</style>
+</head>
+<body>
+<header><a href="/">TeklifMotoru</a></header>
+<div class="wrap"><div class="card">
+<h1>Gizlilik Politikası</h1>
+<p class="muted">Son güncelleme: 27 Aralık 2026 · Taslak metin</p>
+
+<p>TeklifMotoru, KOBİ'lerin tedarikçilerden teklif toplamasını ve karşılaştırmasını sağlayan bir web uygulamasıdır.</p>
+<h2>Verilerin saklanması</h2>
+<p>Veriler, hizmetin sunulduğu barındırma ortamında saklanır. Uygulama cihazınızda oturum bilgilerini tarayıcı depolamasında tutabilir.</p>
+<h2>Veri paylaşımı</h2>
+<p>RFQ kapsamında paylaştığınız ürün ve teklif bilgileri, ilgili KOBİ ve tedarikçilerle hizmetin işleyişi için paylaşılır. Pazarlama amacıyla üçüncü taraflara satılmaz.</p>
+<h2>Çerezler ve yerel depolama</h2>
+<p>Oturumun korunması için tarayıcı yerel depolaması kullanılır. Uygulamayı cihazınıza eklediğinizde çevrimdışı kabuk dosyaları önbelleğe alınabilir.</p>
+<h2>İletişim</h2>
+<p>Gizlilikle ilgili sorularınız için hizmet sağlayıcı üzerinden bizimle iletişime geçebilirsiniz.</p>
+
+<p class="muted" style="margin-top:28px;">Bu metin yayına almadan önce hukuk danışmanı tarafından incelenmelidir.</p>
+<p style="margin-top:24px;"><a href="/">← Ana sayfaya dön</a></p>
+</div></div>
+</body>
+</html>"""
+
+TERMS_HTML = r"""<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<meta name="theme-color" content="#1e3a8a"/>
+<link rel="manifest" href="/manifest.json"/>
+<link rel="apple-touch-icon" href="/icon-192.png"/>
+<title>Kullanım Şartları — TeklifMotoru</title>
+<style>*{box-sizing:border-box}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;background:#f4f7fb;color:#0f172a;line-height:1.65}header{background:linear-gradient(135deg,#0f172a,#1e3a8a);color:#fff;padding:14px 24px}header a{color:#fff;font-weight:800;font-size:20px;text-decoration:none}.wrap{max-width:860px;margin:0 auto;padding:28px 18px 60px}.card{background:#fff;border:1px solid #e2e8f0;border-radius:16px;padding:28px;box-shadow:0 12px 32px rgba(15,23,42,.08)}h1{font-size:26px;margin:0 0 8px}h2{font-size:17px;margin:22px 0 8px}p,li{color:#334155;font-size:14px}.muted{color:#64748b;font-size:13px}a{color:#2563eb;text-decoration:none}</style>
+</head>
+<body>
+<header><a href="/">TeklifMotoru</a></header>
+<div class="wrap"><div class="card">
+<h1>Kullanım Şartları</h1>
+<p class="muted">Son güncelleme: 27 Aralık 2026 · Taslak metin</p>
+
+<p>TeklifMotoru'nu kullanarak aşağıdaki şartları kabul etmiş olursunuz.</p>
+<h2>Hizmetin kapsamı</h2>
+<p>Platform, KOBİ'lerin teklif talebi oluşturmasına, tedarikçilerin yapılandırılmış teklif göndermesine ve tarafların teklifleri karşılaştırmasına olanak tanır. Platform satış sözleşmesinin tarafı değildir.</p>
+<h2>Sorumluluklar</h2>
+<ul><li>Verdiğiniz bilgilerin doğru ve güncel olmasından siz sorumlusunuz.</li><li>Tedarikçiler teklif ve ürün bilgilerinden; KOBİ'ler ise taleplerinden sorumludur.</li><li>Platform üzerinden hukuka aykırı içerik paylaşılamaz.</li></ul>
+<h2>Değişiklikler</h2>
+<p>Hizmet ve bu şartlar zaman zaman güncellenebilir; güncel metin bu sayfada yayımlanır.</p>
+
+<p class="muted" style="margin-top:28px;">Bu metin yayına almadan önce hukuk danışmanı tarafından incelenmelidir.</p>
+<p style="margin-top:24px;"><a href="/">← Ana sayfaya dön</a></p>
+</div></div>
 </body>
 </html>"""
 
@@ -2024,6 +2223,18 @@ def supplier_form(token: str):
 @app.get("/tedarikci", response_class=HTMLResponse)
 def supplier_portal():
     return SUPPLIER_PORTAL_HTML
+
+@app.get("/kvkk", response_class=HTMLResponse)
+def kvkk():
+    return KVKK_HTML
+
+@app.get("/gizlilik", response_class=HTMLResponse)
+def privacy():
+    return PRIVACY_HTML
+
+@app.get("/kullanim-sartlari", response_class=HTMLResponse)
+def terms():
+    return TERMS_HTML
 
 @app.get("/manifest.json")
 def manifest():
