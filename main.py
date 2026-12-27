@@ -461,7 +461,7 @@ def send_notification_email(to_email: Optional[str], title: str, body: str, link
 
 
 # ---------- APP ----------
-APP_VERSION = "0.8.0"
+APP_VERSION = "0.9.0"
 app = FastAPI(title="TeklifMotoru API", version=APP_VERSION)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True,
                    allow_methods=["*"], allow_headers=["*"])
@@ -1943,6 +1943,15 @@ async function openRfq(id) {
       await openRfq(copy.id);
     } catch (err) { alert(err.message); }
   });
+  const reportBtn = h("button", { type: "button", style: "background:#7c3aed;box-shadow:none;" }, "📄 PDF / Yazdır");
+  reportBtn.addEventListener("click", () => openComparisonReport(id));
+  const csvBtn = h("button", { type: "button", style: "background:#0f766e;box-shadow:none;" }, "⬇️ Excel (CSV)");
+  csvBtn.addEventListener("click", async () => {
+    try { await exportRfqCsv(id); }
+    catch (err) { alert(err.message); }
+  });
+  detail.appendChild(reportBtn);
+  detail.appendChild(csvBtn);
   detail.appendChild(duplicateBtn);
 
   detail.appendChild(h("h3", {}, "Tedarikçi Seç ve Link Üret"));
@@ -2209,6 +2218,218 @@ async function openSmeConversation(rfqId, supplierId, supplierName, listEl, thre
     threadEl.appendChild(send);
     await loadRfqConversations(rfqId, listEl, threadEl);
   } catch (err) { threadEl.innerHTML = `<p class="err">${err.message}</p>`; }
+}
+
+function escapeReportHtml(value) {
+  return String(value == null ? "" : value).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+function csvCell(value) {
+  let s = String(value == null ? "" : value);
+  if (/^[=+\-@]/.test(s)) s = "'" + s;
+  return '"' + s.replace(/"/g, '""') + '"';
+}
+function reportDate(value) {
+  if (!value) return "Belirtilmedi";
+  const d = new Date(value);
+  return isNaN(d.getTime()) ? String(value) : d.toLocaleString("tr-TR");
+}
+function reportMoney(value) {
+  return Number(value || 0).toLocaleString("tr-TR", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " TL";
+}
+function reportNumber(value) {
+  return Number(value || 0).toLocaleString("tr-TR", { maximumFractionDigits: 1 });
+}
+function openComparisonReport(id) {
+  const w = window.open("", "_blank");
+  if (!w) {
+    alert("Rapor penceresi açılamadı. Tarayıcınızın açılır pencerelere izin verdiğinden emin olun.");
+    return;
+  }
+  w.document.write("<!doctype html><html lang='tr'><head><meta charset='utf-8'><title>Rapor hazırlanıyor...</title></head><body style='font-family:Segoe UI,Arial,sans-serif;padding:32px;'>Rapor hazırlanıyor...</body></html>");
+  w.document.close();
+  (async () => {
+    try {
+      const [rfq, scoreRes, quoteRes] = await Promise.all([
+        api(`/rfqs/${id}`),
+        api(`/rfqs/${id}/score`),
+        api(`/rfqs/${id}/quotes`)
+      ]);
+      const scores = scoreRes.scores || [];
+      const quotes = quoteRes.quotes || [];
+      const quoteById = {};
+      quotes.forEach(q => { quoteById[q.id] = q; });
+      const sme = JSON.parse(localStorage.getItem("sme") || "{}");
+      const items = rfq.items || [];
+      const weights = rfq.weights || {};
+      const e = escapeReportHtml;
+      const winnerName = rfq.award ? rfq.award.supplier_name : "";
+      const statusText = rfq.status === "awarded"
+        ? "Kazanan seçildi" + (winnerName ? " — " + e(winnerName) : "")
+        : "Açık";
+      const created = new Date().toLocaleString("tr-TR");
+      const scoreRows = scores.map((s, i) => {
+        const q = quoteById[s.quote_id] || {};
+        const isWinner = !!(rfq.award && rfq.award.quote_id === s.quote_id);
+        const recLabel = (s.recommended ? "⭐ Önerilen" : "") + (isWinner ? (s.recommended ? " · " : "") + "🏆 Kazanan" : "");
+        return `<tr class="${s.recommended ? "recommended" : ""}">
+          <td class="num">${i + 1}</td>
+          <td>${e(s.supplier_name)}${recLabel ? ` <span class="winner">${recLabel}</span>` : ""}</td>
+          <td class="num">${reportMoney(s.total)}</td>
+          <td class="num">${e(s.delivery_days)} gün</td>
+          <td class="num">${e(s.payment_terms_days)} gün</td>
+          <td>${s.shipping_included ? "Dahil" : "Dahil değil"}</td>
+          <td class="num">${reportNumber(s.score_price)}</td>
+          <td class="num">${reportNumber(s.score_payment)}</td>
+          <td class="num">${reportNumber(s.score_delivery)}</td>
+          <td class="num">${reportNumber(s.score_shipping)}</td>
+          <td class="num"><strong>${reportNumber(s.final_score)}</strong></td>
+        </tr>`;
+      }).join("");
+      const itemRows = items.map(it => `<tr><td>${e(it.product_name)}</td><td class="num">${e(it.quantity)} ${e(it.unit)}</td></tr>`).join("");
+      const priceHeaders = scores.map(s => `<th class="num">${e(s.supplier_name)}</th>`).join("");
+      const priceRows = items.map(it => {
+        const cells = scores.map(s => {
+          const q = quoteById[s.quote_id] || {};
+          const qi = (q.items || []).find(x => x.rfq_item_id === it.id);
+          return `<td class="num">${qi ? reportMoney(qi.unit_price) : "-"}</td>`;
+        }).join("");
+        return `<tr><td>${e(it.product_name)}</td><td class="num">${e(it.quantity)} ${e(it.unit)}</td>${cells}</tr>`;
+      }).join("");
+      const notesHtml = scores.map(s => {
+        const q = quoteById[s.quote_id] || {};
+        return `<div class="note"><strong>${e(s.supplier_name)}</strong><br>${e(q.notes || "Not girilmemiş.")}</div>`;
+      }).join("");
+      const html = `<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Teklif Karşılaştırma Raporu</title>
+<style>
+@page { size: A4 landscape; margin: 12mm; }
+* { box-sizing: border-box; }
+body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; color: #0f172a; margin: 0; padding: 28px 32px; line-height: 1.45; font-size: 12px; }
+h1 { font-size: 24px; margin: 4px 0 6px; }
+h2 { font-size: 15px; margin: 22px 0 8px; padding-bottom: 5px; border-bottom: 1px solid #cbd5e1; }
+.brand { font-size: 13px; font-weight: 800; color: #1d4ed8; letter-spacing: 0.04em; text-transform: uppercase; }
+.header { display: flex; justify-content: space-between; align-items: flex-start; gap: 20px; border-bottom: 3px solid #1e3a8a; padding-bottom: 14px; }
+.print-btn { background: #2563eb; color: #fff; border: 0; border-radius: 8px; padding: 11px 18px; font-size: 13px; font-weight: 700; cursor: pointer; }
+.hint { font-size: 11px; color: #64748b; margin-top: 6px; text-align: right; }
+.meta { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 24px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px 14px; margin: 14px 0; }
+.label { color: #64748b; font-weight: 600; }
+table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 11px; }
+th, td { border: 1px solid #cbd5e1; padding: 6px 7px; text-align: left; vertical-align: top; }
+th { background: #eaf0f9; font-size: 10px; text-transform: uppercase; letter-spacing: 0.02em; }
+td.num, th.num { text-align: right; white-space: nowrap; }
+.recommended { background: #ecfdf5; }
+.winner { color: #047857; font-weight: 700; }
+.note { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 9px 11px; margin: 7px 0; }
+.footer { margin-top: 24px; padding-top: 10px; border-top: 1px solid #cbd5e1; color: #64748b; font-size: 10px; }
+.empty { color: #64748b; font-style: italic; }
+@media print {
+  .no-print { display: none !important; }
+  body { padding: 0; }
+  .meta { background: #fff; }
+}
+</style>
+</head>
+<body>
+<div class="header">
+  <div>
+    <div class="brand">TeklifMotoru</div>
+    <h1>Teklif Karşılaştırma Raporu</h1>
+  </div>
+  <div class="no-print" style="text-align:right;">
+    <button class="print-btn" onclick="window.print()">🖨️ Yazdır / PDF Kaydet</button>
+    <div class="hint">Yazdır penceresinde hedef olarak “PDF olarak kaydet” seçin.</div>
+  </div>
+</div>
+<div class="meta">
+  <div><span class="label">Talep:</span> ${e(rfq.title)}</div>
+  <div><span class="label">KOBİ:</span> ${e(sme.company_name || "-")}</div>
+  <div><span class="label">Kategori:</span> ${e(rfq.category_label || rfq.category || "-")}</div>
+  <div><span class="label">Rapor tarihi:</span> ${e(created)}</div>
+  <div><span class="label">Son teklif tarihi:</span> ${e(reportDate(rfq.deadline))}</div>
+  <div><span class="label">Durum:</span> ${statusText}</div>
+</div>
+${rfq.description ? `<p><span class="label">Açıklama:</span> ${e(rfq.description)}</p>` : ""}
+<p><span class="label">Puanlama ağırlıkları:</span> Fiyat ${e(weights.price)}, Vade ${e(weights.payment)}, Teslim ${e(weights.delivery)}, Nakliye ${e(weights.shipping)}</p>
+<h2>Talep Kalemleri</h2>
+<table><thead><tr><th>Ürün</th><th class="num">Miktar</th></tr></thead><tbody>${itemRows || '<tr><td colspan="2" class="empty">Kalem yok</td></tr>'}</tbody></table>
+<h2>Tedarikçi Karşılaştırması</h2>
+${scores.length ? `<table>
+<thead><tr><th class="num">Sıra</th><th>Tedarikçi</th><th class="num">Toplam</th><th class="num">Teslim</th><th class="num">Vade</th><th>Nakliye</th><th class="num">Fiyat P.</th><th class="num">Vade P.</th><th class="num">Teslim P.</th><th class="num">Nakliye P.</th><th class="num">Final</th></tr></thead>
+<tbody>${scoreRows}</tbody>
+</table>` : '<p class="empty">Henüz teklif verilmedi.</p>'}
+${scores.length ? `<h2>Kalem Bazında Birim Fiyatlar (KDV Hariç)</h2>
+<table><thead><tr><th>Ürün</th><th class="num">Miktar</th>${priceHeaders}</tr></thead><tbody>${priceRows}</tbody></table>` : ""}
+${scores.length ? `<h2>Tedarikçi Notları</h2>${notesHtml}` : ""}
+<div class="footer">Bu rapor TeklifMotoru üzerindeki son teklif revizyonlarına göre otomatik oluşturulmuştur. Tüm tutarlar KDV hariçtir. Puanlama; fiyat, ödeme vadesi, teslim süresi ve nakliye dahilliğinin belirtilen ağırlıklarına göre hesaplanır. Nihai satın alma kararı KOBİ'ye aittir.</div>
+</body>
+</html>`;
+      w.document.open();
+      w.document.write(html);
+      w.document.close();
+      w.document.title = "Teklif Karşılaştırma Raporu - " + rfq.title;
+      w.focus();
+    } catch (err) {
+      w.document.open();
+      w.document.write("<!doctype html><html lang='tr'><head><meta charset='utf-8'><title>Rapor hatası</title></head><body style='font-family:Segoe UI,Arial,sans-serif;padding:32px;'><h2>Rapor oluşturulamadı</h2><p>" + escapeReportHtml(err.message) + "</p></body></html>");
+      w.document.close();
+    }
+  })();
+}
+async function exportRfqCsv(id) {
+  const [rfq, scoreRes, quoteRes] = await Promise.all([
+    api(`/rfqs/${id}`),
+    api(`/rfqs/${id}/score`),
+    api(`/rfqs/${id}/quotes`)
+  ]);
+  const scores = scoreRes.scores || [];
+  const quotes = quoteRes.quotes || [];
+  const quoteById = {};
+  quotes.forEach(q => { quoteById[q.id] = q; });
+  const sme = JSON.parse(localStorage.getItem("sme") || "{}");
+  const items = rfq.items || [];
+  const weights = rfq.weights || {};
+  const headers = ["Sıra", "Tedarikçi", "Toplam (TL)", "Teslim (gün)", "Vade (gün)", "Nakliye Dahil",
+    "Fiyat Puanı", "Vade Puanı", "Teslim Puanı", "Nakliye Puanı", "Final Puanı", "Önerilen", "Kazanan"];
+  items.forEach(it => headers.push("Birim fiyat: " + it.product_name + " (" + it.unit + ")"));
+  headers.push("Notlar");
+  const rows = scores.map((s, i) => {
+    const q = quoteById[s.quote_id] || {};
+    const row = [i + 1, s.supplier_name, Number(s.total).toFixed(2).replace(".", ","),
+      s.delivery_days, s.payment_terms_days, s.shipping_included ? "Evet" : "Hayır",
+      Number(s.score_price).toFixed(1).replace(".", ","), Number(s.score_payment).toFixed(1).replace(".", ","),
+      Number(s.score_delivery).toFixed(1).replace(".", ","), Number(s.score_shipping).toFixed(1).replace(".", ","),
+      Number(s.final_score).toFixed(1).replace(".", ","), s.recommended ? "Evet" : "",
+      rfq.award && rfq.award.quote_id === s.quote_id ? "Evet" : ""];
+    items.forEach(it => {
+      const qi = (q.items || []).find(x => x.rfq_item_id === it.id);
+      row.push(qi ? Number(qi.unit_price).toFixed(2).replace(".", ",") : "");
+    });
+    row.push(q.notes || "");
+    return row;
+  });
+  const metaRows = [
+    ["TeklifMotoru Teklif Karşılaştırma Raporu"],
+    ["Talep", rfq.title],
+    ["KOBİ", sme.company_name || ""],
+    ["Kategori", rfq.category_label || rfq.category || ""],
+    ["Rapor tarihi", new Date().toLocaleString("tr-TR")],
+    ["Puanlama ağırlıkları", "Fiyat " + (weights.price || "") + ", Vade " + (weights.payment || "") + ", Teslim " + (weights.delivery || "") + ", Nakliye " + (weights.shipping || "")],
+    []
+  ];
+  const csv = metaRows.concat([headers], rows).map(r => r.map(csvCell).join(";")).join("\r\n");
+  const blob = new Blob(["\ufeff" + csv], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  const base = (rfq.title || "rfq").replace(/[\\/:*?"<>|]+/g, "_").slice(0, 80);
+  a.href = url;
+  a.download = base + " - teklif-karsilastirma.csv";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
 }
 if(token){try{showApp()}catch{logout()}}
 </script>
