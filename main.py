@@ -480,7 +480,7 @@ def send_notification_email(to_email: Optional[str], title: str, body: str, link
 
 
 # ---------- APP ----------
-APP_VERSION = "0.10.0"
+APP_VERSION = "0.10.1"
 app = FastAPI(title="TeklifMotoru API", version=APP_VERSION)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True,
                    allow_methods=["*"], allow_headers=["*"])
@@ -2324,7 +2324,7 @@ async function loadSuppliers(){
 
 
 function parseKobiDeepLink(link) {
-  const m = String(link || "").match(/^\/kobi#rfq-(\d+)(?:-(offers|messages)-(\d+))?$/);
+  const m = String(link || "").match(/^\/kobi#rfq-(\d+)(?:-(offers|messages)(?:-(\d+))?)?$/);
   if (!m) return null;
   return { rfqId: parseInt(m[1]), kind: m[2] || "detail", supplierId: m[3] ? parseInt(m[3]) : null };
 }
