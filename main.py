@@ -163,6 +163,17 @@ class Message(Base):
     read_by_supplier = Column(Boolean, default=False)
     created_at = Column(DateTime, default=utcnow)
 
+class SupplierRating(Base):
+    __tablename__ = "supplier_rating"
+    id = Column(Integer, primary_key=True)
+    rfq_id = Column(Integer, ForeignKey("rfq.id"), nullable=False, unique=True, index=True)
+    sme_id = Column(Integer, ForeignKey("sme.id"), nullable=False)
+    supplier_id = Column(Integer, ForeignKey("supplier.id"), nullable=False, index=True)
+    score = Column(Integer, nullable=False)
+    comment = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
 Base.metadata.create_all(bind=engine)
 
 # Mevcut (eski) veritabanlarına eksik sütunları ekle.
@@ -247,6 +258,10 @@ class SupplierCategories(BaseModel):
 class MessageInput(BaseModel):
     body: str
 
+class RatingInput(BaseModel):
+    score: int
+    comment: Optional[str] = None
+
 # ---------- HELPERS ----------
 def get_db():
     db = SessionLocal()
@@ -320,6 +335,18 @@ def rfq_dict(rfq: Rfq, db: Session) -> dict:
     items = db.query(RfqItem).filter(RfqItem.rfq_id == rfq.id).all()
     links = db.query(MagicLink).filter(MagicLink.rfq_id == rfq.id).all()
     quote_count = db.query(Quote).filter(Quote.rfq_id == rfq.id).count()
+    award = db.query(Award).filter(Award.rfq_id == rfq.id).first()
+    award_payload = None
+    rating_payload = None
+    if award:
+        awarded_quote = db.query(Quote).filter(Quote.id == award.quote_id).first()
+        if awarded_quote:
+            award_payload = {"quote_id": awarded_quote.id,
+                             "supplier_id": awarded_quote.supplier_id,
+                             "supplier_name": awarded_quote.supplier.name}
+        rating = db.query(SupplierRating).filter(SupplierRating.rfq_id == rfq.id).first()
+        if rating:
+            rating_payload = {"score": rating.score, "comment": rating.comment or ""}
     return {
         "id": rfq.id, "title": rfq.title, "description": rfq.description,
         "category": rfq.category,
@@ -334,6 +361,8 @@ def rfq_dict(rfq: Rfq, db: Session) -> dict:
                          "supplier_name": l.supplier.name, "used": l.used,
                          "expires_at": l.expires_at.isoformat()} for l in links],
         "quote_count": quote_count,
+        "award": award_payload,
+        "rating": rating_payload,
     }
 
 
@@ -341,6 +370,19 @@ def supplier_dict(s: Supplier) -> dict:
     return {"id": s.id, "name": s.name, "email": s.email, "phone": s.phone,
             "city": s.city or "", "about": s.about or "",
             "categories": s.categories or "", "directory": s.sme_id is None}
+
+
+def rating_stats_for_email(db: Session, email: Optional[str]) -> dict:
+    if not email:
+        return {"rating_avg": None, "rating_count": 0}
+    supplier_ids = [row[0] for row in db.query(Supplier.id).filter(Supplier.email == email).all()]
+    if not supplier_ids:
+        return {"rating_avg": None, "rating_count": 0}
+    scores = [row[0] for row in db.query(SupplierRating.score).filter(
+        SupplierRating.supplier_id.in_(supplier_ids)).all()]
+    count = len(scores)
+    return {"rating_avg": round(sum(scores) / count, 1) if count else None,
+            "rating_count": count}
 
 
 def notification_dict(n: Notification) -> dict:
@@ -419,7 +461,7 @@ def send_notification_email(to_email: Optional[str], title: str, body: str, link
 
 
 # ---------- APP ----------
-APP_VERSION = "0.7.0"
+APP_VERSION = "0.8.0"
 app = FastAPI(title="TeklifMotoru API", version=APP_VERSION)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True,
                    allow_methods=["*"], allow_headers=["*"])
@@ -613,6 +655,8 @@ def award_rfq(rfq_id: int, data: AwardRequest, sme: Sme = Depends(get_current_sm
     q = db.query(Quote).filter(Quote.id == data.quote_id, Quote.rfq_id == rfq_id).first()
     if not q:
         raise HTTPException(status_code=404, detail="Teklif bulunamadı")
+    if db.query(Award).filter(Award.rfq_id == rfq_id).first():
+        raise HTTPException(status_code=409, detail="Bu talep için kazanan zaten seçildi")
     db.add(Award(rfq_id=rfq_id, quote_id=q.id))
     rfq.status = "awarded"
     notices = []
@@ -840,9 +884,11 @@ def supplier_panel(email: str = Depends(get_current_supplier_email),
         })
 
     display_name = next((s.name for s in sups if s.sme_id is None), sups[0].name)
+    stats = rating_stats_for_email(db, email)
     return {"name": display_name, "incoming": incoming, "my_quotes": my_quotes,
             "categories": cats, "all_categories": CATEGORY_OPTIONS,
-            "unread_messages": sum(i["unread_messages"] for i in incoming)}
+            "unread_messages": sum(i["unread_messages"] for i in incoming),
+            "rating_avg": stats["rating_avg"], "rating_count": stats["rating_count"]}
 
 @app.post("/api/supplier/categories")
 def set_supplier_categories(data: SupplierCategories,
@@ -1073,7 +1119,62 @@ def supplier_directory(q: Optional[str] = None, category: Optional[str] = None,
             if needle in haystack:
                 filtered.append(s)
         rows = filtered
-    return [supplier_dict(s) for s in rows]
+    out = []
+    for s in rows:
+        item = supplier_dict(s)
+        item.update(rating_stats_for_email(db, s.email))
+        out.append(item)
+    return out
+
+
+# ---------- RFQ KOPYALAMA + DEĞERLENDİRME ----------
+@app.post("/api/rfqs/{rfq_id}/duplicate")
+def duplicate_rfq(rfq_id: int, sme: Sme = Depends(get_current_sme),
+                  db: Session = Depends(get_db)):
+    source = db.query(Rfq).filter(Rfq.id == rfq_id, Rfq.sme_id == sme.id).first()
+    if not source:
+        raise HTTPException(status_code=404, detail="RFQ bulunamadı")
+    new_title = source.title.replace(" (Kopya)", "") + " (Kopya)"
+    new_rfq = Rfq(sme_id=sme.id, title=new_title, description=source.description,
+                  category=source.category, deadline=None, status="open",
+                  weight_price=source.weight_price, weight_payment=source.weight_payment,
+                  weight_delivery=source.weight_delivery, weight_shipping=source.weight_shipping)
+    db.add(new_rfq); db.flush()
+    for item in db.query(RfqItem).filter(RfqItem.rfq_id == source.id).all():
+        db.add(RfqItem(rfq_id=new_rfq.id, product_name=item.product_name,
+                       quantity=item.quantity, unit=item.unit))
+    db.commit(); db.refresh(new_rfq)
+    return rfq_dict(new_rfq, db)
+
+
+@app.post("/api/rfqs/{rfq_id}/rating")
+def rate_awarded_supplier(rfq_id: int, data: RatingInput,
+                          sme: Sme = Depends(get_current_sme), db: Session = Depends(get_db)):
+    rfq = db.query(Rfq).filter(Rfq.id == rfq_id, Rfq.sme_id == sme.id).first()
+    if not rfq:
+        raise HTTPException(status_code=404, detail="RFQ bulunamadı")
+    if data.score < 1 or data.score > 5:
+        raise HTTPException(status_code=400, detail="Puan 1 ile 5 arasında olmalı")
+    comment = (data.comment or "").strip()
+    if len(comment) > 2000:
+        raise HTTPException(status_code=400, detail="Yorum en fazla 2000 karakter olabilir")
+    award = db.query(Award).filter(Award.rfq_id == rfq_id).first()
+    if not award:
+        raise HTTPException(status_code=400, detail="Önce kazanan teklifi seçin")
+    quote = db.query(Quote).filter(Quote.id == award.quote_id, Quote.rfq_id == rfq_id).first()
+    if not quote:
+        raise HTTPException(status_code=400, detail="Kazanan teklif bulunamadı")
+    rating = db.query(SupplierRating).filter(SupplierRating.rfq_id == rfq_id).first()
+    if rating:
+        rating.score = data.score
+        rating.comment = comment or None
+    else:
+        rating = SupplierRating(rfq_id=rfq_id, sme_id=sme.id, supplier_id=quote.supplier_id,
+                                score=data.score, comment=comment or None)
+        db.add(rating)
+    db.commit(); db.refresh(rating)
+    return {"ok": True, "rating": {"score": rating.score, "comment": rating.comment or ""}}
+
 
 # ---------- HTML PAGES ----------
 
@@ -1833,6 +1934,17 @@ async function openRfq(id) {
   currentRfq.items.forEach(i => itemsList.appendChild(h("li", {}, `${i.product_name} — ${i.quantity} ${i.unit}`)));
   detail.appendChild(itemsList);
 
+  const duplicateBtn = h("button", { type: "button", style: "background:#0f766e;box-shadow:none;" }, "Bu Talebi Tekrarla");
+  duplicateBtn.addEventListener("click", async () => {
+    if (!confirm("Bu talebin ürünleri ve ağırlıklarıyla yeni bir açık talep oluşturulsun mu?")) return;
+    try {
+      const copy = await api(`/rfqs/${id}/duplicate`, { method: "POST" });
+      alert("Yeni talep oluşturuldu: " + copy.title);
+      await openRfq(copy.id);
+    } catch (err) { alert(err.message); }
+  });
+  detail.appendChild(duplicateBtn);
+
   detail.appendChild(h("h3", {}, "Tedarikçi Seç ve Link Üret"));
   const allSups = await api("/suppliers");
   const sups = allSups.filter(s => (s.categories || "").split(",").includes(currentRfq.category));
@@ -1933,6 +2045,30 @@ async function openRfq(id) {
     table.appendChild(tbody);
     detail.appendChild(table);
   }
+
+  if (currentRfq.award) {
+    detail.appendChild(h("h3", {}, "Kazanan Tedarikçiyi Değerlendir"));
+    const ratingBox = h("div", { style: "border:1px solid #cbd5e1;padding:12px;border-radius:10px;background:#f8fafc;" });
+    ratingBox.appendChild(h("p", { class: "muted", style: "margin-top:0;" }, currentRfq.award.supplier_name + " için değerlendirmeniz"));
+    const scoreSel = h("select", {});
+    [5, 4, 3, 2, 1].forEach(v => scoreSel.appendChild(h("option", { value: String(v) }, "⭐".repeat(v) + " (" + v + ") / 5")));
+    scoreSel.value = currentRfq.rating ? String(currentRfq.rating.score) : "5";
+    const ratingComment = h("textarea", { placeholder: "Deneyiminizi kısaca anlatın (isteğe bağlı)" });
+    ratingComment.value = currentRfq.rating ? currentRfq.rating.comment : "";
+    const ratingSave = h("button", { type: "button" }, currentRfq.rating ? "Değerlendirmeyi Güncelle" : "Değerlendirmeyi Kaydet");
+    ratingSave.addEventListener("click", async () => {
+      ratingSave.disabled = true;
+      try {
+        await api(`/rfqs/${id}/rating`, { method: "POST", body: JSON.stringify({ score: parseInt(scoreSel.value), comment: ratingComment.value }) });
+        alert("Değerlendirme kaydedildi.");
+        openRfq(id);
+      } catch (err) { alert(err.message); ratingSave.disabled = false; }
+    });
+    ratingBox.appendChild(h("label", {}, "Puan", scoreSel));
+    ratingBox.appendChild(h("label", {}, "Yorum", ratingComment));
+    ratingBox.appendChild(ratingSave);
+    detail.appendChild(ratingBox);
+  }
   loadRfqs();
 }
 document.getElementById("supplier-form").onsubmit=async(e)=>{e.preventDefault();const cats=[...document.querySelectorAll(".sup-cat:checked")].map(c=>c.value);if(!cats.length){alert("Tedarikçi için en az bir kategori seçin.");return}try{await api("/suppliers",{method:"POST",body:JSON.stringify({name:document.getElementById("sup_name").value,email:document.getElementById("sup_email").value||null,phone:document.getElementById("sup_phone").value||null,categories:cats.join(",")})});e.target.reset();loadSuppliers()}catch(err){alert(err.message)}};
@@ -2004,6 +2140,8 @@ async function loadDirectory(){
       left.appendChild(h("strong",{},s.name));
       if(s.city) left.appendChild(h("span",{class:"muted"}," · "+s.city));
       left.appendChild(h("div",{class:"muted"},cats||"Kategori belirtilmedi"));
+      const ratingText = s.rating_count ? `⭐ ${s.rating_avg} / 5 · ${s.rating_count} değerlendirme` : "Henüz değerlendirme yok";
+      left.appendChild(h("div",{class:"muted"},ratingText));
       if(s.about) left.appendChild(h("div",{},s.about));
       const contact=[s.email,s.phone].filter(Boolean).join(" · ");
       if(contact) left.appendChild(h("div",{class:"muted"},contact));
@@ -2683,6 +2821,10 @@ main { max-width: 960px; }
 </section>
 <section id="panel-view" hidden>
 <div class="card">
+<h2>Performans Puanınız <span id="supplier-rating-badge" class="badge" style="vertical-align:middle;"></span></h2>
+<div id="supplier-rating">Yükleniyor...</div>
+</div>
+<div class="card">
 <h2>Bildirimler <span id="sup-notif-count" class="badge" style="vertical-align:middle;"></span></h2>
 <div id="portal-notif-list"></div>
 </div>
@@ -2733,6 +2875,17 @@ async function loadPanel() {
   document.getElementById("userbar").innerHTML = `<span>${localStorage.getItem("sup_name") || ""}</span> <button onclick="logout()">Çıkış</button>`;
   loadSupplierNotifications();
   const data = await api("/supplier/panel");
+  const ratingEl = document.getElementById("supplier-rating");
+  const ratingBadge = document.getElementById("supplier-rating-badge");
+  if (ratingEl) {
+    if (data.rating_count) {
+      ratingEl.innerHTML = `<strong>⭐ ${data.rating_avg} / 5</strong> · ${data.rating_count} değerlendirme`;
+      if (ratingBadge) ratingBadge.textContent = "Ortalama " + data.rating_avg;
+    } else {
+      ratingEl.textContent = "Henüz değerlendirme yok. Tamamlanan işlerden sonra KOBİ'ler sizi puanlayabilir.";
+      if (ratingBadge) ratingBadge.textContent = "";
+    }
+  }
   const incomingUnread = document.getElementById("incoming-unread");
   if (incomingUnread) incomingUnread.textContent = data.unread_messages ? data.unread_messages + " yeni mesaj" : "";
   const catWrap = document.getElementById("portal-categories");
