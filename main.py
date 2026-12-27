@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional, List
 
 import jwt
-from fastapi import FastAPI, Depends, HTTPException
+from fastapi import FastAPI, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
@@ -210,6 +210,12 @@ class AdminAuditLog(Base):
     target = Column(String, nullable=True)
     detail = Column(Text, nullable=True)
     created_at = Column(DateTime, default=utcnow, index=True)
+
+class SessionVersion(Base):
+    __tablename__ = "session_version"
+    id = Column(Integer, primary_key=True)
+    scope_key = Column(String, unique=True, index=True, nullable=False)
+    version = Column(Integer, nullable=False, default=0)
 
 Base.metadata.create_all(bind=engine)
 
@@ -436,12 +442,51 @@ def verify_password(pw: str, stored: Optional[str]) -> bool:
 def parse_categories(raw: Optional[str]) -> List[str]:
     return [c for c in (raw or "").split(",") if c in CATEGORY_LABELS]
 
-def create_token(sme_id: int) -> str:
-    payload = {"sub": str(sme_id), "role": "sme", "exp": utcnow() + timedelta(minutes=ACCESS_TOKEN_MINUTES)}
+def _session_version(db: Session, role: str, user_key: str) -> int:
+    row = db.query(SessionVersion).filter(SessionVersion.scope_key == f"{role}:{user_key}").first()
+    return int(row.version) if row else 0
+
+def _bump_session_version(db: Session, role: str, user_key: str) -> int:
+    key = f"{role}:{user_key}"
+    row = db.query(SessionVersion).filter(SessionVersion.scope_key == key).first()
+    if not row:
+        row = SessionVersion(scope_key=key, version=0)
+        db.add(row)
+    row.version = int(row.version or 0) + 1
+    return row.version
+
+_LOGIN_FAILS = {}
+_LOGIN_MAX_FAILS = 8
+_LOGIN_WINDOW_SECONDS = 600
+
+def _login_blocked(scope: str, key: str) -> bool:
+    k = f"{scope}:{key.lower()}"
+    now = time.time()
+    fails = [t for t in _LOGIN_FAILS.get(k, []) if now - t < _LOGIN_WINDOW_SECONDS]
+    if fails:
+        _LOGIN_FAILS[k] = fails
+    else:
+        _LOGIN_FAILS.pop(k, None)
+    return len(fails) >= _LOGIN_MAX_FAILS
+
+def _login_failed(scope: str, key: str) -> None:
+    k = f"{scope}:{key.lower()}"
+    now = time.time()
+    fails = [t for t in _LOGIN_FAILS.get(k, []) if now - t < _LOGIN_WINDOW_SECONDS]
+    fails.append(now)
+    _LOGIN_FAILS[k] = fails
+
+def _login_succeeded(scope: str, key: str) -> None:
+    _LOGIN_FAILS.pop(f"{scope}:{key.lower()}", None)
+
+def create_token(sme_id: int, db: Session) -> str:
+    payload = {"sub": str(sme_id), "role": "sme", "sv": _session_version(db, "sme", str(sme_id)),
+               "exp": utcnow() + timedelta(minutes=ACCESS_TOKEN_MINUTES)}
     return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
-def create_supplier_token(email: str) -> str:
-    payload = {"sub": email, "role": "supplier", "exp": utcnow() + timedelta(minutes=ACCESS_TOKEN_MINUTES)}
+def create_supplier_token(email: str, db: Session) -> str:
+    payload = {"sub": email, "role": "supplier", "sv": _session_version(db, "supplier", email),
+               "exp": utcnow() + timedelta(minutes=ACCESS_TOKEN_MINUTES)}
     return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
 ADMIN_TOKEN_MINUTES = 12 * 60
@@ -486,22 +531,28 @@ def get_current_sme(creds: HTTPAuthorizationCredentials = Depends(bearer),
         raise HTTPException(status_code=401, detail="Geçersiz token")
     if not sme:
         raise HTTPException(status_code=401, detail="Kullanıcı bulunamadı")
+    if int(payload.get("sv", 0)) != _session_version(db, "sme", str(sme.id)):
+        raise HTTPException(status_code=401, detail="Oturum geçersiz. Lütfen tekrar giriş yapın.")
     return sme
 
-def get_current_supplier_email(creds: HTTPAuthorizationCredentials = Depends(bearer)) -> str:
+def get_current_supplier_email(creds: HTTPAuthorizationCredentials = Depends(bearer),
+                               db: Session = Depends(get_db)) -> str:
     if not creds:
         raise HTTPException(status_code=401, detail="Token gerekli")
     try:
         payload = jwt.decode(creds.credentials, SECRET_KEY, algorithms=[ALGORITHM])
         if payload.get("role") != "supplier":
             raise HTTPException(status_code=401, detail="Tedarikçi token'ı gerekli")
-        return payload["sub"]
+        email = payload["sub"]
     except jwt.ExpiredSignatureError:
         raise HTTPException(status_code=401, detail="Token süresi doldu")
     except HTTPException:
         raise
     except Exception:
         raise HTTPException(status_code=401, detail="Geçersiz token")
+    if int(payload.get("sv", 0)) != _session_version(db, "supplier", str(email)):
+        raise HTTPException(status_code=401, detail="Oturum geçersiz. Lütfen tekrar giriş yapın.")
+    return email
 
 def get_current_admin(creds: HTTPAuthorizationCredentials = Depends(bearer),
                       db: Session = Depends(get_db)) -> AdminUser:
@@ -661,10 +712,36 @@ def send_notification_email(to_email: Optional[str], title: str, body: str, link
 
 
 # ---------- APP ----------
-APP_VERSION = "0.15.0"
-app = FastAPI(title="TeklifMotoru API", version=APP_VERSION)
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True,
-                   allow_methods=["*"], allow_headers=["*"])
+APP_VERSION = "0.16.0"
+CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", APP_BASE_URL).split(",") if o.strip()]
+app = FastAPI(title="TeklifMotoru API", version=APP_VERSION,
+              docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS, allow_credentials=False,
+                   allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+                   allow_headers=["Authorization", "Content-Type"])
+
+SECURITY_CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+                "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; manifest-src 'self'; "
+                "worker-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'")
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
+    response.headers.setdefault("Content-Security-Policy", SECURITY_CSP)
+    response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    path = request.url.path
+    if (path.startswith("/api/") or path == "/yonetim" or path.startswith("/sifre-sifirla")
+            or path.startswith("/teklif/")):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers.setdefault("Pragma", "no-cache")
+    if path == "/yonetim" or path.startswith("/sifre-sifirla") or path.startswith("/teklif/"):
+        response.headers.setdefault("X-Robots-Tag", "noindex, nofollow")
+    return response
 
 @app.get("/health")
 def health():
@@ -680,16 +757,29 @@ def register(data: SmeRegister, db: Session = Depends(get_db)):
     sme = Sme(email=data.email, hashed_password=hash_password(data.password),
               company_name=data.company_name)
     db.add(sme); db.commit(); db.refresh(sme)
-    return {"token": create_token(sme.id),
+    return {"token": create_token(sme.id, db),
             "sme": {"id": sme.id, "email": sme.email, "company_name": sme.company_name}}
 
 @app.post("/api/auth/login")
 def login(data: SmeLogin, db: Session = Depends(get_db)):
-    sme = db.query(Sme).filter(Sme.email == data.email).first()
-    if not sme or not verify_password(data.password, sme.hashed_password):
+    email = str(data.email)
+    if _login_blocked("sme", email):
+        raise HTTPException(status_code=429, detail="Çok fazla hatalı deneme. Lütfen birkaç dakika sonra tekrar deneyin.")
+    sme = db.query(Sme).filter(Sme.email == email).first()
+    stored = sme.hashed_password if sme else _admin_dummy_hash()
+    ok = verify_password(data.password, stored)
+    if not sme or not ok:
+        _login_failed("sme", email)
         raise HTTPException(status_code=401, detail="Geçersiz kimlik bilgileri")
-    return {"token": create_token(sme.id),
+    _login_succeeded("sme", email)
+    return {"token": create_token(sme.id, db),
             "sme": {"id": sme.id, "email": sme.email, "company_name": sme.company_name}}
+
+@app.post("/api/auth/logout")
+def logout_sme(sme: Sme = Depends(get_current_sme), db: Session = Depends(get_db)):
+    _bump_session_version(db, "sme", str(sme.id))
+    db.commit()
+    return {"ok": True}
 
 
 # ---------- ŞİFRE SIFIRLAMA ----------
@@ -730,12 +820,14 @@ def confirm_password_reset(data: PasswordResetConfirm, db: Session = Depends(get
         if not sme:
             raise HTTPException(status_code=404, detail="Hesap bulunamadı")
         sme.hashed_password = hp
+        _bump_session_version(db, "sme", str(sme.id))
     elif record.role == "supplier":
         sups = db.query(Supplier).filter(Supplier.email == record.email).all()
         if not sups:
             raise HTTPException(status_code=404, detail="Tedarikçi hesabı bulunamadı")
         for sup in sups:
             sup.password_hash = hp
+        _bump_session_version(db, "supplier", record.email)
     else:
         raise HTTPException(status_code=400, detail="Geçersiz hesap türü")
     record.used = True
@@ -821,6 +913,14 @@ def admin_me(admin: AdminUser = Depends(get_current_admin)):
     return {"admin": _admin_dict(admin)}
 
 
+@app.post("/api/admin/logout")
+def admin_logout(admin: AdminUser = Depends(get_current_admin), db: Session = Depends(get_db)):
+    admin.token_version = int(admin.token_version or 1) + 1
+    _admin_audit(db, admin, "admin_logout", target=admin.email)
+    db.commit()
+    return {"ok": True}
+
+
 @app.post("/api/admin/me/password")
 def admin_change_password(data: AdminPasswordChange, admin: AdminUser = Depends(get_current_admin),
                           db: Session = Depends(get_db)):
@@ -899,6 +999,7 @@ def admin_reset_sme_password(sme_id: int, data: AdminResetPasswordInput,
         raise HTTPException(status_code=404, detail="KOBİ hesabı bulunamadı.")
     pw, generated = _client_password_or_generated(data.new_password)
     sme.hashed_password = hash_password(pw)
+    _bump_session_version(db, "sme", str(sme.id))
     db.query(PasswordResetToken).filter(
         PasswordResetToken.email == sme.email,
         PasswordResetToken.used == False).update({"used": True})
@@ -960,6 +1061,7 @@ def admin_reset_supplier_password(data: AdminSupplierResetInput,
     hp = hash_password(pw)
     for s in all_rows:
         s.password_hash = hp
+    _bump_session_version(db, "supplier", email)
     db.query(PasswordResetToken).filter(
         PasswordResetToken.email == email,
         PasswordResetToken.role == "supplier",
@@ -1405,7 +1507,7 @@ def supplier_register(data: SupplierAuth, db: Session = Depends(get_db)):
         elif directory_row and provided_cats:
             directory_row.categories = ",".join(provided_cats)
         db.commit()
-        return {"token": create_supplier_token(email), "email": email,
+        return {"token": create_supplier_token(email, db), "email": email,
                 "name": directory_row.name if directory_row else sups[0].name,
                 "directory": bool(directory_row)}
     # Bağımsız tedarikçi: KOBİ listesine eklenmeden kendi hesabını açar ve dizine girer.
@@ -1417,17 +1519,31 @@ def supplier_register(data: SupplierAuth, db: Session = Depends(get_db)):
                  phone=data.phone, categories=",".join(provided_cats), password_hash=hp,
                  city=data.city, about=data.about)
     db.add(s); db.commit(); db.refresh(s)
-    return {"token": create_supplier_token(email), "email": email, "name": s.name,
+    return {"token": create_supplier_token(email, db), "email": email, "name": s.name,
             "directory": True}
 
 @app.post("/api/supplier/login")
 def supplier_login(data: SupplierAuth, db: Session = Depends(get_db)):
-    sups = db.query(Supplier).filter(Supplier.email == data.email).all()
-    if not sups:
-        raise HTTPException(status_code=401, detail="Bu e-posta ile tedarikçi kaydı yok")
-    if not any(verify_password(data.password, s.password_hash) for s in sups):
-        raise HTTPException(status_code=401, detail="Şifre hatalı")
-    return {"token": create_supplier_token(data.email), "email": data.email, "name": sups[0].name}
+    email = str(data.email)
+    if _login_blocked("supplier", email):
+        raise HTTPException(status_code=429, detail="Çok fazla hatalı deneme. Lütfen birkaç dakika sonra tekrar deneyin.")
+    sups = db.query(Supplier).filter(Supplier.email == email).all()
+    if sups:
+        ok = any(verify_password(data.password, s.password_hash) for s in sups)
+    else:
+        verify_password(data.password, _admin_dummy_hash())
+        ok = False
+    if not sups or not ok:
+        _login_failed("supplier", email)
+        raise HTTPException(status_code=401, detail="E-posta veya şifre hatalı.")
+    _login_succeeded("supplier", email)
+    return {"token": create_supplier_token(email, db), "email": email, "name": sups[0].name}
+
+@app.post("/api/supplier/logout")
+def logout_supplier(email: str = Depends(get_current_supplier_email), db: Session = Depends(get_db)):
+    _bump_session_version(db, "supplier", email)
+    db.commit()
+    return {"ok": True}
 
 @app.get("/api/supplier/panel")
 def supplier_panel(email: str = Depends(get_current_supplier_email),
@@ -2553,6 +2669,7 @@ hr { border: none; border-top: 1px solid var(--line); margin: 18px 0; }
 const CATEGORIES = [{"key": "sebze_meyve", "label": "Sebze & Meyve"}, {"key": "et_tavuk", "label": "Et & Tavuk"}, {"key": "sut_urunleri", "label": "Süt Ürünleri"}, {"key": "temizlik", "label": "Temizlik & Hijyen"}, {"key": "ambalaj", "label": "Ambalaj"}, {"key": "kuru_gida", "label": "Kuru Gıda"}, {"key": "icecek", "label": "İçecek"}, {"key": "diger", "label": "Diğer"}];
 const API="/api";let token=localStorage.getItem("token");let currentView="login";let currentRfq=null;let messageUnreadOnly=false;let allRfqs=[];let allSuppliers=[];
 function h(tag,attrs={},...children){const el=document.createElement(tag);for(const[k,v]of Object.entries(attrs)){if(k==="class")el.className=v;else if(k.startsWith("on"))el.addEventListener(k.slice(2),v);else el.setAttribute(k,v)}for(const c of children){if(typeof c==="string")el.appendChild(document.createTextNode(c));else if(c)el.appendChild(c)}return el}
+function escHtml(v){return String(v==null?"":v).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 async function api(path,opts={}){const headers={"Content-Type":"application/json",...(opts.headers||{})};if(token)headers["Authorization"]="Bearer "+token;const res=await fetch(API+path,{...opts,headers});const text=await res.text();let data;try{data=JSON.parse(text)}catch{data={detail:text}}if(!res.ok){if(res.status===401&&token){localStorage.removeItem("token");localStorage.removeItem("sme");location.reload();return new Promise(()=>{});}throw new Error(Array.isArray(data.detail)?data.detail.map(x=>x.msg||JSON.stringify(x)).join("; "):(data.detail||"İstek başarısız"));}return data}
 
 function passwordErrors(pw) {
@@ -2574,8 +2691,8 @@ document.getElementById("hide-forgot").onclick=()=>{document.getElementById("aut
 document.getElementById("forgot-form").onsubmit=async(e)=>{e.preventDefault();const email=document.getElementById("forgot_email").value;const msg=document.getElementById("forgot-msg");try{const data=await api("/auth/forgot-password",{method:"POST",body:JSON.stringify({email})});msg.textContent=data.email_enabled?"Eğer bu e-posta kayıtlıysa 30 dakika geçerli sıfırlama bağlantısı gönderildi. Gelen kutunuzu ve spam klasörünü kontrol edin.":"Otomatik e-posta şu an kapalı. Şifre sıfırlama için TeklifMotoru yöneticisiyle iletişime geçin.";}catch(err){msg.textContent=err.message;}};
 document.getElementById("password").addEventListener("input",function(){TMUI.renderPasswordRules(document.getElementById("kobi-pw-rules"),this.value);});
 TMUI.renderPasswordRules(document.getElementById("kobi-pw-rules"),"");
-function logout(){token=null;localStorage.clear();document.getElementById("auth-view").hidden=false;document.getElementById("app-view").hidden=true;document.getElementById("userbar").innerHTML="";const em=document.getElementById("email");if(em)em.value="";const pw=document.getElementById("password");if(pw)pw.value="";const af=document.getElementById("auth-form");if(af)af.hidden=false;const ff=document.getElementById("forgot-form");if(ff)ff.hidden=true;const sf=document.getElementById("show-forgot");if(sf)sf.hidden=false;const tabs=document.querySelector("#auth-view .tabs");if(tabs)tabs.hidden=false;}
-function showApp(){document.getElementById("auth-view").hidden=true;document.getElementById("app-view").hidden=false;const sme=JSON.parse(localStorage.getItem("sme")||"{}");document.getElementById("userbar").innerHTML=`<span class="chip">KOBİ Paneli</span><span class="company">${sme.company_name||""}</span><button class="notif-bell" aria-label="Bildirimler" onclick="toggleNotifications()">🔔 <span id="notif-count"></span></button><button onclick="logout()">Çıkış</button>`;loadRfqs();loadSuppliers();loadNotifications();if(location.hash&&location.hash.startsWith("#rfq-"))setTimeout(()=>openKobiDeepLink("/kobi"+location.hash).catch(()=>{}),200)}
+async function logout(){try{if(token)await api("/auth/logout",{method:"POST"});}catch(e){}token=null;localStorage.clear();document.getElementById("auth-view").hidden=false;document.getElementById("app-view").hidden=true;document.getElementById("userbar").innerHTML="";const em=document.getElementById("email");if(em)em.value="";const pw=document.getElementById("password");if(pw)pw.value="";const af=document.getElementById("auth-form");if(af)af.hidden=false;const ff=document.getElementById("forgot-form");if(ff)ff.hidden=true;const sf=document.getElementById("show-forgot");if(sf)sf.hidden=false;const tabs=document.querySelector("#auth-view .tabs");if(tabs)tabs.hidden=false;}
+function showApp(){document.getElementById("auth-view").hidden=true;document.getElementById("app-view").hidden=false;const sme=JSON.parse(localStorage.getItem("sme")||"{}");document.getElementById("userbar").innerHTML=`<span class="chip">KOBİ Paneli</span><span class="company">${escHtml(sme.company_name||"")}</span><button class="notif-bell" aria-label="Bildirimler" onclick="toggleNotifications()">🔔 <span id="notif-count"></span></button><button onclick="logout()">Çıkış</button>`;loadRfqs();loadSuppliers();loadNotifications();if(location.hash&&location.hash.startsWith("#rfq-"))setTimeout(()=>openKobiDeepLink("/kobi"+location.hash).catch(()=>{}),200)}
 document.querySelectorAll(".tab[data-view]").forEach(btn=>{btn.onclick=()=>{document.querySelectorAll(".tab[data-view]").forEach(b=>b.classList.remove("active"));btn.classList.add("active");const v=btn.dataset.view;document.getElementById("rfqs-view").hidden=v!=="rfqs";document.getElementById("suppliers-view").hidden=v!=="suppliers";document.getElementById("directory-view").hidden=v!=="directory";if(v==="directory")loadDirectory()}});
 function addItemRow(){const wrap=document.getElementById("items");const row=h("div",{class:"item-row"},h("input",{placeholder:"Ürün adı",class:"i-name"}),h("input",{type:"number",placeholder:"Miktar",class:"i-qty",step:"0.01"}),h("input",{placeholder:"Birim",class:"i-unit",value:"adet"}),h("button",{type:"button",onclick:()=>row.remove()},"×"));wrap.appendChild(row)}
 document.getElementById("add-item").onclick=addItemRow;addItemRow();
@@ -2651,7 +2768,7 @@ function renderRfqList(){
 }
 async function loadRfqs(){
   try{ allRfqs=await api("/rfqs"); renderOnboarding(allRfqs); renderRfqList(); }
-  catch(err){ document.getElementById("rfq-list").innerHTML=`<p class="err">${err.message}</p>`; }
+  catch(err){ document.getElementById("rfq-list").innerHTML=`<p class="err">${escHtml(err.message)}</p>`; }
 }
 function renderOnboarding(rfqs){
   const card=document.getElementById("onboarding-card");
@@ -3041,7 +3158,7 @@ function renderSupplierList(){
 async function loadSuppliers(){
   const list=document.getElementById("supplier-list");
   try { allSuppliers=await api("/suppliers"); renderSupplierList(); }
-  catch (err) { list.innerHTML=`<p class="err">${err.message}</p>`; }
+  catch (err) { list.innerHTML=`<p class="err">${escHtml(err.message)}</p>`; }
 }
 
 
@@ -3146,7 +3263,7 @@ async function loadNotifications(){
       list.appendChild(row);
     });
     list.appendChild(h("p",{class:"muted"},data.email_enabled?"Otomatik e-posta bildirimleri açık.":"Otomatik e-posta şu an kapalı; bildirimler burada görünür."));
-  }catch(err){list.innerHTML=`<p class="err">${err.message}</p>`}
+  }catch(err){list.innerHTML=`<p class="err">${escHtml(err.message)}</p>`}
 }
 async function markAllRead(){try{await api("/notifications/read-all",{method:"POST"});loadNotifications()}catch(err){alert(err.message)}}
 document.getElementById("rfq-category-filter").innerHTML += CATEGORIES.map(c=>`<option value="${c.key}">${c.label}</option>`).join("");
@@ -3180,7 +3297,7 @@ async function loadDirectory(){
       row.appendChild(left);
       list.appendChild(row);
     });
-  }catch(err){list.innerHTML=`<p class="err">${err.message}</p>`}
+  }catch(err){list.innerHTML=`<p class="err">${escHtml(err.message)}</p>`}
 }
 
 async function loadRfqConversations(rfqId, listEl, threadEl) {
@@ -3769,7 +3886,12 @@ async function api(path,opts={}){const res=await fetch("/api"+path,{...opts,head
       row.className="item-row";
       row.dataset.itemId=it.id;
       const price=priceByItem[it.id]!==undefined?priceByItem[it.id]:"";
-      row.innerHTML=`<span>${it.product_name} — ${it.quantity} ${it.unit}</span> <input type="number" step="0.01" placeholder="Birim fiyat (TL)" class="price-input" value="${price}" required/>`;
+      const label=document.createElement("span");
+      label.textContent=it.product_name+" — "+it.quantity+" "+it.unit;
+      const priceInput=document.createElement("input");
+      priceInput.type="number"; priceInput.step="0.01"; priceInput.placeholder="Birim fiyat (TL)";
+      priceInput.className="price-input"; priceInput.required=true; priceInput.value=price===""?"":String(price);
+      row.appendChild(label); row.appendChild(priceInput);
       rowsWrap.appendChild(row);
     });
     document.getElementById("quote-form").onsubmit=async(e)=>{
@@ -3789,7 +3911,10 @@ async function api(path,opts={}){const res=await fetch("/api"+path,{...opts,head
     document.getElementById("loading").hidden=true;
     const errEl=document.getElementById("error");
     errEl.hidden=false;
-    errEl.innerHTML=`<h2>Hata</h2><p>${err.message}</p>`;
+    errEl.innerHTML="";
+    const eh=document.createElement("h2"); eh.textContent="Hata";
+    const ep=document.createElement("p"); ep.textContent=err.message;
+    errEl.appendChild(eh); errEl.appendChild(ep);
   }
 })();
 </script>
@@ -4157,6 +4282,7 @@ main { max-width: 960px; }
 <script>
 const API="/api";let token=localStorage.getItem("sup_token");let mode="login";
 const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const escHtml = esc;
 
 function passwordErrors(pw) {
   const e = [];
@@ -4194,14 +4320,14 @@ document.getElementById("auth-form").onsubmit=async(e)=>{
 document.getElementById("sup-show-forgot").onclick=()=>{document.getElementById("auth-form").hidden=true;document.getElementById("sup-show-forgot").hidden=true;document.querySelector("#auth-view .tabs").hidden=true;document.getElementById("sup-forgot-form").hidden=false;document.getElementById("sup-forgot-msg").textContent="";};
 document.getElementById("sup-hide-forgot").onclick=()=>{document.getElementById("auth-form").hidden=false;document.getElementById("sup-show-forgot").hidden=false;document.querySelector("#auth-view .tabs").hidden=false;document.getElementById("sup-forgot-form").hidden=true;};
 document.getElementById("sup-forgot-form").onsubmit=async(e)=>{e.preventDefault();const email=document.getElementById("sup_forgot_email").value;const msg=document.getElementById("sup-forgot-msg");try{const data=await api("/supplier/forgot-password",{method:"POST",body:JSON.stringify({email})});msg.textContent=data.email_enabled?"Eğer bu e-posta kayıtlıysa 30 dakika geçerli sıfırlama bağlantısı gönderildi. Gelen kutunuzu ve spam klasörünü kontrol edin.":"Otomatik e-posta şu an kapalı. Şifre sıfırlama için TeklifMotoru yöneticisiyle iletişime geçin.";}catch(err){msg.textContent=err.message;}};
-function logout(){token=null;localStorage.removeItem("sup_token");location.reload()}
+async function logout(){try{if(token)await api("/supplier/logout",{method:"POST"});}catch(e){}token=null;localStorage.removeItem("sup_token");localStorage.removeItem("sup_name");location.reload()}
 function setSupTab(name){document.querySelectorAll("#sup-tabbar button").forEach(b=>b.classList.toggle("active",b.dataset.supTab===name));document.querySelectorAll("#panel-view [data-sup-section]").forEach(c=>c.classList.toggle("sup-active",c.dataset.supSection===name));}
 document.querySelectorAll("#sup-tabbar button").forEach(b=>b.addEventListener("click",()=>setSupTab(b.dataset.supTab)));
 async function loadPanel() {
   document.getElementById("auth-view").hidden = true;
   document.getElementById("panel-view").hidden = false;
   if(!document.querySelector("#panel-view .sup-active")) setSupTab("incoming");
-  document.getElementById("userbar").innerHTML = `<span>${localStorage.getItem("sup_name") || ""}</span> <button onclick="logout()">Çıkış</button>`;
+  document.getElementById("userbar").innerHTML = `<span>${escHtml(localStorage.getItem("sup_name") || "")}</span> <button onclick="logout()">Çıkış</button>`;
   loadSupplierNotifications();
   const data = await api("/supplier/panel");
   const ratingEl = document.getElementById("supplier-rating");
@@ -4288,7 +4414,7 @@ async function loadSupplierNotifications(){
     const note=document.createElement("p"); note.className="muted";
     note.textContent=data.email_enabled?"Otomatik e-posta bildirimleri açık.":"Otomatik e-posta şu an kapalı; bildirimler burada görünür.";
     list.appendChild(note);
-  }catch(err){list.innerHTML=`<p class="err">${err.message}</p>`}
+  }catch(err){list.innerHTML=`<p class="err">${escHtml(err.message)}</p>`}
 }
 if(token){loadPanel().catch(()=>{localStorage.removeItem("sup_token");location.reload()})}
 </script>
@@ -4988,7 +5114,8 @@ td.nowrap{white-space:nowrap}
       sme_password_reset: "KOBİ şifresi sıfırlandı",
       supplier_password_reset: "Tedarikçi şifresi sıfırlandı",
       admin_added: "Yönetici eklendi",
-      admin_password_changed: "Yönetici şifresi değiştirildi"
+      admin_password_changed: "Yönetici şifresi değiştirildi",
+      admin_logout: "Yönetici çıkışı"
     })[a] || a;
   }
   function toast(msg) {
@@ -5192,7 +5319,8 @@ td.nowrap{white-space:nowrap}
       TMUI.busy(btn, false);
     }
   });
-  document.getElementById("logout-btn").addEventListener("click", function () {
+  document.getElementById("logout-btn").addEventListener("click", async function () {
+    try { await api("/admin/logout", { method: "POST" }); } catch (e) {}
     logout("");
     toast("Çıkış yapıldı.");
   });
