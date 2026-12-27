@@ -183,6 +183,16 @@ class QuoteRejection(Base):
     reason = Column(Text, nullable=True)
     created_at = Column(DateTime, default=utcnow)
 
+class PasswordResetToken(Base):
+    __tablename__ = "password_reset_token"
+    id = Column(Integer, primary_key=True)
+    role = Column(String, nullable=False)          # "sme" veya "supplier"
+    email = Column(String, nullable=False, index=True)
+    token_hash = Column(String, unique=True, nullable=False, index=True)
+    expires_at = Column(DateTime, nullable=False)
+    used = Column(Boolean, default=False)
+    created_at = Column(DateTime, default=utcnow)
+
 Base.metadata.create_all(bind=engine)
 
 # Mevcut (eski) veritabanlarına eksik sütunları ekle.
@@ -274,7 +284,93 @@ class RatingInput(BaseModel):
 class RejectRequest(BaseModel):
     reason: Optional[str] = None
 
+class ForgotPasswordRequest(BaseModel):
+    email: EmailStr
+
+class PasswordResetConfirm(BaseModel):
+    token: str
+    new_password: str
+
 # ---------- HELPERS ----------
+
+PASSWORD_RULES = "En az 8 karakter; bir büyük harf, bir küçük harf, bir rakam ve bir özel karakter."
+
+
+def password_policy_errors(pw: str) -> List[str]:
+    pw = pw or ""
+    errors = []
+    if len(pw) < 8:
+        errors.append("en az 8 karakter")
+    if len(pw) > 128:
+        errors.append("en fazla 128 karakter")
+    if not any(c.isupper() for c in pw):
+        errors.append("bir büyük harf")
+    if not any(c.islower() for c in pw):
+        errors.append("bir küçük harf")
+    if not any(c.isdigit() for c in pw):
+        errors.append("bir rakam")
+    if not any(not c.isalnum() for c in pw):
+        errors.append("bir özel karakter")
+    return errors
+
+
+def validate_password(pw: str):
+    errors = password_policy_errors(pw)
+    if errors:
+        raise HTTPException(status_code=400,
+                            detail="Şifre kuralları: " + ", ".join(errors) + ". " + PASSWORD_RULES)
+
+
+def _reset_token_hash(raw: str) -> str:
+    return hashlib.sha256((raw + SECRET_KEY).encode("utf-8")).hexdigest()
+
+
+def _mask_email(email: str) -> str:
+    local, sep, domain = (email or "").partition("@")
+    if not sep:
+        return email or ""
+    shown = local[:2] if len(local) > 2 else (local[:1] if local else "")
+    return shown + "***@" + domain
+
+
+def _find_reset_token(db: Session, raw: str) -> PasswordResetToken:
+    record = db.query(PasswordResetToken).filter(
+        PasswordResetToken.token_hash == _reset_token_hash(raw)).first()
+    if not record:
+        raise HTTPException(status_code=404, detail="Sıfırlama bağlantısı geçersiz")
+    if record.used:
+        raise HTTPException(status_code=410, detail="Bu sıfırlama bağlantısı daha önce kullanılmış")
+    if record.expires_at < utcnow():
+        raise HTTPException(status_code=410, detail="Sıfırlama bağlantısının süresi dolmuş")
+    return record
+
+
+def _send_password_reset(db: Session, role: str, email: str) -> bool:
+    if not RESEND_API_KEY:
+        return False
+    now = utcnow()
+    recent = db.query(PasswordResetToken).filter(
+        PasswordResetToken.role == role,
+        PasswordResetToken.email == email,
+        PasswordResetToken.created_at >= now - timedelta(minutes=15)).count()
+    if recent >= 3:
+        return False
+    db.query(PasswordResetToken).filter(
+        PasswordResetToken.role == role,
+        PasswordResetToken.email == email,
+        PasswordResetToken.used == False).update({"used": True})
+    raw = secrets.token_urlsafe(32)
+    db.add(PasswordResetToken(role=role, email=email, token_hash=_reset_token_hash(raw),
+                              expires_at=now + timedelta(minutes=30)))
+    db.commit()
+    link = absolute_url("/sifre-sifirla?token=" + raw)
+    account = "tedarikçi" if role == "supplier" else "KOBİ"
+    text = (f"TeklifMotoru {account} hesabınız için şifre sıfırlama talebi aldık.\n\n"
+            f"Yeni şifre belirlemek için: {link}\n\n"
+            "Bu bağlantı 30 dakika geçerlidir ve bir kez kullanılabilir. "
+            "Talebi siz yapmadıysanız bu e-postayı yok sayabilirsiniz.")
+    return send_email(email, "TeklifMotoru şifre sıfırlama", text)
+
 def get_db():
     db = SessionLocal()
     try:
@@ -480,7 +576,7 @@ def send_notification_email(to_email: Optional[str], title: str, body: str, link
 
 
 # ---------- APP ----------
-APP_VERSION = "0.10.2"
+APP_VERSION = "0.11.0"
 app = FastAPI(title="TeklifMotoru API", version=APP_VERSION)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True,
                    allow_methods=["*"], allow_headers=["*"])
@@ -495,6 +591,7 @@ def health():
 def register(data: SmeRegister, db: Session = Depends(get_db)):
     if db.query(Sme).filter(Sme.email == data.email).first():
         raise HTTPException(status_code=400, detail="Bu e-posta zaten kayıtlı")
+    validate_password(data.password)
     sme = Sme(email=data.email, hashed_password=hash_password(data.password),
               company_name=data.company_name)
     db.add(sme); db.commit(); db.refresh(sme)
@@ -508,6 +605,62 @@ def login(data: SmeLogin, db: Session = Depends(get_db)):
         raise HTTPException(status_code=401, detail="Geçersiz kimlik bilgileri")
     return {"token": create_token(sme.id),
             "sme": {"id": sme.id, "email": sme.email, "company_name": sme.company_name}}
+
+
+# ---------- ŞİFRE SIFIRLAMA ----------
+@app.post("/api/auth/forgot-password")
+def forgot_password_sme(data: ForgotPasswordRequest, db: Session = Depends(get_db)):
+    email = str(data.email)
+    if RESEND_API_KEY:
+        sme = db.query(Sme).filter(Sme.email == email).first()
+        if sme:
+            _send_password_reset(db, "sme", email)
+    return {"ok": True, "email_enabled": bool(RESEND_API_KEY)}
+
+
+@app.post("/api/supplier/forgot-password")
+def forgot_password_supplier(data: ForgotPasswordRequest, db: Session = Depends(get_db)):
+    email = str(data.email)
+    if RESEND_API_KEY:
+        exists = db.query(Supplier.id).filter(Supplier.email == email).first()
+        if exists:
+            _send_password_reset(db, "supplier", email)
+    return {"ok": True, "email_enabled": bool(RESEND_API_KEY)}
+
+
+@app.get("/api/password-reset/{raw_token}")
+def validate_password_reset(raw_token: str, db: Session = Depends(get_db)):
+    record = _find_reset_token(db, raw_token)
+    return {"valid": True, "role": record.role, "email": _mask_email(record.email),
+            "expires_at": record.expires_at.isoformat()}
+
+
+@app.post("/api/password-reset/confirm")
+def confirm_password_reset(data: PasswordResetConfirm, db: Session = Depends(get_db)):
+    record = _find_reset_token(db, data.token)
+    validate_password(data.new_password)
+    hp = hash_password(data.new_password)
+    if record.role == "sme":
+        sme = db.query(Sme).filter(Sme.email == record.email).first()
+        if not sme:
+            raise HTTPException(status_code=404, detail="Hesap bulunamadı")
+        sme.hashed_password = hp
+    elif record.role == "supplier":
+        sups = db.query(Supplier).filter(Supplier.email == record.email).all()
+        if not sups:
+            raise HTTPException(status_code=404, detail="Tedarikçi hesabı bulunamadı")
+        for sup in sups:
+            sup.password_hash = hp
+    else:
+        raise HTTPException(status_code=400, detail="Geçersiz hesap türü")
+    record.used = True
+    db.query(PasswordResetToken).filter(
+        PasswordResetToken.role == record.role,
+        PasswordResetToken.email == record.email,
+        PasswordResetToken.used == False).update({"used": True})
+    db.commit()
+    login_url = "/tedarikci" if record.role == "supplier" else "/kobi"
+    return {"ok": True, "role": record.role, "login_url": login_url}
 
 # ---------- SUPPLIERS (KOBİ tarafı) ----------
 @app.get("/api/suppliers")
@@ -855,13 +1008,14 @@ def submit_quote(token: str, data: QuoteInput, db: Session = Depends(get_db)):
 def supplier_register(data: SupplierAuth, db: Session = Depends(get_db)):
     email = str(data.email)
     sups = db.query(Supplier).filter(Supplier.email == email).all()
+    if sups and any(s.password_hash for s in sups):
+        raise HTTPException(status_code=409,
+                            detail="Bu e-posta ile tedarikçi hesabı zaten oluşturulmuş. Giriş yapın.")
+    validate_password(data.password)
     hp = hash_password(data.password)
     provided_cats = sorted({c for c in (data.categories or []) if c in CATEGORY_LABELS})
     if sups:
         # KOBİ tarafından listeye eklenmiş tedarikçi ilk kez şifre belirliyor.
-        if any(s.password_hash for s in sups):
-            raise HTTPException(status_code=409,
-                                detail="Bu e-posta ile tedarikçi hesabı zaten oluşturulmuş. Giriş yapın.")
         for s in sups:
             s.password_hash = hp
         directory_row = db.query(Supplier).filter(Supplier.email == email,
@@ -1889,9 +2043,18 @@ hr { border: none; border-top: 1px solid var(--line); margin: 18px 0; }
 </div>
 <form id="auth-form">
 <label>E-posta <input type="email" id="email" required/></label>
-<label>Şifre <input type="password" id="password" required/></label>
+<label>Şifre <input type="password" id="password" autocomplete="current-password" required/></label>
+<div id="kobi-pw-hint" class="muted" hidden style="margin-top:-8px;margin-bottom:10px;">Şifre kuralları: en az 8 karakter, bir büyük harf, bir küçük harf, bir rakam ve bir özel karakter.</div>
 <label id="company-row">Şirket Adı <input type="text" id="company_name"/></label>
 <button type="submit">Devam Et</button>
+</form>
+<button type="button" id="show-forgot" style="background:#e2e8f0;color:#334155;box-shadow:none;width:100%;margin:8px 0 0;">Şifremi unuttum</button>
+<form id="forgot-form" hidden>
+<label>E-posta <input type="email" id="forgot_email" required/></label>
+<p class="muted" style="margin-top:-4px;">Kayıtlı e-posta adresinize 30 dakika geçerli bir sıfırlama bağlantısı gönderilir.</p>
+<button type="submit">Sıfırlama Bağlantısı Gönder</button>
+<button type="button" id="hide-forgot" style="background:#e2e8f0;color:#334155;box-shadow:none;">Geri</button>
+<p id="forgot-msg" class="muted"></p>
 </form>
 </section>
 <section id="app-view" hidden>
@@ -1975,9 +2138,24 @@ const CATEGORIES = [{"key": "sebze_meyve", "label": "Sebze & Meyve"}, {"key": "e
 const API="/api";let token=localStorage.getItem("token");let currentView="login";let currentRfq=null;
 function h(tag,attrs={},...children){const el=document.createElement(tag);for(const[k,v]of Object.entries(attrs)){if(k==="class")el.className=v;else if(k.startsWith("on"))el.addEventListener(k.slice(2),v);else el.setAttribute(k,v)}for(const c of children){if(typeof c==="string")el.appendChild(document.createTextNode(c));else if(c)el.appendChild(c)}return el}
 async function api(path,opts={}){const headers={"Content-Type":"application/json",...(opts.headers||{})};if(token)headers["Authorization"]="Bearer "+token;const res=await fetch(API+path,{...opts,headers});const text=await res.text();let data;try{data=JSON.parse(text)}catch{data={detail:text}}if(!res.ok){if(res.status===401&&token){localStorage.removeItem("token");localStorage.removeItem("sme");location.reload();return new Promise(()=>{});}throw new Error(Array.isArray(data.detail)?data.detail.map(x=>x.msg||JSON.stringify(x)).join("; "):(data.detail||"İstek başarısız"));}return data}
-document.querySelectorAll(".tab[data-tab]").forEach(btn=>{btn.onclick=()=>{document.querySelectorAll(".tab[data-tab]").forEach(b=>b.classList.remove("active"));btn.classList.add("active");currentView=btn.dataset.tab;document.getElementById("company-row").style.display=currentView==="register"?"":"none"}});
+
+function passwordErrors(pw) {
+  const e = [];
+  if (!pw || pw.length < 8) e.push("en az 8 karakter");
+  if (pw && pw.length > 128) e.push("en fazla 128 karakter");
+  if (pw && pw === pw.toLowerCase()) e.push("bir büyük harf");
+  if (pw && pw === pw.toUpperCase()) e.push("bir küçük harf");
+  if (!/[0-9]/.test(pw || "")) e.push("bir rakam");
+  if (!Array.from(pw || "").some(c => !"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789ÇĞİÖŞÜçğıöşü".includes(c))) e.push("bir özel karakter");
+  return e;
+}
+
+document.querySelectorAll(".tab[data-tab]").forEach(btn=>{btn.onclick=()=>{document.querySelectorAll(".tab[data-tab]").forEach(b=>b.classList.remove("active"));btn.classList.add("active");currentView=btn.dataset.tab;document.getElementById("company-row").style.display=currentView==="register"?"":"none";document.getElementById("kobi-pw-hint").hidden=currentView!=="register"}});
 document.getElementById("company-row").style.display="none";
-document.getElementById("auth-form").onsubmit=async(e)=>{e.preventDefault();const email=document.getElementById("email").value;const password=document.getElementById("password").value;try{let data;if(currentView==="register"){const company_name=document.getElementById("company_name").value;data=await api("/auth/register",{method:"POST",body:JSON.stringify({email,password,company_name})})}else{data=await api("/auth/login",{method:"POST",body:JSON.stringify({email,password})})}token=data.token;localStorage.setItem("token",token);localStorage.setItem("sme",JSON.stringify(data.sme));showApp()}catch(err){alert(err.message)}};
+document.getElementById("auth-form").onsubmit=async(e)=>{e.preventDefault();const email=document.getElementById("email").value;const password=document.getElementById("password").value;if(currentView==="register"){const errs=passwordErrors(password);if(errs.length){alert("Şifre kuralları: "+errs.join(", ")+".");return;}}try{let data;if(currentView==="register"){const company_name=document.getElementById("company_name").value;data=await api("/auth/register",{method:"POST",body:JSON.stringify({email,password,company_name})})}else{data=await api("/auth/login",{method:"POST",body:JSON.stringify({email,password})})}token=data.token;localStorage.setItem("token",token);localStorage.setItem("sme",JSON.stringify(data.sme));showApp()}catch(err){alert(err.message)}};
+document.getElementById("show-forgot").onclick=()=>{document.getElementById("auth-form").hidden=true;document.getElementById("show-forgot").hidden=true;document.querySelector("#auth-view .tabs").hidden=true;document.getElementById("forgot-form").hidden=false;document.getElementById("forgot-msg").textContent="";};
+document.getElementById("hide-forgot").onclick=()=>{document.getElementById("auth-form").hidden=false;document.getElementById("show-forgot").hidden=false;document.querySelector("#auth-view .tabs").hidden=false;document.getElementById("forgot-form").hidden=true;};
+document.getElementById("forgot-form").onsubmit=async(e)=>{e.preventDefault();const email=document.getElementById("forgot_email").value;const msg=document.getElementById("forgot-msg");try{const data=await api("/auth/forgot-password",{method:"POST",body:JSON.stringify({email})});msg.textContent=data.email_enabled?"Eğer bu e-posta kayıtlıysa 30 dakika geçerli sıfırlama bağlantısı gönderildi. Gelen kutunuzu ve spam klasörünü kontrol edin.":"Otomatik e-posta şu an kapalı. Şifre sıfırlama için TeklifMotoru yöneticisiyle iletişime geçin.";}catch(err){msg.textContent=err.message;}};
 function logout(){token=null;localStorage.clear();document.getElementById("auth-view").hidden=false;document.getElementById("app-view").hidden=true;document.getElementById("userbar").innerHTML=""}
 function showApp(){document.getElementById("auth-view").hidden=true;document.getElementById("app-view").hidden=false;const sme=JSON.parse(localStorage.getItem("sme")||"{}");document.getElementById("userbar").innerHTML=`<span class="chip">KOBİ Paneli</span><span class="company">${sme.company_name||""}</span><button class="notif-bell" onclick="toggleNotifications()">🔔 <span id="notif-count"></span></button><button onclick="logout()">Çıkış</button>`;loadRfqs();loadSuppliers();loadNotifications();if(location.hash&&location.hash.startsWith("#rfq-"))setTimeout(()=>openKobiDeepLink("/kobi"+location.hash).catch(()=>{}),200)}
 document.querySelectorAll(".tab[data-view]").forEach(btn=>{btn.onclick=()=>{document.querySelectorAll(".tab[data-view]").forEach(b=>b.classList.remove("active"));btn.classList.add("active");const v=btn.dataset.view;document.getElementById("rfqs-view").hidden=v!=="rfqs";document.getElementById("suppliers-view").hidden=v!=="suppliers";document.getElementById("directory-view").hidden=v!=="directory";if(v==="directory")loadDirectory()}});
@@ -2163,13 +2341,23 @@ async function openRfq(id) {
   if (!scoreRes.scores || !scoreRes.scores.length) {
     offerSection.appendChild(h("p", { class: "muted" }, rejectedQuotes.length ? "Değerlendirilecek aktif teklif kalmadı. Reddedilen teklifler aşağıda listeleniyor." : (scoreRes.message || "Henüz teklif yok.")));
   } else {
+    const cardsWrap = h("div", {});
     scoreRes.scores.forEach((s, idx) => {
       const q = quoteById[s.quote_id] || {};
       const isWinner = !!(currentRfq.award && currentRfq.award.quote_id === s.quote_id);
       const card = h("div", { style: `border:1px solid ${isWinner ? "#10b981" : s.recommended ? "#60a5fa" : "#e2e8f0"};border-radius:14px;padding:14px;margin-bottom:12px;background:${isWinner ? "#f0fdf4" : s.recommended ? "#eff6ff" : "#ffffff"};` });
+      card.dataset.final = s.final_score;
+      card.dataset.total = s.total;
+      card.dataset.delivery = s.delivery_days;
+      card.dataset.payment = s.payment_terms_days;
+      card.dataset.shipping = s.shipping_included ? "1" : "0";
+      card.dataset.scorePrice = s.score_price;
+      card.dataset.scorePayment = s.score_payment;
+      card.dataset.scoreDelivery = s.score_delivery;
+      card.dataset.scoreShipping = s.score_shipping;
       const head = h("div", { style: "display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;" });
       const titleBox = h("div", {});
-      titleBox.appendChild(h("div", { style: "font-size:17px;font-weight:800;" }, `#${idx + 1} ${s.supplier_name}`));
+      titleBox.appendChild(h("div", { style: "font-size:17px;font-weight:800;" }, `Sistem sırası #${idx + 1} · ${s.supplier_name}`));
       const badgeLine = h("div", { style: "display:flex;gap:6px;flex-wrap:wrap;margin-top:4px;" });
       badgeLine.appendChild(h("span", { class: "badge quoted" }, `Final: ${s.final_score} / 100`));
       if (s.recommended) badgeLine.appendChild(h("span", { class: "badge won" }, "⭐ Sistem önerisi"));
@@ -2257,8 +2445,34 @@ async function openRfq(id) {
       if (contact) detailBox.appendChild(h("p", { class: "muted", style: "margin:2px 0;" }, "İletişim: " + contact));
       detailBox.appendChild(h("p", { class: "muted", style: "margin:2px 0;" }, "Fiyat değişikliği tedarikçi tarafından teklif formundan yapılmalıdır."));
       card.appendChild(detailBox);
-      offerSection.appendChild(card);
+      cardsWrap.appendChild(card);
     });
+
+    const sortKey = h("select", { style: "width:auto;margin:0;min-width:230px;" });
+    [["final", "Sistem sırası / Final puanı"], ["total", "Toplam fiyat"], ["delivery", "Teslim süresi"], ["payment", "Ödeme vadesi"], ["shipping", "Nakliye durumu"], ["scorePrice", "Fiyat puanı"], ["scorePayment", "Vade puanı"], ["scoreDelivery", "Teslim puanı"], ["scoreShipping", "Nakliye puanı"]].forEach(([value, label]) => sortKey.appendChild(h("option", { value }, label)));
+    const sortDir = h("select", { style: "width:auto;margin:0;min-width:210px;" });
+    [["asc", "Artan ↑ (düşük → yüksek)"], ["desc", "Azalan ↓ (yüksek → düşük)"]].forEach(([value, label]) => sortDir.appendChild(h("option", { value }, label)));
+    sortDir.value = "desc";
+    function sortOfferCards() {
+      const key = sortKey.value, dir = sortDir.value;
+      const cards = Array.from(cardsWrap.children);
+      cards.sort((a, b) => {
+        const av = parseFloat(a.dataset[key] || "0"), bv = parseFloat(b.dataset[key] || "0");
+        return dir === "asc" ? av - bv : bv - av;
+      });
+      cards.forEach(c => cardsWrap.appendChild(c));
+    }
+    sortKey.addEventListener("change", () => {
+      sortDir.value = ["total", "delivery"].includes(sortKey.value) ? "asc" : "desc";
+      sortOfferCards();
+    });
+    sortDir.addEventListener("change", sortOfferCards);
+    const sortBar = h("div", { style: "display:flex;gap:8px;flex-wrap:wrap;align-items:center;background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:10px;margin-bottom:12px;" },
+      h("span", { class: "muted", style: "font-weight:600;" }, "Sırala:"), sortKey, sortDir,
+      h("span", { class: "muted" }, "Sistem sırası final puanına göre sabittir. Fiyat artan = en düşük önce; teslim artan = en kısa önce."));
+    offerSection.appendChild(sortBar);
+    offerSection.appendChild(cardsWrap);
+    sortOfferCards();
   }
   if (rejectedQuotes.length) {
     const rejectedBox = h("div", { style: "margin-top:16px;" });
@@ -3337,8 +3551,9 @@ main { max-width: 960px; }
 </div>
 <form id="auth-form">
 <label>E-posta <input type="email" id="email" required/></label>
-<label>Şifre <input type="password" id="password" required/></label>
+<label>Şifre <input type="password" id="password" autocomplete="current-password" required/></label>
 <div id="signup-fields" hidden>
+<div class="muted" style="margin:-4px 0 10px;">Şifre kuralları: en az 8 karakter, bir büyük harf, bir küçük harf, bir rakam ve bir özel karakter.</div>
 <p class="muted" style="margin-top:-4px;">Bir KOBİ tarafından eklendiyseniz yalnızca e-posta ve şifre yeterlidir. Yeni bağımsız kayıtta firma adı ve en az bir kategori zorunludur; firma adı girerseniz tedarikçi dizininde de görünürsünüz.</p>
 <label>Firma Adı <input type="text" id="sup_company"/></label>
 <label>Telefon <input type="text" id="sup_phone"/></label>
@@ -3350,6 +3565,14 @@ main { max-width: 960px; }
 <label>Kısa Tanıtım <textarea id="sup_about" placeholder="Ürünleriniz, hizmetiniz, teslimat bölgeniz..."></textarea></label>
 </div>
 <button type="submit">Devam Et</button>
+</form>
+<button type="button" id="sup-show-forgot" style="background:#e2e8f0;color:#334155;box-shadow:none;width:100%;margin:8px 0 0;">Şifremi unuttum</button>
+<form id="sup-forgot-form" hidden>
+<label>E-posta <input type="email" id="sup_forgot_email" required/></label>
+<p class="muted" style="margin-top:-4px;">Kayıtlı e-posta adresinize 30 dakika geçerli bir sıfırlama bağlantısı gönderilir.</p>
+<button type="submit">Sıfırlama Bağlantısı Gönder</button>
+<button type="button" id="sup-hide-forgot" style="background:#e2e8f0;color:#334155;box-shadow:none;">Geri</button>
+<p id="sup-forgot-msg" class="muted"></p>
 </form>
 </section>
 <section id="panel-view" hidden>
@@ -3381,6 +3604,17 @@ main { max-width: 960px; }
 <script>
 const API="/api";let token=localStorage.getItem("sup_token");let mode="login";
 const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+
+function passwordErrors(pw) {
+  const e = [];
+  if (!pw || pw.length < 8) e.push("en az 8 karakter");
+  if (pw && pw.length > 128) e.push("en fazla 128 karakter");
+  if (pw && pw === pw.toLowerCase()) e.push("bir büyük harf");
+  if (pw && pw === pw.toUpperCase()) e.push("bir küçük harf");
+  if (!/[0-9]/.test(pw || "")) e.push("bir rakam");
+  if (!Array.from(pw || "").some(c => !"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789ÇĞİÖŞÜçğıöşü".includes(c))) e.push("bir özel karakter");
+  return e;
+}
 const CATEGORIES = [{"key": "sebze_meyve", "label": "Sebze & Meyve"}, {"key": "et_tavuk", "label": "Et & Tavuk"}, {"key": "sut_urunleri", "label": "Süt Ürünleri"}, {"key": "temizlik", "label": "Temizlik & Hijyen"}, {"key": "ambalaj", "label": "Ambalaj"}, {"key": "kuru_gida", "label": "Kuru Gıda"}, {"key": "icecek", "label": "İçecek"}, {"key": "diger", "label": "Diğer"}];
 document.querySelectorAll(".tab").forEach(btn=>{btn.onclick=()=>{document.querySelectorAll(".tab").forEach(b=>b.classList.remove("active"));btn.classList.add("active");mode=btn.dataset.tab;document.getElementById("signup-fields").hidden=mode!=="register"}});
 document.getElementById("signup-fields").hidden=true;
@@ -3390,6 +3624,7 @@ document.getElementById("auth-form").onsubmit=async(e)=>{
   e.preventDefault();
   const email=document.getElementById("email").value;
   const password=document.getElementById("password").value;
+  if(mode==="register"){const errs=passwordErrors(password);if(errs.length){alert("Şifre kuralları: "+errs.join(", ")+".");return;}}
   try{
     let data;
     if(mode==="register"){
@@ -3401,6 +3636,9 @@ document.getElementById("auth-form").onsubmit=async(e)=>{
     token=data.token;localStorage.setItem("sup_token",token);localStorage.setItem("sup_name",data.name);loadPanel();
   }catch(err){alert(err.message)}
 };
+document.getElementById("sup-show-forgot").onclick=()=>{document.getElementById("auth-form").hidden=true;document.getElementById("sup-show-forgot").hidden=true;document.querySelector("#auth-view .tabs").hidden=true;document.getElementById("sup-forgot-form").hidden=false;document.getElementById("sup-forgot-msg").textContent="";};
+document.getElementById("sup-hide-forgot").onclick=()=>{document.getElementById("auth-form").hidden=false;document.getElementById("sup-show-forgot").hidden=false;document.querySelector("#auth-view .tabs").hidden=false;document.getElementById("sup-forgot-form").hidden=true;};
+document.getElementById("sup-forgot-form").onsubmit=async(e)=>{e.preventDefault();const email=document.getElementById("sup_forgot_email").value;const msg=document.getElementById("sup-forgot-msg");try{const data=await api("/supplier/forgot-password",{method:"POST",body:JSON.stringify({email})});msg.textContent=data.email_enabled?"Eğer bu e-posta kayıtlıysa 30 dakika geçerli sıfırlama bağlantısı gönderildi. Gelen kutunuzu ve spam klasörünü kontrol edin.":"Otomatik e-posta şu an kapalı. Şifre sıfırlama için TeklifMotoru yöneticisiyle iletişime geçin.";}catch(err){msg.textContent=err.message;}};
 function logout(){token=null;localStorage.removeItem("sup_token");location.reload()}
 async function loadPanel() {
   document.getElementById("auth-view").hidden = true;
@@ -3607,6 +3845,122 @@ ICON_192_B64 = "iVBORw0KGgoAAAANSUhEUgAAAMAAAADACAYAAABS3GwHAAAFvUlEQVR4nO3du24k
 
 ICON_512_B64 = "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"
 
+RESET_HTML = r"""<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<meta name="robots" content="noindex,nofollow"/>
+<title>Şifre Sıfırla — TeklifMotoru</title>
+<style>
+:root { --ink:#0f172a; --muted:#64748b; --brand:#2563eb; --line:#e2e8f0; --bg:#f4f7fb; }
+* { box-sizing:border-box; }
+body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif; background:radial-gradient(circle at top left,#e0ecff 0,transparent 40%),var(--bg); color:var(--ink); line-height:1.55; }
+a { color:var(--brand); }
+.topbar { background:linear-gradient(135deg,#0f172a,#1e3a8a); color:#fff; padding:14px 24px; display:flex; justify-content:space-between; align-items:center; gap:16px; flex-wrap:wrap; }
+.brand { display:flex; align-items:center; gap:10px; color:#fff; font-weight:800; font-size:20px; text-decoration:none; }
+.brand-mark { width:34px; height:34px; border-radius:10px; background:linear-gradient(135deg,#38bdf8,#2dd4bf); color:#082f49; display:grid; place-items:center; font-weight:900; }
+.topbar a:not(.brand) { color:#bfdbfe; font-weight:600; text-decoration:none; }
+main { max-width:520px; margin:40px auto; padding:0 16px; }
+.card { background:#fff; padding:28px; border-radius:16px; border:1px solid var(--line); box-shadow:0 12px 32px rgba(15,23,42,.08); margin-bottom:18px; }
+h1,h2 { letter-spacing:-.02em; margin:0 0 14px; }
+h2 { font-size:23px; }
+p { margin:8px 0; }
+.muted { color:var(--muted); font-size:13px; }
+label { display:block; font-size:14px; font-weight:600; color:#334155; margin-bottom:12px; }
+input { width:100%; padding:11px 13px; border:1.5px solid #cbd5e1; border-radius:10px; font-size:14px; margin-top:6px; font-family:inherit; }
+input:focus { outline:none; border-color:var(--brand); box-shadow:0 0 0 4px rgba(37,99,235,.12); }
+button, .btn { display:inline-block; font-family:inherit; background:linear-gradient(135deg,#2563eb,#1d4ed8); color:#fff; border:none; padding:11px 18px; border-radius:10px; cursor:pointer; font-size:14px; font-weight:600; text-decoration:none; box-shadow:0 4px 12px rgba(37,99,235,.25); }
+button { width:100%; margin-top:4px; }
+button:disabled { opacity:.5; cursor:not-allowed; }
+.btn { width:auto; margin-right:6px; }
+footer { text-align:center; color:#64748b; font-size:12px; margin-top:24px; }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="/"><span class="brand-mark">T</span><span>TeklifMotoru</span></a>
+  <div><a href="/kobi">KOBİ Girişi</a> &nbsp;·&nbsp; <a href="/tedarikci">Tedarikçi Girişi</a></div>
+</header>
+<main>
+<section class="card" id="loading">Yükleniyor…</section>
+<section class="card" id="error" hidden></section>
+<section class="card" id="reset-view" hidden>
+  <h2>Yeni şifre belirle</h2>
+  <p id="reset-info" class="muted"></p>
+  <form id="reset-form">
+    <label>Yeni şifre <input type="password" id="new_password" autocomplete="new-password" required/></label>
+    <label>Yeni şifre (tekrar) <input type="password" id="new_password2" autocomplete="new-password" required/></label>
+    <p class="muted">Şifre kuralları: en az 8 karakter, bir büyük harf, bir küçük harf, bir rakam ve bir özel karakter.</p>
+    <button type="submit">Şifreyi Sıfırla</button>
+  </form>
+</section>
+<section class="card" id="success" hidden>
+  <h2>✅ Şifreniz güncellendi</h2>
+  <p>Yeni şifrenizle giriş yapabilirsiniz.</p>
+  <a class="btn" id="login-link" href="/kobi">Giriş sayfasına git</a>
+</section>
+<footer><a href="/kvkk">KVKK</a> · <a href="/gizlilik">Gizlilik</a> · <a href="/kullanim-sartlari">Kullanım Şartları</a></footer>
+</main>
+<script>
+const resetToken = new URLSearchParams(location.search).get("token") || "";
+async function resetApi(path, opts = {}) {
+  const res = await fetch("/api" + path, { ...opts, headers: { "Content-Type": "application/json", ...(opts.headers || {}) } });
+  const text = await res.text();
+  let data;
+  try { data = JSON.parse(text); } catch (e) { data = { detail: text }; }
+  if (!res.ok) throw new Error(data.detail || "İstek başarısız");
+  return data;
+}
+function escapeResetHtml(value) {
+  return String(value == null ? "" : value).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+function passwordErrors(pw) {
+  const e = [];
+  if (!pw || pw.length < 8) e.push("en az 8 karakter");
+  if (pw && pw.length > 128) e.push("en fazla 128 karakter");
+  if (pw && pw === pw.toLowerCase()) e.push("bir büyük harf");
+  if (pw && pw === pw.toUpperCase()) e.push("bir küçük harf");
+  if (!/[0-9]/.test(pw || "")) e.push("bir rakam");
+  if (!Array.from(pw || "").some(c => !"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789ÇĞİÖŞÜçğıöşü".includes(c))) e.push("bir özel karakter");
+  return e;
+}
+(async () => {
+  try {
+    if (!resetToken) throw new Error("Sıfırlama bağlantısı eksik veya geçersiz.");
+    const info = await resetApi(`/password-reset/${encodeURIComponent(resetToken)}`);
+    document.getElementById("loading").hidden = true;
+    document.getElementById("reset-view").hidden = false;
+    document.getElementById("reset-info").textContent = (info.role === "supplier" ? "Tedarikçi" : "KOBİ") + " hesabı · " + info.email;
+    document.getElementById("reset-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const p1 = document.getElementById("new_password").value;
+      const p2 = document.getElementById("new_password2").value;
+      if (p1 !== p2) { alert("Girdiğiniz şifreler aynı değil."); return; }
+      const errs = passwordErrors(p1);
+      if (errs.length) { alert("Şifre kuralları: " + errs.join(", ") + "."); return; }
+      const btn = document.querySelector("#reset-form button[type=submit]");
+      btn.disabled = true;
+      try {
+        const result = await resetApi("/password-reset/confirm", { method: "POST", body: JSON.stringify({ token: resetToken, new_password: p1 }) });
+        document.getElementById("reset-view").hidden = true;
+        document.getElementById("success").hidden = false;
+        const link = document.getElementById("login-link");
+        link.href = result.login_url || "/kobi";
+        link.textContent = result.role === "supplier" ? "Tedarikçi girişine git" : "KOBİ girişine git";
+      } catch (err) { alert(err.message); btn.disabled = false; }
+    };
+  } catch (err) {
+    document.getElementById("loading").hidden = true;
+    const el = document.getElementById("error");
+    el.hidden = false;
+    el.innerHTML = "<h2>Bağlantı kullanılamıyor</h2><p>" + escapeResetHtml(err.message) + "</p><p><a class=\"btn\" href=\"/kobi\">KOBİ girişi</a> <a class=\"btn\" href=\"/tedarikci\">Tedarikçi girişi</a></p>";
+  }
+})();
+</script>
+</body>
+</html>"""
+
 SW_JS = r"""const CACHE = 'teklifmotoru-v1';
 self.addEventListener('install', (event) => { self.skipWaiting(); });
 self.addEventListener('activate', (event) => { event.waitUntil(self.clients.claim()); });
@@ -3635,6 +3989,10 @@ def landing():
 @app.get("/kobi", response_class=HTMLResponse)
 def index():
     return INDEX_HTML
+
+@app.get("/sifre-sifirla", response_class=HTMLResponse)
+def reset_password_page():
+    return RESET_HTML
 
 @app.get("/teklif/{token}", response_class=HTMLResponse)
 def supplier_form(token: str):
