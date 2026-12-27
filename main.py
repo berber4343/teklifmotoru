@@ -1,4 +1,4 @@
-import os, secrets, hashlib, base64, hmac, json, time, urllib.request, urllib.error
+import os, secrets, hashlib, base64, hmac, json, time, threading, tempfile, urllib.request, urllib.error
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List
 
@@ -11,6 +11,12 @@ from pydantic import BaseModel, EmailStr
 from sqlalchemy import (create_engine, Column, Integer, String, Float,
                         DateTime, ForeignKey, Text, Boolean, func)
 from sqlalchemy.orm import declarative_base, sessionmaker, Session, relationship
+
+try:
+    from pywebpush import webpush, WebPushException
+except Exception:
+    webpush = None
+    WebPushException = Exception
 
 SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret-change-me-in-prod")
 ALGORITHM = "HS256"
@@ -25,6 +31,12 @@ if DATABASE_URL.startswith("postgres://"):
 APP_BASE_URL = os.getenv("APP_BASE_URL", "https://teklifmotoru-production-a6a28ded.up.railway.app").rstrip("/")
 RESEND_API_KEY = os.getenv("RESEND_API_KEY", "").strip()
 EMAIL_FROM = os.getenv("EMAIL_FROM", "TeklifMotoru <onboarding@resend.dev>")
+
+# Cihaz bildirimleri (Web Push / VAPID)
+VAPID_PUBLIC_KEY = os.getenv("VAPID_PUBLIC_KEY", "").strip()
+VAPID_PRIVATE_KEY_B64 = os.getenv("VAPID_PRIVATE_KEY_B64", "").strip()
+VAPID_SUBJECT = os.getenv("VAPID_SUBJECT", "mailto:dyttunahann@gmail.com").strip()
+PUSH_ENABLED = bool(VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY_B64 and webpush is not None)
 
 def utcnow():
     return datetime.now(timezone.utc).replace(tzinfo=None)
@@ -217,6 +229,16 @@ class SessionVersion(Base):
     scope_key = Column(String, unique=True, index=True, nullable=False)
     version = Column(Integer, nullable=False, default=0)
 
+class PushSubscription(Base):
+    __tablename__ = "push_subscription"
+    id = Column(Integer, primary_key=True)
+    audience = Column(String, nullable=False, index=True)
+    user_key = Column(String, nullable=False, index=True)
+    endpoint = Column(String, unique=True, index=True, nullable=False)
+    p256dh = Column(String, nullable=False)
+    auth = Column(String, nullable=False)
+    created_at = Column(DateTime, default=utcnow)
+
 Base.metadata.create_all(bind=engine)
 
 # Mevcut (eski) veritabanlarına eksik sütunları ekle.
@@ -333,6 +355,22 @@ class AdminResetPasswordInput(BaseModel):
 class AdminSupplierResetInput(BaseModel):
     email: EmailStr
     new_password: Optional[str] = None
+
+class PasswordChangeInput(BaseModel):
+    current_password: str
+    new_password: str
+
+class PushKeys(BaseModel):
+    p256dh: str
+    auth: str
+
+class PushSubscriptionInput(BaseModel):
+    endpoint: str
+    expirationTime: Optional[int] = None
+    keys: PushKeys
+
+class PushUnsubscribeInput(BaseModel):
+    endpoint: str
 
 # ---------- HELPERS ----------
 
@@ -645,6 +683,13 @@ def notification_dict(n: Notification) -> dict:
 def add_notification(db: Session, audience: str, user_key, title: str, body: str, link: str = ""):
     db.add(Notification(audience=audience, user_key=str(user_key),
                         title=title, body=body, link=link, read=False))
+    if PUSH_ENABLED:
+        try:
+            threading.Thread(target=send_push_to,
+                             args=(audience, str(user_key), title, body, link),
+                             daemon=True).start()
+        except Exception:
+            pass
 
 
 def notifications_payload(db: Session, audience: str, user_key, limit: int = 30) -> dict:
@@ -655,6 +700,29 @@ def notifications_payload(db: Session, audience: str, user_key, limit: int = 30)
     unread = base.filter(Notification.read == False).count()
     return {"notifications": [notification_dict(n) for n in rows],
             "unread": unread, "email_enabled": bool(RESEND_API_KEY)}
+
+
+def _save_push_subscription(db: Session, audience: str, user_key, data: PushSubscriptionInput):
+    endpoint = (data.endpoint or "").strip()
+    if not endpoint.startswith("https://") or len(endpoint) > 2000:
+        raise HTTPException(status_code=400, detail="Geçersiz bildirim adresi.")
+    existing = db.query(PushSubscription).filter(PushSubscription.endpoint == endpoint).first()
+    if existing:
+        existing.audience = audience
+        existing.user_key = str(user_key)
+        existing.p256dh = data.keys.p256dh
+        existing.auth = data.keys.auth
+    else:
+        db.add(PushSubscription(audience=audience, user_key=str(user_key), endpoint=endpoint,
+                                p256dh=data.keys.p256dh, auth=data.keys.auth))
+    db.commit()
+
+
+def _delete_push_subscription(db: Session, audience: str, user_key, endpoint: str):
+    db.query(PushSubscription).filter(PushSubscription.endpoint == (endpoint or "").strip(),
+                                      PushSubscription.audience == audience,
+                                      PushSubscription.user_key == str(user_key)).delete()
+    db.commit()
 
 
 def absolute_url(path: str) -> str:
@@ -711,8 +779,69 @@ def send_notification_email(to_email: Optional[str], title: str, body: str, link
     return send_email(to_email, title, text)
 
 
+_VAPID_KEY_PATH = None
+
+
+def _vapid_key_path():
+    global _VAPID_KEY_PATH
+    if not VAPID_PRIVATE_KEY_B64:
+        return None
+    if _VAPID_KEY_PATH and os.path.exists(_VAPID_KEY_PATH):
+        return _VAPID_KEY_PATH
+    try:
+        pem = base64.b64decode(VAPID_PRIVATE_KEY_B64).decode("ascii")
+        fd, path = tempfile.mkstemp(prefix="tm_vapid_", suffix=".pem")
+        with os.fdopen(fd, "w", encoding="ascii") as f:
+            f.write(pem)
+        try:
+            os.chmod(path, 0o600)
+        except Exception:
+            pass
+        _VAPID_KEY_PATH = path
+        return path
+    except Exception:
+        return None
+
+
+def send_push_to(audience: str, user_key: str, title: str, body: str, link: str = "") -> int:
+    if not PUSH_ENABLED or webpush is None:
+        return 0
+    key_path = _vapid_key_path()
+    if not key_path:
+        return 0
+    db = SessionLocal()
+    sent = 0
+    try:
+        subs = db.query(PushSubscription).filter(PushSubscription.audience == audience,
+                                                 PushSubscription.user_key == str(user_key)).all()
+        if not subs:
+            return 0
+        payload = json.dumps({"title": title or "TeklifMotoru", "body": body or "",
+                              "url": absolute_url(link), "tag": "tm-" + audience},
+                             ensure_ascii=False)
+        for sub in subs:
+            info = {"endpoint": sub.endpoint, "keys": {"p256dh": sub.p256dh, "auth": sub.auth}}
+            try:
+                webpush(subscription_info=info, data=payload, vapid_private_key=key_path,
+                        vapid_claims={"sub": VAPID_SUBJECT}, timeout=6)
+                sent += 1
+            except Exception as exc:
+                status = getattr(exc, "status_code", None)
+                if status is None:
+                    status = getattr(getattr(exc, "response", None), "status_code", None)
+                if status in (404, 410):
+                    try:
+                        db.delete(sub)
+                        db.commit()
+                    except Exception:
+                        db.rollback()
+    finally:
+        db.close()
+    return sent
+
+
 # ---------- APP ----------
-APP_VERSION = "0.17.0"
+APP_VERSION = "0.18.0"
 CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", APP_BASE_URL).split(",") if o.strip()]
 app = FastAPI(title="TeklifMotoru API", version=APP_VERSION,
               docs_url=None, redoc_url=None, openapi_url=None)
@@ -746,7 +875,12 @@ async def security_headers(request: Request, call_next):
 @app.get("/health")
 def health():
     return {"ok": True, "version": APP_VERSION, "database": engine.name,
-            "email_enabled": bool(RESEND_API_KEY)}
+            "email_enabled": bool(RESEND_API_KEY), "push_enabled": PUSH_ENABLED}
+
+
+@app.get("/api/push/config")
+def push_config():
+    return {"enabled": PUSH_ENABLED, "public_key": VAPID_PUBLIC_KEY if PUSH_ENABLED else ""}
 
 # ---------- KOBİ AUTH ----------
 @app.post("/api/auth/register")
@@ -779,6 +913,36 @@ def login(data: SmeLogin, db: Session = Depends(get_db)):
 def logout_sme(sme: Sme = Depends(get_current_sme), db: Session = Depends(get_db)):
     _bump_session_version(db, "sme", str(sme.id))
     db.commit()
+    return {"ok": True}
+
+
+@app.post("/api/auth/change-password")
+def change_sme_password(data: PasswordChangeInput, sme: Sme = Depends(get_current_sme),
+                        db: Session = Depends(get_db)):
+    if not verify_password(data.current_password, sme.hashed_password):
+        raise HTTPException(status_code=400, detail="Mevcut şifre hatalı.")
+    if data.current_password == data.new_password:
+        raise HTTPException(status_code=400, detail="Yeni şifre mevcut şifreyle aynı olamaz.")
+    validate_password(data.new_password)
+    sme.hashed_password = hash_password(data.new_password)
+    _bump_session_version(db, "sme", str(sme.id))
+    db.query(PasswordResetToken).filter(PasswordResetToken.email == sme.email,
+                                        PasswordResetToken.used == False).update({"used": True})
+    db.commit()
+    return {"ok": True, "token": create_token(sme.id, db)}
+
+
+@app.post("/api/notifications/push/subscribe")
+def subscribe_sme_push(data: PushSubscriptionInput, sme: Sme = Depends(get_current_sme),
+                       db: Session = Depends(get_db)):
+    _save_push_subscription(db, "sme", str(sme.id), data)
+    return {"ok": True}
+
+
+@app.post("/api/notifications/push/unsubscribe")
+def unsubscribe_sme_push(data: PushUnsubscribeInput, sme: Sme = Depends(get_current_sme),
+                         db: Session = Depends(get_db)):
+    _delete_push_subscription(db, "sme", str(sme.id), data.endpoint)
     return {"ok": True}
 
 
@@ -1543,6 +1707,43 @@ def supplier_login(data: SupplierAuth, db: Session = Depends(get_db)):
 def logout_supplier(email: str = Depends(get_current_supplier_email), db: Session = Depends(get_db)):
     _bump_session_version(db, "supplier", email)
     db.commit()
+    return {"ok": True}
+
+
+@app.post("/api/supplier/change-password")
+def change_supplier_password(data: PasswordChangeInput,
+                             email: str = Depends(get_current_supplier_email),
+                             db: Session = Depends(get_db)):
+    sups = db.query(Supplier).filter(Supplier.email == email).all()
+    if not sups or not any(verify_password(data.current_password, s.password_hash) for s in sups):
+        raise HTTPException(status_code=400, detail="Mevcut şifre hatalı.")
+    if data.current_password == data.new_password:
+        raise HTTPException(status_code=400, detail="Yeni şifre mevcut şifreyle aynı olamaz.")
+    validate_password(data.new_password)
+    hp = hash_password(data.new_password)
+    for s in sups:
+        s.password_hash = hp
+    _bump_session_version(db, "supplier", email)
+    db.query(PasswordResetToken).filter(PasswordResetToken.email == email,
+                                        PasswordResetToken.role == "supplier",
+                                        PasswordResetToken.used == False).update({"used": True})
+    db.commit()
+    return {"ok": True, "token": create_supplier_token(email, db)}
+
+
+@app.post("/api/supplier/notifications/push/subscribe")
+def subscribe_supplier_push(data: PushSubscriptionInput,
+                            email: str = Depends(get_current_supplier_email),
+                            db: Session = Depends(get_db)):
+    _save_push_subscription(db, "supplier", email, data)
+    return {"ok": True}
+
+
+@app.post("/api/supplier/notifications/push/unsubscribe")
+def unsubscribe_supplier_push(data: PushUnsubscribeInput,
+                              email: str = Depends(get_current_supplier_email),
+                              db: Session = Depends(get_db)):
+    _delete_push_subscription(db, "supplier", email, data.endpoint)
     return {"ok": True}
 
 @app.get("/api/supplier/panel")
@@ -2595,11 +2796,28 @@ button.detail-back:hover { background: #f1f5f9; box-shadow: none; transform: non
 <div id="onboarding-steps" style="margin-top:10px;"></div>
 <button type="button" id="onboarding-action" style="margin-top:8px;"></button>
 </div>
+<details id="account-card" class="card" style="padding:16px 18px;">
+<summary style="cursor:pointer;font-weight:700;">🔐 Hesabım ve şifre değiştirme</summary>
+<div style="margin-top:12px;">
+<p class="muted" style="margin-top:0;">Giriş e-postası: <strong id="account-email"></strong></p>
+<form id="change-pw-form">
+<label>Mevcut şifre <input type="password" id="pw-current" required autocomplete="current-password"/></label>
+<label>Yeni şifre <input type="password" id="pw-new" required autocomplete="new-password"/><div id="pw-rules" class="tm-pw-rules"></div></label>
+<label>Yeni şifre (tekrar) <input type="password" id="pw-new2" required autocomplete="new-password"/></label>
+<button type="submit">Şifremi Değiştir</button>
+</form>
+<p class="muted" style="margin-bottom:0;">Şifreniz değişince diğer cihazlardaki oturumlar kapanır.</p>
+</div>
+</details>
 <div id="notif-panel" class="card" hidden style="padding:16px 18px;">
 <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
 <strong>Bildirimler</strong>
+<div style="display:flex;gap:8px;flex-wrap:wrap;">
 <button type="button" style="background:#e2e8f0;color:#334155;box-shadow:none;" onclick="markAllRead()">Tümünü Okundu Say</button>
+<button type="button" id="sme-push-btn" style="background:#0f172a;box-shadow:none;">Bildirimleri Aç</button>
 </div>
+</div>
+<p id="sme-push-status" class="muted" style="margin:6px 0 0;"></p>
 <div id="notif-list"></div>
 </div>
 <div id="rfqs-view">
@@ -2703,7 +2921,7 @@ document.getElementById("forgot-form").onsubmit=async(e)=>{e.preventDefault();co
 document.getElementById("password").addEventListener("input",function(){TMUI.renderPasswordRules(document.getElementById("kobi-pw-rules"),this.value);});
 TMUI.renderPasswordRules(document.getElementById("kobi-pw-rules"),"");
 async function logout(){try{if(token)await api("/auth/logout",{method:"POST"});}catch(e){}token=null;localStorage.clear();document.getElementById("auth-view").hidden=false;document.getElementById("app-view").hidden=true;document.getElementById("userbar").innerHTML="";const em=document.getElementById("email");if(em)em.value="";const pw=document.getElementById("password");if(pw)pw.value="";const af=document.getElementById("auth-form");if(af)af.hidden=false;const ff=document.getElementById("forgot-form");if(ff)ff.hidden=true;const sf=document.getElementById("show-forgot");if(sf)sf.hidden=false;const tabs=document.querySelector("#auth-view .tabs");if(tabs)tabs.hidden=false;}
-function showApp(){document.getElementById("auth-view").hidden=true;document.getElementById("app-view").hidden=false;const sme=JSON.parse(localStorage.getItem("sme")||"{}");document.getElementById("userbar").innerHTML=`<span class="chip">KOBİ Paneli</span><span class="company">${escHtml(sme.company_name||"")}</span><button class="notif-bell" aria-label="Bildirimler" onclick="toggleNotifications()">🔔 <span id="notif-count"></span></button><button onclick="logout()">Çıkış</button>`;loadRfqs();loadSuppliers();loadNotifications();if(location.hash&&location.hash.startsWith("#rfq-"))setTimeout(()=>openKobiDeepLink("/kobi"+location.hash).catch(()=>{}),200)}
+function showApp(){document.getElementById("auth-view").hidden=true;document.getElementById("app-view").hidden=false;const sme=JSON.parse(localStorage.getItem("sme")||"{}");document.getElementById("userbar").innerHTML=`<span class="chip">KOBİ Paneli</span><span class="company">${escHtml(sme.company_name||"")}</span><button class="notif-bell" aria-label="Bildirimler" onclick="toggleNotifications()">🔔 <span id="notif-count"></span></button><button onclick="logout()">Çıkış</button>`;loadRfqs();loadSuppliers();loadNotifications();const accEmail=document.getElementById("account-email");if(accEmail)accEmail.textContent=sme.email||"";TMUI.initPush({api:api,buttonId:"sme-push-btn",statusId:"sme-push-status",subscribeUrl:"/notifications/push/subscribe",unsubscribeUrl:"/notifications/push/unsubscribe"});if(location.hash&&location.hash.startsWith("#rfq-"))setTimeout(()=>openKobiDeepLink("/kobi"+location.hash).catch(()=>{}),200)}
 document.querySelectorAll(".tab[data-view]").forEach(btn=>{btn.onclick=()=>{document.querySelectorAll(".tab[data-view]").forEach(b=>b.classList.remove("active"));btn.classList.add("active");const v=btn.dataset.view;document.getElementById("rfqs-view").hidden=v!=="rfqs";document.getElementById("suppliers-view").hidden=v!=="suppliers";document.getElementById("directory-view").hidden=v!=="directory";if(v==="directory")loadDirectory()}});
 function addItemRow(){const wrap=document.getElementById("items");const row=h("div",{class:"item-row"},h("input",{placeholder:"Ürün adı",class:"i-name"}),h("input",{type:"number",placeholder:"Miktar",class:"i-qty",step:"0.01"}),h("input",{placeholder:"Birim",class:"i-unit",value:"adet"}),h("button",{type:"button",onclick:()=>row.remove()},"×"));wrap.appendChild(row)}
 document.getElementById("add-item").onclick=addItemRow;addItemRow();
@@ -3298,6 +3516,26 @@ async function loadNotifications(){
   }catch(err){list.innerHTML=`<p class="err">${escHtml(err.message)}</p>`}
 }
 async function markAllRead(){try{await api("/notifications/read-all",{method:"POST"});loadNotifications()}catch(err){alert(err.message)}}
+document.getElementById("pw-new").addEventListener("input",function(){TMUI.renderPasswordRules(document.getElementById("pw-rules"),this.value);});
+TMUI.renderPasswordRules(document.getElementById("pw-rules"),"");
+document.getElementById("change-pw-form").addEventListener("submit",async(e)=>{
+  e.preventDefault();
+  const cur=document.getElementById("pw-current").value;
+  const np=document.getElementById("pw-new").value;
+  const np2=document.getElementById("pw-new2").value;
+  if(np!==np2){alert("Girdiğiniz yeni şifreler aynı değil.");return;}
+  const errs=passwordErrors(np);
+  if(errs.length){alert("Şifre kuralları: "+errs.join(", ")+".");return;}
+  const btn=e.target.querySelector("button[type=submit]");
+  TMUI.busy(btn,true,"Değiştiriliyor...");
+  try{
+    const data=await api("/auth/change-password",{method:"POST",body:JSON.stringify({current_password:cur,new_password:np})});
+    token=data.token;localStorage.setItem("token",token);
+    e.target.reset();TMUI.renderPasswordRules(document.getElementById("pw-rules"),"");
+    TMUI.busy(btn,false);
+    alert("Şifreniz değiştirildi. Diğer cihazlardaki oturumlar kapatıldı.");
+  }catch(err){TMUI.busy(btn,false);alert(err.message);}
+});
 document.getElementById("rfq-category-filter").innerHTML += CATEGORIES.map(c=>`<option value="${c.key}">${c.label}</option>`).join("");
 ["rfq-search","rfq-status-filter","rfq-category-filter","rfq-date-filter"].forEach(id=>document.getElementById(id).addEventListener("input",renderRfqList));
 document.getElementById("supplier-search").addEventListener("input",renderSupplierList);
@@ -4286,6 +4524,8 @@ main { max-width: 960px; }
 </div>
 <div class="card" data-sup-section="notifications">
 <h2>Bildirimler <span id="sup-notif-count" class="badge" style="vertical-align:middle;"></span></h2>
+<button type="button" id="sup-push-btn" style="background:#0f172a;box-shadow:none;">Bildirimleri Aç</button>
+<p id="sup-push-status" class="muted" style="margin:6px 0 0;"></p>
 <div id="portal-notif-list"></div>
 </div>
 <div class="card" data-sup-section="profile">
@@ -4293,6 +4533,16 @@ main { max-width: 960px; }
 <p class="muted">Sadece seçtiğiniz kategorilerdeki teklif talepleri size gösterilir.</p>
 <div id="portal-categories" style="display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;margin-bottom:10px;"></div>
 <button type="button" id="save-categories">Kategorileri Kaydet</button>
+</div>
+<div class="card" data-sup-section="profile">
+<h2>Şifre Değiştir</h2>
+<form id="sup-change-pw-form">
+<label>Mevcut şifre <input type="password" id="sup-pw-current" required autocomplete="current-password"/></label>
+<label>Yeni şifre <input type="password" id="sup-pw-new" required autocomplete="new-password"/><div id="sup-pw-rules" class="tm-pw-rules"></div></label>
+<label>Yeni şifre (tekrar) <input type="password" id="sup-pw-new2" required autocomplete="new-password"/></label>
+<button type="submit">Şifremi Değiştir</button>
+</form>
+<p class="muted" style="margin-bottom:0;">Şifreniz değişince diğer cihazlardaki oturumlar kapanır.</p>
 </div>
 <div class="card" data-sup-section="incoming">
 <h2>Size Gelen Teklif Talepleri <span id="incoming-unread" class="badge" style="vertical-align:middle;"></span></h2>
@@ -4357,12 +4607,33 @@ document.getElementById("sup-forgot-form").onsubmit=async(e)=>{e.preventDefault(
 async function logout(){try{if(token)await api("/supplier/logout",{method:"POST"});}catch(e){}token=null;localStorage.removeItem("sup_token");localStorage.removeItem("sup_name");location.reload()}
 function setSupTab(name){document.querySelectorAll("#sup-tabbar button").forEach(b=>b.classList.toggle("active",b.dataset.supTab===name));document.querySelectorAll("#panel-view [data-sup-section]").forEach(c=>c.classList.toggle("sup-active",c.dataset.supSection===name));}
 document.querySelectorAll("#sup-tabbar button").forEach(b=>b.addEventListener("click",()=>setSupTab(b.dataset.supTab)));
+document.getElementById("sup-pw-new").addEventListener("input",function(){TMUI.renderPasswordRules(document.getElementById("sup-pw-rules"),this.value);});
+TMUI.renderPasswordRules(document.getElementById("sup-pw-rules"),"");
+document.getElementById("sup-change-pw-form").addEventListener("submit",async(e)=>{
+  e.preventDefault();
+  const cur=document.getElementById("sup-pw-current").value;
+  const np=document.getElementById("sup-pw-new").value;
+  const np2=document.getElementById("sup-pw-new2").value;
+  if(np!==np2){alert("Girdiğiniz yeni şifreler aynı değil.");return;}
+  const errs=passwordErrors(np);
+  if(errs.length){alert("Şifre kuralları: "+errs.join(", ")+".");return;}
+  const btn=e.target.querySelector("button[type=submit]");
+  TMUI.busy(btn,true,"Değiştiriliyor...");
+  try{
+    const data=await api("/supplier/change-password",{method:"POST",body:JSON.stringify({current_password:cur,new_password:np})});
+    token=data.token;localStorage.setItem("sup_token",token);
+    e.target.reset();TMUI.renderPasswordRules(document.getElementById("sup-pw-rules"),"");
+    TMUI.busy(btn,false);
+    alert("Şifreniz değiştirildi. Diğer cihazlardaki oturumlar kapatıldı.");
+  }catch(err){TMUI.busy(btn,false);alert(err.message);}
+});
 async function loadPanel() {
   document.getElementById("auth-view").hidden = true;
   document.getElementById("panel-view").hidden = false;
   if(!document.querySelector("#panel-view .sup-active")) setSupTab("incoming");
   document.getElementById("userbar").innerHTML = `<span>${escHtml(localStorage.getItem("sup_name") || "")}</span> <button onclick="logout()">Çıkış</button>`;
   loadSupplierNotifications();
+  TMUI.initPush({api:api,buttonId:"sup-push-btn",statusId:"sup-push-status",subscribeUrl:"/supplier/notifications/push/subscribe",unsubscribeUrl:"/supplier/notifications/push/unsubscribe"});
   const data = await api("/supplier/panel");
   const ratingEl = document.getElementById("supplier-rating");
   const ratingBadge = document.getElementById("supplier-rating-badge");
@@ -4751,7 +5022,87 @@ UI_JS = r"""(function () {
       container.appendChild(row);
     });
   }
-  window.TMUI = { toast, confirm: window.uiConfirm, prompt: window.uiPrompt, enhancePasswordInputs, renderPasswordRules, passwordRuleState };
+  function urlBase64ToUint8Array(base64String) {
+    const padding = "=".repeat((4 - base64String.length % 4) % 4);
+    const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+    const rawData = window.atob(base64);
+    const outputArray = new Uint8Array(rawData.length);
+    for (let i = 0; i < rawData.length; ++i) outputArray[i] = rawData.charCodeAt(i);
+    return outputArray;
+  }
+  async function initPush(opts) {
+    if (!opts) return;
+    const btn = document.getElementById(opts.buttonId);
+    const status = document.getElementById(opts.statusId);
+    if (!btn || btn.dataset.pushInit === "1") return;
+    btn.dataset.pushInit = "1";
+    const supported = ("serviceWorker" in navigator) && ("PushManager" in window) && ("Notification" in window);
+    if (!supported) {
+      btn.textContent = "Bu cihaz desteklemiyor";
+      btn.disabled = true;
+      if (status) status.textContent = "Tarayıcı bildirimleri desteklemiyor.";
+      return;
+    }
+    if (Notification.permission === "denied") {
+      btn.textContent = "Bildirimler engelli";
+      btn.disabled = true;
+      if (status) status.textContent = "Bildirim iznini tarayıcı ayarlarından açabilirsin.";
+      return;
+    }
+    let cfg = { enabled: false, public_key: "" };
+    try { cfg = await opts.api("/push/config"); } catch (e) {}
+    if (!cfg || !cfg.enabled || !cfg.public_key) {
+      btn.textContent = "Cihaz bildirimleri henüz kapalı";
+      btn.disabled = true;
+      if (status) status.textContent = "Sunucuda bildirim ayarları yapılandırılmadı.";
+      return;
+    }
+    async function currentSub() {
+      try {
+        const reg = await navigator.serviceWorker.ready;
+        return await reg.pushManager.getSubscription();
+      } catch (e) { return null; }
+    }
+    async function refresh() {
+      const sub = await currentSub();
+      if (Notification.permission === "granted" && sub) {
+        try { await opts.api(opts.subscribeUrl, { method: "POST", body: JSON.stringify(sub.toJSON()) }); } catch (e) {}
+        btn.textContent = "Bildirimleri Kapat";
+        if (status) status.textContent = "Bu cihazda bildirimler açık.";
+      } else {
+        btn.textContent = "Bildirimleri Aç";
+        if (status) status.textContent = "Yeni teklif ve mesajlarda bu cihaza bildirim gelsin.";
+      }
+      btn.disabled = false;
+    }
+    btn.addEventListener("click", async function () {
+      if (btn.dataset.pushBusy === "1") return;
+      btn.dataset.pushBusy = "1";
+      btn.disabled = true;
+      try {
+        const reg = await navigator.serviceWorker.ready;
+        let sub = await reg.pushManager.getSubscription();
+        if (sub) {
+          await opts.api(opts.unsubscribeUrl, { method: "POST", body: JSON.stringify({ endpoint: sub.endpoint }) });
+          await sub.unsubscribe();
+          if (status) status.textContent = "Bu cihazda bildirimler kapatıldı.";
+        } else {
+          const perm = await Notification.requestPermission();
+          if (perm !== "granted") throw new Error("Bildirim izni verilmedi.");
+          sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(cfg.public_key) });
+          await opts.api(opts.subscribeUrl, { method: "POST", body: JSON.stringify(sub.toJSON()) });
+          if (status) status.textContent = "Bildirimler açıldı.";
+        }
+      } catch (e) {
+        if (status) status.textContent = e.message || "Bildirim ayarı yapılamadı.";
+      } finally {
+        btn.dataset.pushBusy = "";
+        await refresh().catch(function () { btn.disabled = false; });
+      }
+    });
+    await refresh();
+  }
+  window.TMUI = { toast, confirm: window.uiConfirm, prompt: window.uiPrompt, enhancePasswordInputs, renderPasswordRules, passwordRuleState, initPush };
   window.TMUI.busy = function (btn, busy, text) {
     if (!btn) return;
     if (busy) {
@@ -5772,7 +6123,7 @@ a{color:#2563eb;font-size:13.5px;font-weight:600;text-decoration:none}
 </body>
 </html>"""
 
-SW_JS = r"""const CACHE = 'teklifmotoru-v3';
+SW_JS = r"""const CACHE = 'teklifmotoru-v4';
 const CORE = ['/', '/kobi', '/tedarikci', '/cevrimdisi', '/ui.js', '/app.js', '/manifest.json', '/icon-192.png', '/icon-512.png'];
 
 self.addEventListener('install', (event) => {
@@ -5831,6 +6182,35 @@ self.addEventListener('fetch', (event) => {
       return new Response('', { status: 503 });
     })
   );
+});
+
+self.addEventListener('push', (event) => {
+  let data = { title: 'TeklifMotoru', body: 'Yeni bir bildiriminiz var.', url: '/', tag: 'tm' };
+  try {
+    if (event.data) data = Object.assign(data, event.data.json());
+  } catch (e) {
+    if (event.data) data.body = event.data.text();
+  }
+  event.waitUntil(self.registration.showNotification(data.title || 'TeklifMotoru', {
+    body: data.body || '',
+    icon: '/icon-192.png',
+    badge: '/icon-192.png',
+    tag: data.tag || undefined,
+    data: { url: data.url || '/' }
+  }));
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const raw = (event.notification.data && event.notification.data.url) || '/';
+  const target = new URL(raw, self.location.origin).href;
+  event.waitUntil((async () => {
+    const wins = await clients.matchAll({ type: 'window', includeUncontrolled: true });
+    for (const c of wins) {
+      if (c.url === target) { await c.focus(); return; }
+    }
+    await clients.openWindow(target);
+  })());
 });"""
 
 MANIFEST = {
