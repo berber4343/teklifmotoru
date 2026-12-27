@@ -464,6 +464,7 @@ def rfq_dict(rfq: Rfq, db: Session) -> dict:
         "category": rfq.category,
         "category_label": CATEGORY_LABELS.get(rfq.category, rfq.category),
         "deadline": rfq.deadline.isoformat() if rfq.deadline else None,
+        "created_at": rfq.created_at.isoformat() if rfq.created_at else None,
         "status": rfq.status,
         "weights": {"price": rfq.weight_price, "payment": rfq.weight_payment,
                     "delivery": rfq.weight_delivery, "shipping": rfq.weight_shipping},
@@ -576,7 +577,7 @@ def send_notification_email(to_email: Optional[str], title: str, body: str, link
 
 
 # ---------- APP ----------
-APP_VERSION = "0.11.0"
+APP_VERSION = "0.12.0"
 app = FastAPI(title="TeklifMotoru API", version=APP_VERSION)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True,
                    allow_methods=["*"], allow_headers=["*"])
@@ -2044,7 +2045,10 @@ hr { border: none; border-top: 1px solid var(--line); margin: 18px 0; }
 <form id="auth-form">
 <label>E-posta <input type="email" id="email" required/></label>
 <label>Şifre <input type="password" id="password" autocomplete="current-password" required/></label>
-<div id="kobi-pw-hint" class="muted" hidden style="margin-top:-8px;margin-bottom:10px;">Şifre kuralları: en az 8 karakter, bir büyük harf, bir küçük harf, bir rakam ve bir özel karakter.</div>
+<div id="kobi-pw-hint" class="muted" hidden style="margin-top:-8px;margin-bottom:10px;">
+<div>Şifre kuralları:</div>
+<div id="kobi-pw-rules" class="tm-pw-rules"></div>
+</div>
 <label id="company-row">Şirket Adı <input type="text" id="company_name"/></label>
 <button type="submit">Devam Et</button>
 </form>
@@ -2063,6 +2067,14 @@ hr { border: none; border-top: 1px solid var(--line); margin: 18px 0; }
 <button class="tab" data-view="suppliers">Tedarikçiler</button>
 <button class="tab" data-view="directory">Tedarikçi Dizini</button>
 </nav>
+<div id="onboarding-card" class="card" hidden style="padding:18px 20px;">
+<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+<strong>🚀 İlk kullanım adımları</strong>
+<span id="onboarding-progress" class="badge pending"></span>
+</div>
+<div id="onboarding-steps" style="margin-top:10px;"></div>
+<button type="button" id="onboarding-action" style="margin-top:8px;"></button>
+</div>
 <div id="notif-panel" class="card" hidden style="padding:16px 18px;">
 <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
 <strong>Bildirimler</strong>
@@ -2099,7 +2111,14 @@ hr { border: none; border-top: 1px solid var(--line); margin: 18px 0; }
 <button type="submit">Talep Oluştur</button>
 </form>
 </div>
-<div class="card"><h2>RFQ Listesi</h2><div id="rfq-list"></div></div>
+<div class="card"><h2>RFQ Listesi</h2>
+<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:end;margin-bottom:8px;">
+<label style="flex:1;min-width:190px;margin:0;">Ara <input type="text" id="rfq-search" placeholder="Başlık veya açıklama ara"/></label>
+<label style="min-width:170px;margin:0;">Durum <select id="rfq-status-filter"><option value="">Tümü</option><option value="open">Açık</option><option value="awarded">Kazanan seçildi</option></select></label>
+<label style="min-width:180px;margin:0;">Kategori <select id="rfq-category-filter"><option value="">Tüm kategoriler</option></select></label>
+<label style="min-width:160px;margin:0;">Tarih <select id="rfq-date-filter"><option value="">Tümü</option><option value="7">Son 7 gün</option><option value="30">Son 30 gün</option></select></label>
+</div>
+<div id="rfq-list"></div></div>
 <div class="card" id="rfq-detail" hidden></div>
 </div>
 <div id="suppliers-view" hidden>
@@ -2116,7 +2135,9 @@ hr { border: none; border-top: 1px solid var(--line); margin: 18px 0; }
 <button type="submit">Ekle</button>
 </form>
 </div>
-<div class="card"><h2>Tedarikçilerim ve Dizin</h2><div id="supplier-list"></div></div>
+<div class="card"><h2>Tedarikçilerim ve Dizin</h2>
+<label>Ara <input type="text" id="supplier-search" placeholder="Firma, e-posta, telefon, şehir veya kategori ara"/></label>
+<div id="supplier-list"></div></div>
 </div>
 <div id="directory-view" hidden>
 <div class="card">
@@ -2133,9 +2154,10 @@ hr { border: none; border-top: 1px solid var(--line); margin: 18px 0; }
 </section>
 <footer style="text-align:center;color:#64748b;font-size:12px;margin-top:24px;padding:12px;"><a href="/kvkk">KVKK</a> · <a href="/gizlilik">Gizlilik</a> · <a href="/kullanim-sartlari">Kullanım Şartları</a></footer>
 </main>
+<script src="/ui.js"></script>
 <script>
 const CATEGORIES = [{"key": "sebze_meyve", "label": "Sebze & Meyve"}, {"key": "et_tavuk", "label": "Et & Tavuk"}, {"key": "sut_urunleri", "label": "Süt Ürünleri"}, {"key": "temizlik", "label": "Temizlik & Hijyen"}, {"key": "ambalaj", "label": "Ambalaj"}, {"key": "kuru_gida", "label": "Kuru Gıda"}, {"key": "icecek", "label": "İçecek"}, {"key": "diger", "label": "Diğer"}];
-const API="/api";let token=localStorage.getItem("token");let currentView="login";let currentRfq=null;
+const API="/api";let token=localStorage.getItem("token");let currentView="login";let currentRfq=null;let messageUnreadOnly=false;let allRfqs=[];let allSuppliers=[];
 function h(tag,attrs={},...children){const el=document.createElement(tag);for(const[k,v]of Object.entries(attrs)){if(k==="class")el.className=v;else if(k.startsWith("on"))el.addEventListener(k.slice(2),v);else el.setAttribute(k,v)}for(const c of children){if(typeof c==="string")el.appendChild(document.createTextNode(c));else if(c)el.appendChild(c)}return el}
 async function api(path,opts={}){const headers={"Content-Type":"application/json",...(opts.headers||{})};if(token)headers["Authorization"]="Bearer "+token;const res=await fetch(API+path,{...opts,headers});const text=await res.text();let data;try{data=JSON.parse(text)}catch{data={detail:text}}if(!res.ok){if(res.status===401&&token){localStorage.removeItem("token");localStorage.removeItem("sme");location.reload();return new Promise(()=>{});}throw new Error(Array.isArray(data.detail)?data.detail.map(x=>x.msg||JSON.stringify(x)).join("; "):(data.detail||"İstek başarısız"));}return data}
 
@@ -2152,12 +2174,14 @@ function passwordErrors(pw) {
 
 document.querySelectorAll(".tab[data-tab]").forEach(btn=>{btn.onclick=()=>{document.querySelectorAll(".tab[data-tab]").forEach(b=>b.classList.remove("active"));btn.classList.add("active");currentView=btn.dataset.tab;document.getElementById("company-row").style.display=currentView==="register"?"":"none";document.getElementById("kobi-pw-hint").hidden=currentView!=="register"}});
 document.getElementById("company-row").style.display="none";
-document.getElementById("auth-form").onsubmit=async(e)=>{e.preventDefault();const email=document.getElementById("email").value;const password=document.getElementById("password").value;if(currentView==="register"){const errs=passwordErrors(password);if(errs.length){alert("Şifre kuralları: "+errs.join(", ")+".");return;}}try{let data;if(currentView==="register"){const company_name=document.getElementById("company_name").value;data=await api("/auth/register",{method:"POST",body:JSON.stringify({email,password,company_name})})}else{data=await api("/auth/login",{method:"POST",body:JSON.stringify({email,password})})}token=data.token;localStorage.setItem("token",token);localStorage.setItem("sme",JSON.stringify(data.sme));showApp()}catch(err){alert(err.message)}};
+document.getElementById("auth-form").onsubmit=async(e)=>{e.preventDefault();const email=document.getElementById("email").value;const password=document.getElementById("password").value;if(currentView==="register"){const errs=passwordErrors(password);if(errs.length){alert("Şifre kuralları: "+errs.join(", ")+".");return;}}const btn=e.target.querySelector('button[type=submit]');TMUI.busy(btn,true);try{let data;if(currentView==="register"){const company_name=document.getElementById("company_name").value;data=await api("/auth/register",{method:"POST",body:JSON.stringify({email,password,company_name})})}else{data=await api("/auth/login",{method:"POST",body:JSON.stringify({email,password})})}token=data.token;localStorage.setItem("token",token);localStorage.setItem("sme",JSON.stringify(data.sme));TMUI.busy(btn,false);showApp()}catch(err){alert(err.message);TMUI.busy(btn,false)}};
 document.getElementById("show-forgot").onclick=()=>{document.getElementById("auth-form").hidden=true;document.getElementById("show-forgot").hidden=true;document.querySelector("#auth-view .tabs").hidden=true;document.getElementById("forgot-form").hidden=false;document.getElementById("forgot-msg").textContent="";};
 document.getElementById("hide-forgot").onclick=()=>{document.getElementById("auth-form").hidden=false;document.getElementById("show-forgot").hidden=false;document.querySelector("#auth-view .tabs").hidden=false;document.getElementById("forgot-form").hidden=true;};
 document.getElementById("forgot-form").onsubmit=async(e)=>{e.preventDefault();const email=document.getElementById("forgot_email").value;const msg=document.getElementById("forgot-msg");try{const data=await api("/auth/forgot-password",{method:"POST",body:JSON.stringify({email})});msg.textContent=data.email_enabled?"Eğer bu e-posta kayıtlıysa 30 dakika geçerli sıfırlama bağlantısı gönderildi. Gelen kutunuzu ve spam klasörünü kontrol edin.":"Otomatik e-posta şu an kapalı. Şifre sıfırlama için TeklifMotoru yöneticisiyle iletişime geçin.";}catch(err){msg.textContent=err.message;}};
+document.getElementById("password").addEventListener("input",function(){TMUI.renderPasswordRules(document.getElementById("kobi-pw-rules"),this.value);});
+TMUI.renderPasswordRules(document.getElementById("kobi-pw-rules"),"");
 function logout(){token=null;localStorage.clear();document.getElementById("auth-view").hidden=false;document.getElementById("app-view").hidden=true;document.getElementById("userbar").innerHTML=""}
-function showApp(){document.getElementById("auth-view").hidden=true;document.getElementById("app-view").hidden=false;const sme=JSON.parse(localStorage.getItem("sme")||"{}");document.getElementById("userbar").innerHTML=`<span class="chip">KOBİ Paneli</span><span class="company">${sme.company_name||""}</span><button class="notif-bell" onclick="toggleNotifications()">🔔 <span id="notif-count"></span></button><button onclick="logout()">Çıkış</button>`;loadRfqs();loadSuppliers();loadNotifications();if(location.hash&&location.hash.startsWith("#rfq-"))setTimeout(()=>openKobiDeepLink("/kobi"+location.hash).catch(()=>{}),200)}
+function showApp(){document.getElementById("auth-view").hidden=true;document.getElementById("app-view").hidden=false;const sme=JSON.parse(localStorage.getItem("sme")||"{}");document.getElementById("userbar").innerHTML=`<span class="chip">KOBİ Paneli</span><span class="company">${sme.company_name||""}</span><button class="notif-bell" aria-label="Bildirimler" onclick="toggleNotifications()">🔔 <span id="notif-count"></span></button><button onclick="logout()">Çıkış</button>`;loadRfqs();loadSuppliers();loadNotifications();if(location.hash&&location.hash.startsWith("#rfq-"))setTimeout(()=>openKobiDeepLink("/kobi"+location.hash).catch(()=>{}),200)}
 document.querySelectorAll(".tab[data-view]").forEach(btn=>{btn.onclick=()=>{document.querySelectorAll(".tab[data-view]").forEach(b=>b.classList.remove("active"));btn.classList.add("active");const v=btn.dataset.view;document.getElementById("rfqs-view").hidden=v!=="rfqs";document.getElementById("suppliers-view").hidden=v!=="suppliers";document.getElementById("directory-view").hidden=v!=="directory";if(v==="directory")loadDirectory()}});
 function addItemRow(){const wrap=document.getElementById("items");const row=h("div",{class:"item-row"},h("input",{placeholder:"Ürün adı",class:"i-name"}),h("input",{type:"number",placeholder:"Miktar",class:"i-qty",step:"0.01"}),h("input",{placeholder:"Birim",class:"i-unit",value:"adet"}),h("button",{type:"button",onclick:()=>row.remove()},"×"));wrap.appendChild(row)}
 document.getElementById("add-item").onclick=addItemRow;addItemRow();
@@ -2200,29 +2224,93 @@ document.getElementById("rfq_template").addEventListener("change", function () {
   });
   this.value = "";
 });
-document.getElementById("rfq-form").onsubmit=async(e)=>{e.preventDefault();const items=[...document.querySelectorAll(".item-row")].map(r=>({product_name:r.querySelector(".i-name").value,quantity:parseFloat(r.querySelector(".i-qty").value),unit:r.querySelector(".i-unit").value||"adet"})).filter(i=>i.product_name&&i.quantity>0);if(!items.length){alert("En az bir ürün adı ve geçerli miktar girin.");return}const body={title:document.getElementById("rfq_title").value,description:document.getElementById("rfq_desc").value||null,category:document.getElementById("rfq_category").value,deadline:document.getElementById("rfq_deadline").value?new Date(document.getElementById("rfq_deadline").value).toISOString():null,weight_price:parseFloat(document.getElementById("w_price").value),weight_payment:parseFloat(document.getElementById("w_payment").value),weight_delivery:parseFloat(document.getElementById("w_delivery").value),weight_shipping:parseFloat(document.getElementById("w_shipping").value),items};try{await api("/rfqs",{method:"POST",body:JSON.stringify(body)});e.target.reset();document.getElementById("items").innerHTML="";addItemRow();loadRfqs()}catch(err){alert(err.message)}};
-async function loadRfqs(){
+document.getElementById("rfq-form").onsubmit=async(e)=>{e.preventDefault();const items=[...document.querySelectorAll(".item-row")].map(r=>({product_name:r.querySelector(".i-name").value,quantity:parseFloat(r.querySelector(".i-qty").value),unit:r.querySelector(".i-unit").value||"adet"})).filter(i=>i.product_name&&i.quantity>0);if(!items.length){alert("En az bir ürün adı ve geçerli miktar girin.");return}const submitBtn=e.target.querySelector('button[type=submit]');TMUI.busy(submitBtn,true);const body={title:document.getElementById("rfq_title").value,description:document.getElementById("rfq_desc").value||null,category:document.getElementById("rfq_category").value,deadline:document.getElementById("rfq_deadline").value?new Date(document.getElementById("rfq_deadline").value).toISOString():null,weight_price:parseFloat(document.getElementById("w_price").value),weight_payment:parseFloat(document.getElementById("w_payment").value),weight_delivery:parseFloat(document.getElementById("w_delivery").value),weight_shipping:parseFloat(document.getElementById("w_shipping").value),items};try{await api("/rfqs",{method:"POST",body:JSON.stringify(body)});e.target.reset();document.getElementById("items").innerHTML="";addItemRow();loadRfqs();TMUI.busy(submitBtn,false)}catch(err){alert(err.message);TMUI.busy(submitBtn,false)}};
+function renderRfqList(){
   const list=document.getElementById("rfq-list");
-  try{
-    const rfqs=await api("/rfqs");
-    list.innerHTML="";
-    if(!rfqs.length){list.appendChild(h("p",{},"Henüz talep yok."));return;}
-    rfqs.forEach(r=>{
-      const row=h("div",{class:"row"});
-      const left=h("div",{});
-      left.appendChild(h("strong",{},r.title));
-      const active=r.active_quote_count!==undefined?r.active_quote_count:r.quote_count;
-      const statusText=r.status==="awarded"?"Kazanan seçildi":"Açık";
-      left.appendChild(h("div",{class:"muted"},`${r.category_label||""} · ${r.items.length} kalem · ${active} aktif teklif · ${statusText}`));
-      if(r.unread_messages) left.appendChild(h("span",{class:"badge pending",style:"margin-top:4px;"},`${r.unread_messages} yeni mesaj`));
-      if(r.rejected_quote_count) left.appendChild(h("span",{class:"badge lost",style:"margin-left:6px;margin-top:4px;"},`${r.rejected_quote_count} reddedildi`));
-      row.appendChild(left);
-      row.appendChild(h("button",{type:"button",onclick:()=>openRfq(r.id)},"Detay"));
-      list.appendChild(row);
-    });
-  }catch(err){list.innerHTML=`<p class="err">${err.message}</p>`}
+  const search=(document.getElementById("rfq-search")?.value||"").toLowerCase().trim();
+  const status=document.getElementById("rfq-status-filter")?.value||"";
+  const category=document.getElementById("rfq-category-filter")?.value||"";
+  const days=document.getElementById("rfq-date-filter")?.value||"";
+  const filtered=allRfqs.filter(r=>{
+    if(search && !((r.title||"")+" "+(r.description||"")).toLowerCase().includes(search)) return false;
+    if(status && r.status!==status) return false;
+    if(category && r.category!==category) return false;
+    if(days){ const t=new Date(r.created_at||"").getTime(); if(!Number.isFinite(t) || Date.now()-t > Number(days)*86400000) return false; }
+    return true;
+  });
+  list.innerHTML="";
+  if(!allRfqs.length){list.appendChild(h("p",{},"Henüz talep yok."));return;}
+  if(!filtered.length){list.appendChild(h("p",{class:"muted"},"Filtrelere uygun talep bulunamadı."));return;}
+  filtered.forEach(r=>{
+    const row=h("div",{class:"row"});
+    const left=h("div",{});
+    left.appendChild(h("strong",{},r.title));
+    const active=r.active_quote_count!==undefined?r.active_quote_count:r.quote_count;
+    const statusText=r.status==="awarded"?"Kazanan seçildi":"Açık";
+    left.appendChild(h("div",{class:"muted"},`${r.category_label||""} · ${r.items.length} kalem · ${active} aktif teklif · ${statusText}`));
+    if(r.unread_messages) left.appendChild(h("span",{class:"badge pending",style:"margin-top:4px;"},`${r.unread_messages} yeni mesaj`));
+    if(r.rejected_quote_count) left.appendChild(h("span",{class:"badge lost",style:"margin-left:6px;margin-top:4px;"},`${r.rejected_quote_count} reddedildi`));
+    row.appendChild(left);
+    row.appendChild(h("button",{type:"button",onclick:()=>openRfq(r.id)},"Detay"));
+    list.appendChild(row);
+  });
+}
+async function loadRfqs(){
+  try{ allRfqs=await api("/rfqs"); renderOnboarding(allRfqs); renderRfqList(); }
+  catch(err){ document.getElementById("rfq-list").innerHTML=`<p class="err">${err.message}</p>`; }
+}
+function renderOnboarding(rfqs){
+  const card=document.getElementById("onboarding-card");
+  if(!card) return;
+  const steps=[
+    {key:"rfq", label:"İlk talebinizi oluşturun", done:rfqs.length>0},
+    {key:"link", label:"Bir tedarikçiye teklif linki gönderin", done:rfqs.some(r=>(r.magic_links||[]).length>0)},
+    {key:"quote", label:"Gelen ilk teklifi inceleyin", done:rfqs.some(r=>r.quote_count>0)},
+    {key:"award", label:"Bir teklifi onaylayın", done:rfqs.some(r=>r.status==="awarded")}
+  ];
+  const done=steps.filter(s=>s.done).length;
+  if(done===steps.length){card.hidden=true;return;}
+  card.hidden=false;
+  document.getElementById("onboarding-progress").textContent=done+" / "+steps.length+" tamamlandı";
+  const list=document.getElementById("onboarding-steps");
+  list.innerHTML="";
+  steps.forEach((s,i)=>{
+    const row=h("div",{style:"display:flex;gap:8px;align-items:flex-start;padding:4px 0;"});
+    row.appendChild(h("span",{style:"font-weight:800;color:"+(s.done?"#15803d":"#94a3b8")+"",},s.done?"✓":String(i+1)));
+    row.appendChild(h("span",{class:s.done?"muted":"",style:s.done?"text-decoration:line-through;":""},s.label));
+    list.appendChild(row);
+  });
+  const first=steps.find(s=>!s.done);
+  const btn=document.getElementById("onboarding-action");
+  const labels={rfq:"İlk talebimi oluştur →",link:"Talebi aç ve tedarikçi davet et →",quote:"Gelen teklifi incele →",award:"Teklifi aç ve onayla →"};
+  btn.textContent=labels[first.key]||"Devam et →";
+  btn.onclick=async()=>{
+    if(first.key==="rfq"){
+      const tab=document.querySelector('.tab[data-view="rfqs"]'); if(tab) tab.click();
+      const el=document.getElementById("rfq_title"); if(el){ el.scrollIntoView({behavior:"smooth",block:"center"}); el.focus(); }
+      return;
+    }
+    let rfq=null;
+    if(first.key==="link") rfq=rfqs.find(r=>r.status==="open" && !(r.magic_links||[]).length);
+    else if(first.key==="quote") rfq=rfqs.find(r=>r.status==="open" && (r.magic_links||[]).length>0 && r.quote_count===0);
+    else rfq=rfqs.find(r=>r.status!=="awarded" && r.quote_count>0);
+    if(!rfq){ const l=document.getElementById("rfq-list"); if(l) l.scrollIntoView({behavior:"smooth"}); return; }
+    await openRfq(rfq.id);
+    showDetailTab(first.key==="award"?"offers":"suppliers");
+  };
+}
+function showDetailTab(name) {
+  const detail = document.getElementById("rfq-detail");
+  if (!detail) return;
+  detail.querySelectorAll("[data-detail-tab]").forEach(b => {
+    const active = b.dataset.detailTab === name;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-selected", active ? "true" : "false");
+  });
+  detail.querySelectorAll("[data-detail-panel]").forEach(p => { p.hidden = p.dataset.detailPanel !== name; });
 }
 async function openRfq(id) {
+  messageUnreadOnly = false;
   currentRfq = await api(`/rfqs/${id}`);
   const detail = document.getElementById("rfq-detail");
   detail.hidden = false;
@@ -2236,19 +2324,35 @@ async function openRfq(id) {
   detail.appendChild(itemsList);
 
   const activeOffers = currentRfq.active_quote_count !== undefined ? currentRfq.active_quote_count : currentRfq.quote_count;
-  const summaryBar = h("div", { style: "display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 12px;" });
-  const jumpOffers = h("button", { type: "button", style: "background:#dcfce7;color:#166534;box-shadow:none;" }, "Teklifleri Gör (" + activeOffers + ")");
-  jumpOffers.addEventListener("click", () => { const el=document.getElementById("offer-section"); if(el) el.scrollIntoView({behavior:"smooth",block:"start"}); });
-  const jumpMessages = h("button", { type: "button", style: "background:#dbeafe;color:#1e40af;box-shadow:none;" }, currentRfq.unread_messages ? `Mesajlar (${currentRfq.unread_messages} yeni)` : "Mesajlar");
-  jumpMessages.addEventListener("click", () => { const el=document.getElementById("messages-section"); if(el) el.scrollIntoView({behavior:"smooth",block:"start"}); });
-  const jumpInvite = h("button", { type: "button", style: "background:#e2e8f0;color:#334155;box-shadow:none;" }, "Tedarikçi Davet Et");
-  jumpInvite.addEventListener("click", () => { const el=document.getElementById("invite-section"); if(el) el.scrollIntoView({behavior:"smooth",block:"start"}); });
-  summaryBar.appendChild(jumpOffers); summaryBar.appendChild(jumpMessages); summaryBar.appendChild(jumpInvite);
+  const summaryBar = h("div", { style: "display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 8px;" });
+  summaryBar.appendChild(h("span", { class: "badge quoted" }, "Aktif teklif: " + activeOffers));
+  if (currentRfq.unread_messages) summaryBar.appendChild(h("span", { class: "badge pending" }, currentRfq.unread_messages + " yeni mesaj"));
+  if (currentRfq.award) summaryBar.appendChild(h("span", { class: "badge won" }, "Kazanan: " + currentRfq.award.supplier_name));
   detail.appendChild(summaryBar);
+
+  const offerSection = h("div", { id: "offer-section" });
+  const messagesPanel = h("div", { id: "messages-section" });
+  const suppliersPanel = h("div", { id: "invite-section" });
+  const reportPanel = h("div", { id: "report-section" });
+  const detailTabBar = h("nav", { class: "tabs tm-detail-tabs", role: "tablist", "aria-label": "Talep bölümleri" });
+  detail.appendChild(detailTabBar);
+  const detailTabs = [
+    ["offers", "Teklifler (" + activeOffers + ")", offerSection],
+    ["messages", "Mesajlar" + (currentRfq.unread_messages ? ` (${currentRfq.unread_messages} yeni)` : ""), messagesPanel],
+    ["suppliers", "Tedarikçiler", suppliersPanel],
+    ["report", "Rapor ve İşlemler", reportPanel]
+  ];
+  detailTabs.forEach(([key, label, panel]) => {
+    panel.dataset.detailPanel = key;
+    const tab = h("button", { type: "button", class: "tab", role: "tab", onclick: () => showDetailTab(key) }, label);
+    tab.dataset.detailTab = key;
+    detailTabBar.appendChild(tab);
+    detail.appendChild(panel);
+  });
 
   const duplicateBtn = h("button", { type: "button", style: "background:#0f766e;box-shadow:none;" }, "Bu Talebi Tekrarla");
   duplicateBtn.addEventListener("click", async () => {
-    if (!confirm("Bu talebin ürünleri ve ağırlıklarıyla yeni bir açık talep oluşturulsun mu?")) return;
+    if (!(await uiConfirm("Bu talebin ürünleri ve ağırlıklarıyla yeni bir açık talep oluşturulsun mu?", {title: "Talebi kopyala", confirmText: "Kopyala"}))) return;
     try {
       const copy = await api(`/rfqs/${id}/duplicate`, { method: "POST" });
       alert("Yeni talep oluşturuldu: " + copy.title);
@@ -2262,11 +2366,14 @@ async function openRfq(id) {
     try { await exportRfqCsv(id); }
     catch (err) { alert(err.message); }
   });
-  detail.appendChild(reportBtn);
-  detail.appendChild(csvBtn);
-  detail.appendChild(duplicateBtn);
+  reportPanel.appendChild(h("h3", {}, "Rapor ve İşlemler"));
+  reportPanel.appendChild(h("p", { class: "muted" }, "Teklifleri PDF/Excel olarak indirin, bu talebi kopyalayın veya yönetin."));
+  reportPanel.appendChild(reportBtn);
+  reportPanel.appendChild(csvBtn);
+  reportPanel.appendChild(duplicateBtn);
 
-  detail.appendChild(h("h3", { id: "invite-section" }, "Tedarikçi Seç ve Link Üret"));
+  suppliersPanel.appendChild(h("h3", {}, "Tedarikçi Seç ve Link Üret"));
+  suppliersPanel.appendChild(h("p", { class: "muted" }, "Talep için uygun kategorideki tedarikçileri seçip özel teklif linki oluşturun."));
   const allSups = await api("/suppliers");
   const sups = allSups.filter(s => (s.categories || "").split(",").includes(currentRfq.category));
   const supBox = h("div", { style: "border:1px solid #cbd5e1;padding:10px;border-radius:10px;margin-bottom:10px;background:#f8fafc;" });
@@ -2280,7 +2387,7 @@ async function openRfq(id) {
     supBox.appendChild(lbl);
     checks.push(cb);
   });
-  detail.appendChild(supBox);
+  suppliersPanel.appendChild(supBox);
 
   const linksArea = h("div", { style: "margin-top:10px;" });
   let convList = null, msgThread = null;
@@ -2319,19 +2426,21 @@ async function openRfq(id) {
     });
     if (convList) loadRfqConversations(id, convList, msgThread);
   });
-  detail.appendChild(generateBtn);
-  detail.appendChild(linksArea);
+  suppliersPanel.appendChild(generateBtn);
+  suppliersPanel.appendChild(linksArea);
 
-  detail.appendChild(h("h3", { id: "messages-section" }, "Tedarikçilerle Mesajlaşma"));
-  detail.appendChild(h("p", { class: "muted" }, "Sorular ve cevaplar platform içinde kalır. Fiyat veya teslim süresi revizyonları tedarikçinin teklif formundan güncellenmelidir."));
+  messagesPanel.appendChild(h("h3", {}, "Tedarikçilerle Mesajlaşma"));
+  messagesPanel.appendChild(h("p", { class: "muted" }, "Sorular ve cevaplar platform içinde kalır. Fiyat veya teslim süresi revizyonları tedarikçinin teklif formundan güncellenmelidir."));
+  const unreadFilter = h("input", { type: "checkbox", style: "width:auto;" });
+  unreadFilter.addEventListener("change", () => { messageUnreadOnly = unreadFilter.checked; loadRfqConversations(id, convList, msgThread); });
+  messagesPanel.appendChild(h("label", { class: "checkbox", style: "margin:4px 0 8px;" }, unreadFilter, "Sadece okunmamış sohbetleri göster"));
   convList = h("div", {});
   msgThread = h("div", { style: "margin-top:10px;" });
-  detail.appendChild(convList);
-  detail.appendChild(msgThread);
+  messagesPanel.appendChild(convList);
+  messagesPanel.appendChild(msgThread);
   await loadRfqConversations(id, convList, msgThread);
+  showDetailTab(activeOffers > 0 || currentRfq.quote_count > 0 ? "offers" : "suppliers");
 
-  const offerSection = h("div", {});
-  offerSection.id = "offer-section";
   offerSection.appendChild(h("h3", {}, "Gelen Teklifler ve Puanlar"));
   offerSection.appendChild(h("p", { class: "muted" }, "Teklifler final puanına göre sıralanır. Sistem önerisi yol gösterir; nihai kararı siz verirsiniz. Onaylamak için Onayla, yeniden teklif istemek için Reddet'i kullanın."));
   const [scoreRes, quotesRes] = await Promise.all([api(`/rfqs/${id}/score`), api(`/rfqs/${id}/quotes`)]);
@@ -2400,7 +2509,7 @@ async function openRfq(id) {
       if (currentRfq.status !== "awarded") {
         const acceptBtn = h("button", { type: "button", style: "background:#16a34a;" }, "✅ Onayla");
         acceptBtn.addEventListener("click", async () => {
-          if (!confirm(`${s.supplier_name} teklifi onaylansın mı? Bu seçimle talep kapanır ve diğer tedarikçiler bilgilendirilir.`)) return;
+          if (!(await uiConfirm(`${s.supplier_name} teklifi onaylansın mı? Bu seçimle talep kapanır ve diğer tedarikçiler bilgilendirilir.`, {title: "Teklifi onayla", confirmText: "Onayla"}))) return;
           acceptBtn.disabled = true;
           try {
             await api(`/rfqs/${id}/award`, { method: "POST", body: JSON.stringify({ quote_id: s.quote_id }) });
@@ -2410,7 +2519,7 @@ async function openRfq(id) {
         });
         const rejectBtn = h("button", { type: "button", style: "background:#fff;color:#b91c1c;border:1px solid #fca5a5;box-shadow:none;" }, "Reddet");
         rejectBtn.addEventListener("click", async () => {
-          const reason = prompt("Reddetme nedeninizi yazın (isteğe bağlı). Tedarikçi aynı linkten teklifini revize edebilir:", "");
+          const reason = await uiPrompt("Reddetme nedeninizi yazın (isteğe bağlı). Tedarikçi aynı linkten teklifini revize edebilir:", "", {title: "Teklifi reddet", confirmText: "Reddet", placeholder: "İsteğe bağlı"});
           if (reason === null) return;
           rejectBtn.disabled = true;
           try {
@@ -2487,10 +2596,9 @@ async function openRfq(id) {
     });
     offerSection.appendChild(rejectedBox);
   }
-  detail.appendChild(offerSection);
 
   if (currentRfq.award) {
-    detail.appendChild(h("h3", {}, "Kazanan Tedarikçiyi Değerlendir"));
+    offerSection.appendChild(h("h3", {}, "Kazanan Tedarikçiyi Değerlendir"));
     const ratingBox = h("div", { style: "border:1px solid #cbd5e1;padding:12px;border-radius:10px;background:#f8fafc;" });
     ratingBox.appendChild(h("p", { class: "muted", style: "margin-top:0;" }, currentRfq.award.supplier_name + " için değerlendirmeniz"));
     const scoreSel = h("select", {});
@@ -2510,30 +2618,36 @@ async function openRfq(id) {
     ratingBox.appendChild(h("label", {}, "Puan", scoreSel));
     ratingBox.appendChild(h("label", {}, "Yorum", ratingComment));
     ratingBox.appendChild(ratingSave);
-    detail.appendChild(ratingBox);
+    offerSection.appendChild(ratingBox);
   }
   loadRfqs();
 }
 document.getElementById("supplier-form").onsubmit=async(e)=>{e.preventDefault();const cats=[...document.querySelectorAll(".sup-cat:checked")].map(c=>c.value);if(!cats.length){alert("Tedarikçi için en az bir kategori seçin.");return}try{await api("/suppliers",{method:"POST",body:JSON.stringify({name:document.getElementById("sup_name").value,email:document.getElementById("sup_email").value||null,phone:document.getElementById("sup_phone").value||null,categories:cats.join(",")})});e.target.reset();loadSuppliers()}catch(err){alert(err.message)}};
+function renderSupplierList(){
+  const list=document.getElementById("supplier-list");
+  const search=(document.getElementById("supplier-search")?.value||"").toLowerCase().trim();
+  const sups=allSuppliers.filter(s=>{
+    if(!search) return true;
+    const cats=(s.categories||"").split(",").filter(Boolean).map(c=>{const x=CATEGORIES.find(y=>y.key===c);return x?x.label:c;}).join(", ");
+    return [s.name,s.email,s.phone,s.city,s.about,cats].filter(Boolean).join(" ").toLowerCase().includes(search);
+  });
+  list.innerHTML="";
+  if(!allSuppliers.length){list.appendChild(h("p",{},"Henüz tedarikçi yok."));return;}
+  if(!sups.length){list.appendChild(h("p",{class:"muted"},"Aramanıza uygun tedarikçi bulunamadı."));return;}
+  sups.forEach(s=>{
+    const cats=(s.categories||"").split(",").filter(Boolean).map(c=>{const x=CATEGORIES.find(y=>y.key===c);return x?x.label:c;}).join(", ");
+    const row=h("div",{class:"row"});
+    row.appendChild(h("strong",{},(s.name||"")+(s.directory?" (Dizin)":"")+(s.city?" · "+s.city:"")));
+    const right=h("span",{},(s.email||"")+" "+(s.phone||"")+" ");
+    right.appendChild(h("span",{class:"muted"},cats||"Kategori seçilmedi"));
+    row.appendChild(right);
+    list.appendChild(row);
+  });
+}
 async function loadSuppliers(){
-  const list = document.getElementById("supplier-list");
-  try {
-    const sups = await api("/suppliers");
-    list.innerHTML = "";
-    if (!sups.length) { list.appendChild(h("p", {}, "Henüz tedarikçi yok.")); return; }
-    sups.forEach(s => {
-      const cats = (s.categories || "").split(",").filter(Boolean).map(c => {
-        const x = CATEGORIES.find(y => y.key === c);
-        return x ? x.label : c;
-      }).join(", ");
-      const row = h("div", { class: "row" });
-      row.appendChild(h("strong", {}, (s.name || "") + (s.directory ? " (Dizin)" : "")));
-      const right = h("span", {}, (s.email || "") + " " + (s.phone || "") + " ");
-      right.appendChild(h("span", { class: "muted" }, cats || "Kategori seçilmedi"));
-      row.appendChild(right);
-      list.appendChild(row);
-    });
-  } catch (err) { list.innerHTML = `<p class="err">${err.message}</p>`; }
+  const list=document.getElementById("supplier-list");
+  try { allSuppliers=await api("/suppliers"); renderSupplierList(); }
+  catch (err) { list.innerHTML=`<p class="err">${err.message}</p>`; }
 }
 
 
@@ -2547,11 +2661,13 @@ async function openKobiDeepLink(link) {
   if (!target) return false;
   await openRfq(target.rfqId);
   if (target.kind === "offers") {
+    showDetailTab("offers");
     const el = document.getElementById("offer-section");
     if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
     return true;
   }
   if (target.kind === "messages") {
+    showDetailTab("messages");
     const sec = document.getElementById("messages-section");
     if (sec) sec.scrollIntoView({ behavior: "smooth", block: "start" });
     if (target.supplierId) {
@@ -2575,6 +2691,7 @@ async function openLegacyNotification(n) {
     return false;
   }
   await openRfq(rfq.id);
+  showDetailTab(isMessage ? "messages" : "offers");
   if (isMessage) {
     const supplierName = title.replace(/ mesaj gönderdi$/, "").trim();
     const convBtn = [...document.querySelectorAll("button[data-conv-supplier]")].find(b => b.dataset.convName === supplierName);
@@ -2638,6 +2755,9 @@ async function loadNotifications(){
   }catch(err){list.innerHTML=`<p class="err">${err.message}</p>`}
 }
 async function markAllRead(){try{await api("/notifications/read-all",{method:"POST"});loadNotifications()}catch(err){alert(err.message)}}
+document.getElementById("rfq-category-filter").innerHTML += CATEGORIES.map(c=>`<option value="${c.key}">${c.label}</option>`).join("");
+["rfq-search","rfq-status-filter","rfq-category-filter","rfq-date-filter"].forEach(id=>document.getElementById(id).addEventListener("input",renderRfqList));
+document.getElementById("supplier-search").addEventListener("input",renderSupplierList);
 document.getElementById("dir_category").innerHTML += CATEGORIES.map(c=>`<option value="${c.key}">${c.label}</option>`).join("");
 document.getElementById("directory-form").onsubmit=(e)=>{e.preventDefault();loadDirectory()};
 async function loadDirectory(){
@@ -2672,9 +2792,10 @@ async function loadDirectory(){
 async function loadRfqConversations(rfqId, listEl, threadEl) {
   listEl.innerHTML = "";
   try {
-    const convs = await api(`/rfqs/${rfqId}/conversations`);
+    const allConvs = await api(`/rfqs/${rfqId}/conversations`);
+    const convs = messageUnreadOnly ? allConvs.filter(c => c.unread > 0) : allConvs;
     if (!convs.length) {
-      listEl.appendChild(h("p", { class: "muted" }, "Henüz davet edilmiş tedarikçi yok. Link ürettiğinizde burada sohbet başlatabilirsiniz."));
+      listEl.appendChild(h("p", { class: "muted" }, allConvs.length ? "Okunmamış sohbet yok." : "Henüz davet edilmiş tedarikçi yok. Link ürettiğinizde burada sohbet başlatabilirsiniz."));
       return;
     }
     convs.forEach(c => {
@@ -3204,6 +3325,7 @@ main { max-width: 760px; }
 </div>
 <footer style="text-align:center;color:#64748b;font-size:12px;margin-top:24px;padding:12px;"><a href="/kvkk">KVKK</a> · <a href="/gizlilik">Gizlilik</a> · <a href="/kullanim-sartlari">Kullanım Şartları</a></footer>
 </main>
+<script src="/ui.js"></script>
 <script>
 const token=location.pathname.split("/").pop();
 async function api(path,opts={}){const res=await fetch("/api"+path,{...opts,headers:{"Content-Type":"application/json",...(opts.headers||{})}});const text=await res.text();let data;try{data=JSON.parse(text)}catch{data={detail:text}}if(!res.ok)throw new Error(Array.isArray(data.detail)?data.detail.map(x=>x.msg||JSON.stringify(x)).join("; "):(data.detail||"İstek başarısız"));return data}
@@ -3553,7 +3675,10 @@ main { max-width: 960px; }
 <label>E-posta <input type="email" id="email" required/></label>
 <label>Şifre <input type="password" id="password" autocomplete="current-password" required/></label>
 <div id="signup-fields" hidden>
-<div class="muted" style="margin:-4px 0 10px;">Şifre kuralları: en az 8 karakter, bir büyük harf, bir küçük harf, bir rakam ve bir özel karakter.</div>
+<div class="muted" style="margin:-4px 0 10px;">
+<div>Şifre kuralları:</div>
+<div id="sup-pw-rules" class="tm-pw-rules"></div>
+</div>
 <p class="muted" style="margin-top:-4px;">Bir KOBİ tarafından eklendiyseniz yalnızca e-posta ve şifre yeterlidir. Yeni bağımsız kayıtta firma adı ve en az bir kategori zorunludur; firma adı girerseniz tedarikçi dizininde de görünürsünüz.</p>
 <label>Firma Adı <input type="text" id="sup_company"/></label>
 <label>Telefon <input type="text" id="sup_phone"/></label>
@@ -3601,6 +3726,7 @@ main { max-width: 960px; }
 </section>
 <footer style="text-align:center;color:#64748b;font-size:12px;margin-top:24px;padding:12px;"><a href="/kvkk">KVKK</a> · <a href="/gizlilik">Gizlilik</a> · <a href="/kullanim-sartlari">Kullanım Şartları</a></footer>
 </main>
+<script src="/ui.js"></script>
 <script>
 const API="/api";let token=localStorage.getItem("sup_token");let mode="login";
 const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -3619,6 +3745,8 @@ const CATEGORIES = [{"key": "sebze_meyve", "label": "Sebze & Meyve"}, {"key": "e
 document.querySelectorAll(".tab").forEach(btn=>{btn.onclick=()=>{document.querySelectorAll(".tab").forEach(b=>b.classList.remove("active"));btn.classList.add("active");mode=btn.dataset.tab;document.getElementById("signup-fields").hidden=mode!=="register"}});
 document.getElementById("signup-fields").hidden=true;
 document.getElementById("sup_signup_cats").innerHTML = CATEGORIES.map(c => `<label class="checkbox" style="margin:0;"><input type="checkbox" class="signup-cat" value="${c.key}"/> ${c.label}</label>`).join("");
+document.getElementById("password").addEventListener("input",function(){TMUI.renderPasswordRules(document.getElementById("sup-pw-rules"),this.value);});
+TMUI.renderPasswordRules(document.getElementById("sup-pw-rules"),"");
 async function api(path,opts={}){const headers={"Content-Type":"application/json",...(opts.headers||{})};if(token)headers["Authorization"]="Bearer "+token;const res=await fetch(API+path,{...opts,headers});const text=await res.text();let data;try{data=JSON.parse(text)}catch{data={detail:text}}if(!res.ok){if(res.status===401&&token){localStorage.removeItem("sup_token");localStorage.removeItem("sup_name");location.reload();return new Promise(()=>{});}throw new Error(Array.isArray(data.detail)?data.detail.map(x=>x.msg||JSON.stringify(x)).join("; "):(data.detail||"İstek başarısız"));}return data}
 document.getElementById("auth-form").onsubmit=async(e)=>{
   e.preventDefault();
@@ -3845,6 +3973,197 @@ ICON_192_B64 = "iVBORw0KGgoAAAANSUhEUgAAAMAAAADACAYAAABS3GwHAAAFvUlEQVR4nO3du24k
 
 ICON_512_B64 = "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"
 
+UI_JS = r"""(function () {
+  if (window.TMUI) return;
+  const css = `
+  .tm-toast-wrap{position:fixed;top:18px;right:18px;z-index:100000;display:flex;flex-direction:column;gap:8px;max-width:min(420px,calc(100vw - 32px));pointer-events:none;}
+  .tm-toast{pointer-events:auto;background:#0f172a;color:#fff;border-radius:12px;padding:12px 16px;font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;box-shadow:0 10px 30px rgba(15,23,42,.28);border-left:4px solid #38bdf8;transition:opacity .2s,transform .2s;}
+  .tm-toast.tm-toast-out{opacity:0;transform:translateY(-8px);}
+  .tm-modal-backdrop{position:fixed;inset:0;background:rgba(15,23,42,.58);z-index:100001;display:flex;align-items:center;justify-content:center;padding:18px;}
+  .tm-modal{background:#fff;color:#0f172a;border-radius:16px;box-shadow:0 24px 70px rgba(15,23,42,.35);width:min(460px,100%);padding:22px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;}
+  .tm-modal h3{margin:0 0 8px;font-size:20px;letter-spacing:-.02em;}
+  .tm-modal p{margin:0 0 14px;color:#475569;line-height:1.5;}
+  .tm-modal-input{width:100%;box-sizing:border-box;border:1.5px solid #cbd5e1;border-radius:10px;padding:11px 12px;font-size:14px;font-family:inherit;margin-bottom:14px;}
+  .tm-modal-input:focus{outline:none;border-color:#2563eb;box-shadow:0 0 0 4px rgba(37,99,235,.12);}
+  .tm-modal-actions{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;}
+  .tm-modal button{font-family:inherit;border:0;border-radius:10px;padding:10px 16px;font-size:14px;font-weight:600;cursor:pointer;}
+  .tm-modal button.tm-cancel{background:#e2e8f0;color:#334155;}
+  .tm-modal button.tm-ok{background:#2563eb;color:#fff;}
+  .tm-modal button.tm-danger{background:#dc2626;color:#fff;}
+  .tm-pw-wrap{position:relative;}
+  .tm-pw-wrap input{padding-right:78px !important;}
+  .tm-pw-toggle{position:absolute;right:8px;top:50%;transform:translateY(-50%);border:0;background:transparent;color:#2563eb;font-size:12px;font-weight:700;cursor:pointer;padding:6px 8px;margin:0;box-shadow:none;width:auto;}
+  .tm-pw-rules{display:flex;flex-direction:column;gap:1px;font-size:11.5px;line-height:1.45;margin-top:2px;}
+  .tm-pw-rule{color:#94a3b8;}
+  .tm-pw-rule.ok{color:#15803d;font-weight:600;}
+  .tm-detail-tabs{display:flex;gap:6px;flex-wrap:wrap;margin:2px 0 14px;}
+  .tm-detail-tabs .tab{white-space:nowrap;}
+  @media (max-width:640px){
+    html,body{overflow-x:hidden;}
+    input,textarea,select{font-size:16px;}
+    .tm-toast-wrap{top:10px;right:10px;left:10px;max-width:none;}
+    .tm-detail-tabs{flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;padding-bottom:4px;}
+    .tm-detail-tabs .tab{flex:0 0 auto;}
+    #rfq-detail table,#quotes-list table{display:block;overflow-x:auto;white-space:nowrap;-webkit-overflow-scrolling:touch;}
+  }
+  `;
+  const style = document.createElement("style");
+  style.id = "tmui-style";
+  style.textContent = css;
+  document.head.appendChild(style);
+
+  let toastWrap = null;
+  function ensureToastWrap() {
+    if (toastWrap && document.body.contains(toastWrap)) return toastWrap;
+    toastWrap = document.createElement("div");
+    toastWrap.className = "tm-toast-wrap";
+    toastWrap.setAttribute("aria-live", "polite");
+    toastWrap.setAttribute("aria-atomic", "false");
+    document.body.appendChild(toastWrap);
+    return toastWrap;
+  }
+  function toast(message) {
+    const wrap = ensureToastWrap();
+    const el = document.createElement("div");
+    el.className = "tm-toast";
+    el.textContent = String(message == null ? "" : message);
+    wrap.appendChild(el);
+    setTimeout(() => { el.classList.add("tm-toast-out"); setTimeout(() => el.remove(), 220); }, 4200);
+  }
+  window.alert = function (message) { toast(message); };
+
+  function openModal(opts) {
+    return new Promise((resolve) => {
+      const previousFocus = document.activeElement;
+      const backdrop = document.createElement("div");
+      backdrop.className = "tm-modal-backdrop";
+      const modal = document.createElement("div");
+      modal.className = "tm-modal";
+      modal.setAttribute("role", "dialog");
+      modal.setAttribute("aria-modal", "true");
+      const titleId = "tm-modal-title-" + Date.now();
+      modal.setAttribute("aria-labelledby", titleId);
+      const title = document.createElement("h3");
+      title.id = titleId;
+      title.textContent = opts.title || "Onay";
+      const message = document.createElement("p");
+      message.textContent = opts.message || "";
+      modal.appendChild(title);
+      modal.appendChild(message);
+      let input = null;
+      if (opts.input) {
+        input = document.createElement("input");
+        input.className = "tm-modal-input";
+        input.type = "text";
+        input.value = opts.defaultValue || "";
+        input.placeholder = opts.placeholder || "";
+        modal.appendChild(input);
+      }
+      const actions = document.createElement("div");
+      actions.className = "tm-modal-actions";
+      const cancel = document.createElement("button");
+      cancel.type = "button";
+      cancel.className = "tm-cancel";
+      cancel.textContent = opts.cancelText || "Vazgeç";
+      const ok = document.createElement("button");
+      ok.type = "button";
+      ok.className = "tm-ok" + (opts.danger ? " tm-danger" : "");
+      ok.textContent = opts.confirmText || "Tamam";
+      actions.appendChild(cancel);
+      actions.appendChild(ok);
+      modal.appendChild(actions);
+      backdrop.appendChild(modal);
+      document.body.appendChild(backdrop);
+      const previousOverflow = document.body.style.overflow;
+      document.body.style.overflow = "hidden";
+      function close(value) {
+        document.removeEventListener("keydown", onKey);
+        document.body.style.overflow = previousOverflow;
+        backdrop.remove();
+        if (previousFocus && typeof previousFocus.focus === "function") {
+          try { previousFocus.focus(); } catch (err) {}
+        }
+        resolve(value);
+      }
+      function onKey(e) {
+        if (e.key === "Escape") { e.preventDefault(); close(opts.input ? null : false); }
+        else if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); ok.click(); }
+      }
+      cancel.addEventListener("click", () => close(opts.input ? null : false));
+      ok.addEventListener("click", () => close(opts.input ? input.value : true));
+      backdrop.addEventListener("mousedown", (e) => { if (e.target === backdrop) close(opts.input ? null : false); });
+      document.addEventListener("keydown", onKey);
+      setTimeout(() => { if (input) { input.focus(); input.select(); } else ok.focus(); }, 0);
+    });
+  }
+  window.uiConfirm = function (message, opts = {}) {
+    return openModal({ title: opts.title || "Onay", message, confirmText: opts.confirmText || "Tamam", cancelText: opts.cancelText || "Vazgeç", danger: !!opts.danger, input: false });
+  };
+  window.uiPrompt = function (message, defaultValue = "", opts = {}) {
+    return openModal({ title: opts.title || "Bilgi", message, confirmText: opts.confirmText || "Tamam", cancelText: opts.cancelText || "Vazgeç", danger: !!opts.danger, input: true, defaultValue, placeholder: opts.placeholder || "" });
+  };
+
+  function enhancePasswordInputs(root) {
+    (root || document).querySelectorAll('input[type="password"]').forEach(inp => {
+      if (inp.closest(".tm-pw-wrap")) return;
+      const wrap = document.createElement("div");
+      wrap.className = "tm-pw-wrap";
+      inp.parentNode.insertBefore(wrap, inp);
+      wrap.appendChild(inp);
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "tm-pw-toggle";
+      btn.textContent = "Göster";
+      btn.setAttribute("aria-label", "Şifreyi göster");
+      btn.addEventListener("click", () => {
+        const show = inp.type === "password";
+        inp.type = show ? "text" : "password";
+        btn.textContent = show ? "Gizle" : "Göster";
+        btn.setAttribute("aria-label", show ? "Şifreyi gizle" : "Şifreyi göster");
+      });
+      wrap.appendChild(btn);
+    });
+  }
+  function passwordRuleState(pw) {
+    pw = pw || "";
+    return [
+      { label: "En az 8 karakter", ok: pw.length >= 8 },
+      { label: "Bir büyük harf", ok: pw.length > 0 && pw !== pw.toLowerCase() },
+      { label: "Bir küçük harf", ok: pw.length > 0 && pw !== pw.toUpperCase() },
+      { label: "Bir rakam", ok: /[0-9]/.test(pw) },
+      { label: "Bir özel karakter", ok: Array.from(pw).some(c => !"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789ÇĞİÖŞÜçğıöşü".includes(c)) }
+    ];
+  }
+  function renderPasswordRules(container, pw) {
+    if (!container) return;
+    const rules = passwordRuleState(pw);
+    container.innerHTML = "";
+    rules.forEach(rule => {
+      const row = document.createElement("div");
+      row.className = "tm-pw-rule" + (rule.ok ? " ok" : "");
+      row.textContent = (rule.ok ? "✓ " : "○ ") + rule.label;
+      container.appendChild(row);
+    });
+  }
+  window.TMUI = { toast, confirm: window.uiConfirm, prompt: window.uiPrompt, enhancePasswordInputs, renderPasswordRules, passwordRuleState };
+  window.TMUI.busy = function (btn, busy, text) {
+    if (!btn) return;
+    if (busy) {
+      if (btn.dataset.tmBusy) return;
+      btn.dataset.tmBusy = "1";
+      btn.dataset.tmOldText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = text || "İşleniyor...";
+    } else if (btn.dataset.tmBusy) {
+      btn.disabled = false;
+      if (btn.dataset.tmOldText) btn.textContent = btn.dataset.tmOldText;
+      delete btn.dataset.tmBusy;
+      delete btn.dataset.tmOldText;
+    }
+  };
+  enhancePasswordInputs();
+})();"""
+
 RESET_HTML = r"""<!DOCTYPE html>
 <html lang="tr">
 <head>
@@ -3891,7 +4210,7 @@ footer { text-align:center; color:#64748b; font-size:12px; margin-top:24px; }
   <form id="reset-form">
     <label>Yeni şifre <input type="password" id="new_password" autocomplete="new-password" required/></label>
     <label>Yeni şifre (tekrar) <input type="password" id="new_password2" autocomplete="new-password" required/></label>
-    <p class="muted">Şifre kuralları: en az 8 karakter, bir büyük harf, bir küçük harf, bir rakam ve bir özel karakter.</p>
+    <div class="muted"><div>Şifre kuralları:</div><div id="reset-pw-rules" class="tm-pw-rules"></div></div>
     <button type="submit">Şifreyi Sıfırla</button>
   </form>
 </section>
@@ -3902,6 +4221,7 @@ footer { text-align:center; color:#64748b; font-size:12px; margin-top:24px; }
 </section>
 <footer><a href="/kvkk">KVKK</a> · <a href="/gizlilik">Gizlilik</a> · <a href="/kullanim-sartlari">Kullanım Şartları</a></footer>
 </main>
+<script src="/ui.js"></script>
 <script>
 const resetToken = new URLSearchParams(location.search).get("token") || "";
 async function resetApi(path, opts = {}) {
@@ -3932,6 +4252,8 @@ function passwordErrors(pw) {
     document.getElementById("loading").hidden = true;
     document.getElementById("reset-view").hidden = false;
     document.getElementById("reset-info").textContent = (info.role === "supplier" ? "Tedarikçi" : "KOBİ") + " hesabı · " + info.email;
+    document.getElementById("new_password").addEventListener("input", function () { TMUI.renderPasswordRules(document.getElementById("reset-pw-rules"), this.value); });
+    TMUI.renderPasswordRules(document.getElementById("reset-pw-rules"), "");
     document.getElementById("reset-form").onsubmit = async (e) => {
       e.preventDefault();
       const p1 = document.getElementById("new_password").value;
@@ -4017,6 +4339,10 @@ def terms():
 @app.get("/manifest.json")
 def manifest():
     return MANIFEST
+
+@app.get("/ui.js")
+def ui_script():
+    return Response(content=UI_JS, media_type="application/javascript")
 
 @app.get("/sw.js")
 def service_worker():
