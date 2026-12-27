@@ -1,4 +1,4 @@
-import os, secrets, hashlib, base64, hmac, json, time, threading, tempfile, urllib.request, urllib.error
+import os, secrets, hashlib, base64, hmac, json, time, threading, tempfile, csv, io, urllib.request, urllib.error
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List
 
@@ -66,6 +66,7 @@ class Sme(Base):
     hashed_password = Column(String, nullable=False)
     company_name = Column(String, nullable=False)
     created_at = Column(DateTime, default=utcnow)
+    is_active = Column(Boolean, default=True)
     suppliers = relationship("Supplier", back_populates="sme", cascade="all, delete-orphan")
     rfqs = relationship("Rfq", back_populates="sme", cascade="all, delete-orphan")
 
@@ -81,6 +82,7 @@ class Supplier(Base):
     city = Column(String, nullable=True)
     about = Column(Text, nullable=True)
     created_at = Column(DateTime, default=utcnow)
+    is_active = Column(Boolean, default=True)
     sme = relationship("Sme", back_populates="suppliers")
 
 class Rfq(Base):
@@ -249,6 +251,8 @@ for _sql in (
     "ALTER TABLE supplier ADD COLUMN about TEXT",
     "ALTER TABLE supplier ALTER COLUMN sme_id DROP NOT NULL",
     "ALTER TABLE rfq ADD COLUMN category VARCHAR DEFAULT 'sebze_meyve'",
+    "ALTER TABLE sme ADD COLUMN is_active BOOLEAN DEFAULT TRUE",
+    "ALTER TABLE supplier ADD COLUMN is_active BOOLEAN DEFAULT TRUE",
 ):
     with engine.connect() as _conn:
         try:
@@ -371,6 +375,13 @@ class PushSubscriptionInput(BaseModel):
 
 class PushUnsubscribeInput(BaseModel):
     endpoint: str
+
+class AdminSetActiveInput(BaseModel):
+    active: bool
+
+class AdminSupplierSetActiveInput(BaseModel):
+    email: EmailStr
+    active: bool
 
 # ---------- HELPERS ----------
 
@@ -569,6 +580,8 @@ def get_current_sme(creds: HTTPAuthorizationCredentials = Depends(bearer),
         raise HTTPException(status_code=401, detail="Geçersiz token")
     if not sme:
         raise HTTPException(status_code=401, detail="Kullanıcı bulunamadı")
+    if sme.is_active is False:
+        raise HTTPException(status_code=403, detail="Hesabınız yönetici tarafından geçici olarak pasife alındı.")
     if int(payload.get("sv", 0)) != _session_version(db, "sme", str(sme.id)):
         raise HTTPException(status_code=401, detail="Oturum geçersiz. Lütfen tekrar giriş yapın.")
     return sme
@@ -588,6 +601,11 @@ def get_current_supplier_email(creds: HTTPAuthorizationCredentials = Depends(bea
         raise
     except Exception:
         raise HTTPException(status_code=401, detail="Geçersiz token")
+    sups = db.query(Supplier).filter(Supplier.email == str(email)).all()
+    if not sups:
+        raise HTTPException(status_code=401, detail="Tedarikçi hesabı bulunamadı")
+    if not any(s.is_active is not False for s in sups):
+        raise HTTPException(status_code=403, detail="Tedarikçi hesabınız yönetici tarafından geçici olarak pasife alındı.")
     if int(payload.get("sv", 0)) != _session_version(db, "supplier", str(email)):
         raise HTTPException(status_code=401, detail="Oturum geçersiz. Lütfen tekrar giriş yapın.")
     return email
@@ -769,6 +787,8 @@ def get_magic_link_or_error(db: Session, token: str) -> MagicLink:
         raise HTTPException(status_code=404, detail="Geçersiz link")
     if link.expires_at < utcnow():
         raise HTTPException(status_code=410, detail="Link süresi dolmuş")
+    if link.supplier is not None and link.supplier.is_active is False:
+        raise HTTPException(status_code=403, detail="Bu tedarikçi hesabı geçici olarak pasife alındı.")
     return link
 
 
@@ -841,7 +861,7 @@ def send_push_to(audience: str, user_key: str, title: str, body: str, link: str 
 
 
 # ---------- APP ----------
-APP_VERSION = "0.18.0"
+APP_VERSION = "0.19.0"
 CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", APP_BASE_URL).split(",") if o.strip()]
 app = FastAPI(title="TeklifMotoru API", version=APP_VERSION,
               docs_url=None, redoc_url=None, openapi_url=None)
@@ -905,6 +925,8 @@ def login(data: SmeLogin, db: Session = Depends(get_db)):
     if not sme or not ok:
         _login_failed("sme", email)
         raise HTTPException(status_code=401, detail="Geçersiz kimlik bilgileri")
+    if sme.is_active is False:
+        raise HTTPException(status_code=403, detail="Hesabınız yönetici tarafından geçici olarak pasife alındı.")
     _login_succeeded("sme", email)
     return {"token": create_token(sme.id, db),
             "sme": {"id": sme.id, "email": sme.email, "company_name": sme.company_name}}
@@ -1106,13 +1128,20 @@ def admin_stats(admin: AdminUser = Depends(get_current_admin), db: Session = Dep
     since = utcnow() - timedelta(days=7)
     account_count = db.query(Supplier.email).filter(
         Supplier.password_hash.isnot(None), Supplier.email.isnot(None)).distinct().count()
+    all_sme_rows = db.query(Sme).all()
+    all_supplier_rows = db.query(Supplier).all()
+    active_sme_count = sum(1 for s in all_sme_rows if s.is_active is not False)
+    active_supplier_emails = {(s.email or "").strip() for s in all_supplier_rows
+                              if s.password_hash and s.email and s.is_active is not False}
     recent_smes = db.query(Sme).order_by(Sme.created_at.desc(), Sme.id.desc()).limit(5).all()
     recent_rfqs = db.query(Rfq).order_by(Rfq.created_at.desc(), Rfq.id.desc()).limit(5).all()
     recent_ids = [r.sme_id for r in recent_rfqs]
     sme_map = {s.id: s for s in db.query(Sme).filter(Sme.id.in_(recent_ids)).all()} if recent_ids else {}
     return {
-        "smes": db.query(Sme).count(),
+        "smes": len(all_sme_rows),
+        "active_smes": active_sme_count,
         "supplier_accounts": account_count,
+        "active_supplier_accounts": len(active_supplier_emails),
         "supplier_rows": db.query(Supplier).count(),
         "rfqs": db.query(Rfq).count(),
         "open_rfqs": db.query(Rfq).filter(Rfq.status == "open").count(),
@@ -1151,7 +1180,8 @@ def admin_list_smes(q: Optional[str] = None, limit: int = 200,
     items = [{"id": s.id, "email": s.email, "company_name": s.company_name,
               "created_at": s.created_at.isoformat() if s.created_at else None,
               "rfq_count": int(rfq_counts.get(s.id, 0)),
-              "supplier_count": int(sup_counts.get(s.id, 0))} for s in rows]
+              "supplier_count": int(sup_counts.get(s.id, 0)),
+              "is_active": s.is_active is not False} for s in rows]
     return {"items": items, "total": total}
 
 
@@ -1184,7 +1214,9 @@ def admin_list_supplier_accounts(q: Optional[str] = None,
         if not email:
             continue
         g = groups.setdefault(email, {"email": email, "names": [], "cities": [], "categories": set(),
-                                      "sme_ids": set(), "directory": False, "created_at": None})
+                                      "sme_ids": set(), "directory": False, "created_at": None, "active": False})
+        if s.is_active is not False:
+            g["active"] = True
         if s.name:
             g["names"].append(s.name)
         if s.city:
@@ -1207,7 +1239,7 @@ def admin_list_supplier_accounts(q: Optional[str] = None,
         items.append({"email": g["email"], "name": name,
                       "city": g["cities"][0] if g["cities"] else "",
                       "categories": labels, "sme_count": len(g["sme_ids"]),
-                      "directory": g["directory"],
+                      "directory": g["directory"], "is_active": g["active"],
                       "created_at": g["created_at"].isoformat() if g["created_at"] else None})
     items.sort(key=lambda x: (x["name"] or "").lower())
     return {"items": items, "total": len(items)}
@@ -1300,12 +1332,151 @@ def admin_audit_list(limit: int = 100, admin: AdminUser = Depends(get_current_ad
                        "created_at": r.created_at.isoformat() if r.created_at else None} for r in rows],
             "total": db.query(AdminAuditLog).count()}
 
+
+# ---------- YÖNETİM: PASİFLEŞTİRME, DETAY, DIŞA AKTARMA ----------
+def _csv_safe(value) -> str:
+    s = "" if value is None else str(value)
+    if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+        s = "'" + s
+    return s
+
+
+def _csv_response(filename: str, header, rows):
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(header)
+    for row in rows:
+        writer.writerow([_csv_safe(x) for x in row])
+    data = ("\ufeff" + buf.getvalue()).encode("utf-8")
+    return Response(content=data, media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+@app.post("/api/admin/smes/{sme_id}/set-active")
+def admin_set_sme_active(sme_id: int, data: AdminSetActiveInput,
+                         admin: AdminUser = Depends(get_current_admin), db: Session = Depends(get_db)):
+    sme = db.query(Sme).filter(Sme.id == sme_id).first()
+    if not sme:
+        raise HTTPException(status_code=404, detail="KOBİ hesabı bulunamadı.")
+    active = bool(data.active)
+    sme.is_active = active
+    if not active:
+        _bump_session_version(db, "sme", str(sme.id))
+    _admin_audit(db, admin, "sme_activated" if active else "sme_deactivated", target=sme.email,
+                 detail="Yönetici tarafından " + ("aktifleştirildi" if active else "pasife alındı"))
+    db.commit()
+    return {"ok": True, "id": sme.id, "is_active": active}
+
+
+@app.post("/api/admin/supplier-accounts/set-active")
+def admin_set_supplier_active(data: AdminSupplierSetActiveInput,
+                              admin: AdminUser = Depends(get_current_admin), db: Session = Depends(get_db)):
+    email = str(data.email)
+    rows = db.query(Supplier).filter(Supplier.email == email).all()
+    if not rows:
+        raise HTTPException(status_code=404, detail="Bu e-posta ile tedarikçi hesabı bulunamadı.")
+    active = bool(data.active)
+    for s in rows:
+        s.is_active = active
+    if not active:
+        _bump_session_version(db, "supplier", email)
+    _admin_audit(db, admin, "supplier_activated" if active else "supplier_deactivated", target=email,
+                 detail="Yönetici tarafından " + ("aktifleştirildi" if active else "pasife alındı"))
+    db.commit()
+    return {"ok": True, "email": email, "is_active": active, "updated": len(rows)}
+
+
+@app.get("/api/admin/smes/{sme_id}")
+def admin_sme_detail(sme_id: int, admin: AdminUser = Depends(get_current_admin),
+                     db: Session = Depends(get_db)):
+    sme = db.query(Sme).filter(Sme.id == sme_id).first()
+    if not sme:
+        raise HTTPException(status_code=404, detail="KOBİ hesabı bulunamadı.")
+    rfqs = db.query(Rfq).filter(Rfq.sme_id == sme.id).order_by(
+        Rfq.created_at.desc(), Rfq.id.desc()).limit(100).all()
+    sups = db.query(Supplier).filter(Supplier.sme_id == sme.id).order_by(Supplier.name.asc()).all()
+    return {
+        "sme": {"id": sme.id, "email": sme.email, "company_name": sme.company_name,
+                "created_at": sme.created_at.isoformat() if sme.created_at else None,
+                "is_active": sme.is_active is not False,
+                "rfq_count": db.query(Rfq).filter(Rfq.sme_id == sme.id).count(),
+                "supplier_count": len(sups)},
+        "rfqs": [{"id": r.id, "title": r.title, "status": r.status,
+                  "category_label": CATEGORY_LABELS.get(r.category, r.category),
+                  "quote_count": db.query(Quote).filter(Quote.rfq_id == r.id).count(),
+                  "created_at": r.created_at.isoformat() if r.created_at else None} for r in rfqs],
+        "suppliers": [{"id": s.id, "name": s.name, "email": s.email or "", "phone": s.phone or "",
+                       "is_active": s.is_active is not False} for s in sups],
+    }
+
+
+@app.get("/api/admin/supplier-accounts/{email}")
+def admin_supplier_detail(email: str, admin: AdminUser = Depends(get_current_admin),
+                          db: Session = Depends(get_db)):
+    rows = db.query(Supplier).filter(Supplier.email == email).all()
+    if not rows:
+        raise HTTPException(status_code=404, detail="Tedarikçi hesabı bulunamadı.")
+    sme_ids = {r.sme_id for r in rows if r.sme_id}
+    smes = {s.id: s for s in db.query(Sme).filter(Sme.id.in_(sme_ids)).all()} if sme_ids else {}
+    cats = sorted({c for r in rows for c in parse_categories(r.categories)})
+    name = next((r.name for r in rows if r.sme_id is None), rows[0].name)
+    return {
+        "email": email, "name": name,
+        "is_active": any(r.is_active is not False for r in rows),
+        "categories": [CATEGORY_LABELS.get(c, c) for c in cats],
+        "rows": [{"id": r.id, "name": r.name, "sme_company": smes[r.sme_id].company_name if r.sme_id in smes else "Dizin",
+                  "city": r.city or "", "phone": r.phone or "",
+                  "is_active": r.is_active is not False} for r in rows],
+    }
+
+
+@app.get("/api/admin/export/smes.csv")
+def admin_export_smes(admin: AdminUser = Depends(get_current_admin), db: Session = Depends(get_db)):
+    rows = []
+    for s in db.query(Sme).order_by(Sme.created_at.desc(), Sme.id.desc()).all():
+        rows.append([s.id, s.email, s.company_name, s.created_at.isoformat() if s.created_at else "",
+                     db.query(Rfq).filter(Rfq.sme_id == s.id).count(),
+                     db.query(Supplier).filter(Supplier.sme_id == s.id).count(),
+                     "aktif" if s.is_active is not False else "pasif"])
+    return _csv_response("kobiler.csv",
+                         ["ID", "E-posta", "Firma", "Kayit", "Talep Sayisi", "Tedarikci Sayisi", "Durum"], rows)
+
+
+@app.get("/api/admin/export/suppliers.csv")
+def admin_export_suppliers(admin: AdminUser = Depends(get_current_admin), db: Session = Depends(get_db)):
+    rows = []
+    smes = {s.id: s for s in db.query(Sme).all()}
+    for s in db.query(Supplier).order_by(Supplier.name.asc(), Supplier.id.asc()).all():
+        owner = smes[s.sme_id].company_name if s.sme_id in smes else "Dizin"
+        rows.append([s.id, s.name, s.email or "", s.phone or "", s.city or "",
+                     ", ".join(CATEGORY_LABELS.get(c, c) for c in parse_categories(s.categories)),
+                     owner, "dizin" if s.sme_id is None else "kobi-listesi",
+                     "aktif" if s.is_active is not False else "pasif"])
+    return _csv_response("tedarikciler.csv",
+                         ["ID", "Firma", "E-posta", "Telefon", "Sehir", "Kategoriler", "Bagli Kobi", "Kayit Turu", "Durum"], rows)
+
+
+@app.get("/api/admin/export/rfqs.csv")
+def admin_export_rfqs(admin: AdminUser = Depends(get_current_admin), db: Session = Depends(get_db)):
+    rows = []
+    smes = {s.id: s for s in db.query(Sme).all()}
+    for r in db.query(Rfq).order_by(Rfq.created_at.desc(), Rfq.id.desc()).all():
+        sme = smes.get(r.sme_id)
+        rows.append([r.id, r.title, sme.company_name if sme else "", sme.email if sme else "",
+                     CATEGORY_LABELS.get(r.category, r.category), r.status,
+                     db.query(Quote).filter(Quote.rfq_id == r.id).count(),
+                     r.created_at.isoformat() if r.created_at else "",
+                     r.deadline.isoformat() if r.deadline else ""])
+    return _csv_response("talepler.csv",
+                         ["ID", "Baslik", "Kobi", "Kobi E-posta", "Kategori", "Durum", "Teklif Sayisi", "Olusturma", "Son Tarih"], rows)
+
+
 # ---------- SUPPLIERS (KOBİ tarafı) ----------
 @app.get("/api/suppliers")
 def list_suppliers(sme: Sme = Depends(get_current_sme), db: Session = Depends(get_db)):
-    own = db.query(Supplier).filter(Supplier.sme_id == sme.id).order_by(Supplier.name.asc()).all()
+    own = [s for s in db.query(Supplier).filter(Supplier.sme_id == sme.id).order_by(Supplier.name.asc()).all() if s.is_active is not False]
     own_emails = {(s.email or "").strip().lower() for s in own if s.email}
-    directory = db.query(Supplier).filter(Supplier.sme_id.is_(None)).order_by(Supplier.name.asc()).limit(300).all()
+    directory = [s for s in db.query(Supplier).filter(Supplier.sme_id.is_(None)).order_by(Supplier.name.asc()).limit(300).all() if s.is_active is not False]
     out = [supplier_dict(s) for s in own]
     out += [supplier_dict(s) for s in directory
             if not ((s.email or "").strip().lower() in own_emails and s.email)]
@@ -1362,7 +1533,7 @@ def create_magic_links(rfq_id: int, data: MagicLinkRequest,
         if not sup:
             continue
         # Yalnızca kendi tedarikçileri veya dizindeki bağımsız tedarikçiler davet edilebilir.
-        if sup.sme_id not in (sme.id, None):
+        if sup.sme_id not in (sme.id, None) or sup.is_active is False:
             continue
         if rfq.category not in parse_categories(sup.categories):
             raise HTTPException(
@@ -1549,6 +1720,8 @@ def public_magic(token: str, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Geçersiz link")
     if link.expires_at < utcnow():
         raise HTTPException(status_code=410, detail="Link süresi dolmuş")
+    if link.supplier is not None and link.supplier.is_active is False:
+        raise HTTPException(status_code=403, detail="Bu tedarikçi hesabı geçici olarak pasife alındı.")
     rfq = db.query(Rfq).filter(Rfq.id == link.rfq_id).first()
     items = db.query(RfqItem).filter(RfqItem.rfq_id == rfq.id).all()
     existing = db.query(Quote).filter(Quote.rfq_id == rfq.id,
@@ -1584,6 +1757,8 @@ def submit_quote(token: str, data: QuoteInput, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Geçersiz link")
     if link.expires_at < utcnow():
         raise HTTPException(status_code=410, detail="Link süresi dolmuş")
+    if link.supplier is not None and link.supplier.is_active is False:
+        raise HTTPException(status_code=403, detail="Bu tedarikçi hesabı geçici olarak pasife alındı.")
     rfq = db.query(Rfq).filter(Rfq.id == link.rfq_id).first()
     if rfq.status != "open":
         raise HTTPException(status_code=409, detail="Bu talep kapandığı için teklif güncellenemez.")
@@ -1700,6 +1875,8 @@ def supplier_login(data: SupplierAuth, db: Session = Depends(get_db)):
     if not sups or not ok:
         _login_failed("supplier", email)
         raise HTTPException(status_code=401, detail="E-posta veya şifre hatalı.")
+    if not any(s.is_active is not False for s in sups):
+        raise HTTPException(status_code=403, detail="Tedarikçi hesabınız yönetici tarafından geçici olarak pasife alındı.")
     _login_succeeded("supplier", email)
     return {"token": create_supplier_token(email, db), "email": email, "name": sups[0].name}
 
@@ -2040,7 +2217,7 @@ def supplier_directory(q: Optional[str] = None, category: Optional[str] = None,
     query = db.query(Supplier).filter(Supplier.sme_id.is_(None))
     if category and category in CATEGORY_LABELS:
         query = query.filter(Supplier.categories.like("%" + category + "%"))
-    rows = query.order_by(Supplier.name.asc()).limit(200).all()
+    rows = [s for s in query.order_by(Supplier.name.asc()).limit(200).all() if s.is_active is not False]
     needle = (q or "").strip().lower()
     if needle:
         filtered = []
@@ -5335,6 +5512,7 @@ td.nowrap{white-space:nowrap}
 .modal{background:#fff;border-radius:18px;box-shadow:0 26px 70px rgba(15,23,42,.4);width:min(470px,100%);padding:24px;max-height:90vh;overflow:auto}
 .modal h2{margin:0 0 8px;font-size:19px}
 .modal p{margin:0 0 14px;font-size:14px;color:#475569;line-height:1.55}
+.detail-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px 16px;margin:8px 0 4px;font-size:13px;}
 .modal-actions{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;margin-top:6px}
 .pw-rules{display:flex;flex-direction:column;gap:1px;font-size:12px;margin-top:4px;font-weight:500}
 .pw-rule{color:#94a3b8}
@@ -5393,17 +5571,17 @@ td.nowrap{white-space:nowrap}
       </div>
     </section>
     <section data-panel="smes" hidden>
-      <div class="panel-head"><div><h1>KOBİ'ler</h1><p class="muted">Kayıtlı KOBİ hesapları. Mevcut şifreler görüntülenemez; gerekirse güvenli geçici şifre oluşturulur.</p></div><button type="button" class="btn ghost small" id="refresh-smes">Yenile</button></div>
+      <div class="panel-head"><div><h1>KOBİ'ler</h1><p class="muted">Kayıtlı KOBİ hesapları. Mevcut şifreler görüntülenemez; gerekirse güvenli geçici şifre oluşturulur.</p></div><div style="display:flex;gap:8px;flex-wrap:wrap;"><button type="button" class="btn ghost small" data-export="smes.csv">CSV indir</button><button type="button" class="btn ghost small" id="refresh-smes">Yenile</button></div></div>
       <div class="toolbar"><input type="search" id="sme-search" placeholder="Firma veya e-posta ara"/><span id="sme-count" class="muted"></span></div>
-      <div class="card table-card"><div class="table-wrap"><table><thead><tr><th>Firma</th><th>E-posta</th><th>Kayıt</th><th>Talep</th><th>Tedarikçi</th><th></th></tr></thead><tbody id="sme-rows"></tbody></table></div></div>
+      <div class="card table-card"><div class="table-wrap"><table><thead><tr><th>Firma</th><th>E-posta</th><th>Kayıt</th><th>Talep</th><th>Tedarikçi</th><th>Durum</th><th>İşlem</th></tr></thead><tbody id="sme-rows"></tbody></table></div></div>
     </section>
     <section data-panel="suppliers" hidden>
-      <div class="panel-head"><div><h1>Tedarikçiler</h1><p class="muted">Tedarikçi paneli hesabı olan e-postalar. Aynı e-posta birden fazla KOBİ listesinde yer alabilir.</p></div><button type="button" class="btn ghost small" id="refresh-suppliers">Yenile</button></div>
+      <div class="panel-head"><div><h1>Tedarikçiler</h1><p class="muted">Tedarikçi paneli hesabı olan e-postalar. Aynı e-posta birden fazla KOBİ listesinde yer alabilir.</p></div><div style="display:flex;gap:8px;flex-wrap:wrap;"><button type="button" class="btn ghost small" data-export="suppliers.csv">CSV indir</button><button type="button" class="btn ghost small" id="refresh-suppliers">Yenile</button></div></div>
       <div class="toolbar"><input type="search" id="supplier-search" placeholder="Firma, e-posta, şehir veya kategori ara"/><span id="supplier-count" class="muted"></span></div>
-      <div class="card table-card"><div class="table-wrap"><table><thead><tr><th>Firma</th><th>E-posta</th><th>Şehir</th><th>Kategoriler</th><th>KOBİ bağlantısı</th><th>Kayıt</th><th></th></tr></thead><tbody id="supplier-rows"></tbody></table></div></div>
+      <div class="card table-card"><div class="table-wrap"><table><thead><tr><th>Firma</th><th>E-posta</th><th>Şehir</th><th>Kategoriler</th><th>KOBİ bağlantısı</th><th>Kayıt</th><th>Durum</th><th>İşlem</th></tr></thead><tbody id="supplier-rows"></tbody></table></div></div>
     </section>
     <section data-panel="rfqs" hidden>
-      <div class="panel-head"><div><h1>Talepler</h1><p class="muted">Tüm KOBİ'lerin oluşturduğu talepler. Teklif tutarları ve içerikleri burada gösterilmez.</p></div><button type="button" class="btn ghost small" id="refresh-rfqs">Yenile</button></div>
+      <div class="panel-head"><div><h1>Talepler</h1><p class="muted">Tüm KOBİ'lerin oluşturduğu talepler. Teklif tutarları ve içerikleri burada gösterilmez.</p></div><div style="display:flex;gap:8px;flex-wrap:wrap;"><button type="button" class="btn ghost small" data-export="rfqs.csv">CSV indir</button><button type="button" class="btn ghost small" id="refresh-rfqs">Yenile</button></div></div>
       <div class="toolbar"><input type="search" id="rfq-search" placeholder="Talep başlığı, firma veya e-posta ara"/><select id="rfq-status" style="max-width:180px;"><option value="">Tüm durumlar</option><option value="open">Açık</option><option value="awarded">Kazanan seçildi</option></select><span id="rfq-count" class="muted"></span></div>
       <div class="card table-card"><div class="table-wrap"><table><thead><tr><th>Talep</th><th>KOBİ</th><th>Kategori</th><th>Durum</th><th>Teklif</th><th>Oluşturma</th><th>Son tarih</th></tr></thead><tbody id="rfq-rows"></tbody></table></div></div>
     </section>
@@ -5451,6 +5629,14 @@ td.nowrap{white-space:nowrap}
       <button type="button" class="btn ghost" id="modal-cancel">Vazgeç</button>
       <button type="button" class="btn primary" id="modal-ok">Onayla</button>
     </div>
+  </div>
+</div>
+
+<div id="detail-backdrop" class="modal-backdrop" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="detail-title" style="width:min(660px,100%);">
+    <h2 id="detail-title"></h2>
+    <div id="detail-body"></div>
+    <div class="modal-actions"><button type="button" class="btn primary" id="detail-close">Kapat</button></div>
   </div>
 </div>
 
@@ -5725,8 +5911,8 @@ td.nowrap{white-space:nowrap}
         '<span class="badge">' + esc(String(s.database || "").toUpperCase()) + '</span> ' +
         '<span class="badge ' + (s.email_enabled ? "ok" : "warn") + '">E-posta ' + (s.email_enabled ? "açık" : "kapalı") + '</span>';
       var cards = [
-        { label: "KOBİ hesabı", value: s.smes, sub: s.new_smes_7d + " yeni (7 gün)" },
-        { label: "Tedarikçi hesabı", value: s.supplier_accounts, sub: s.supplier_rows + " tedarikçi kaydı" },
+        { label: "KOBİ hesabı", value: s.smes, sub: (typeof s.active_smes === "number" ? s.active_smes + " aktif · " : "") + s.new_smes_7d + " yeni (7 gün)" },
+        { label: "Tedarikçi hesabı", value: s.supplier_accounts, sub: (typeof s.active_supplier_accounts === "number" ? s.active_supplier_accounts + " aktif · " : "") + s.supplier_rows + " tedarikçi kaydı" },
         { label: "Talep", value: s.rfqs, sub: s.open_rfqs + " açık" },
         { label: "Teklif", value: s.quotes, sub: "toplam gelen teklif" },
         { label: "Kazanan işlem", value: s.awarded_rfqs, sub: "sonuçlanan talep" },
@@ -5758,17 +5944,24 @@ td.nowrap{white-space:nowrap}
       var items = data.items || [];
       document.getElementById("sme-count").textContent = data.total + " hesap";
       tbody.innerHTML = items.length ? items.map(function (x) {
+        var active = x.is_active !== false;
+        var status = active ? '<span class="badge ok">Aktif</span>' : '<span class="badge red">Pasif</span>';
         return '<tr>' +
           '<td class="strong">' + esc(x.company_name) + '</td>' +
           '<td>' + esc(x.email) + '</td>' +
           '<td class="nowrap">' + esc(fmtDate(x.created_at)) + '</td>' +
           '<td>' + esc(x.rfq_count) + '</td>' +
           '<td>' + esc(x.supplier_count) + '</td>' +
-          '<td class="nowrap"><button type="button" class="btn small" data-reset-kind="sme" data-id="' + esc(x.id) + '" data-email="' + esc(x.email) + '" data-name="' + esc(x.company_name) + '">Şifre Sıfırla</button></td>' +
+          '<td>' + status + '</td>' +
+          '<td class="nowrap"><div style="display:flex;gap:6px;flex-wrap:wrap;">' +
+          '<button type="button" class="btn small" data-admin-action="sme-detail" data-id="' + esc(x.id) + '">Detay</button>' +
+          '<button type="button" class="btn small' + (active ? '' : ' primary') + '" data-admin-action="' + (active ? 'sme-deactivate' : 'sme-activate') + '" data-id="' + esc(x.id) + '" data-email="' + esc(x.email) + '" data-name="' + esc(x.company_name) + '">' + (active ? 'Pasife Al' : 'Aktifleştir') + '</button>' +
+          '<button type="button" class="btn small" data-reset-kind="sme" data-id="' + esc(x.id) + '" data-email="' + esc(x.email) + '" data-name="' + esc(x.company_name) + '">Şifre Sıfırla</button>' +
+          '</div></td>' +
           '</tr>';
-      }).join("") : '<tr><td colspan="6"><div class="empty">' + (q ? "Aramaya uygun KOBİ bulunamadı." : "Henüz KOBİ yok.") + '</div></td></tr>';
+      }).join("") : '<tr><td colspan="7"><div class="empty">' + (q ? "Aramaya uygun KOBİ bulunamadı." : "Henüz KOBİ yok.") + '</div></td></tr>';
     } catch (err) {
-      tbody.innerHTML = '<tr><td colspan="6"><div class="empty">' + esc(err.message) + '</div></td></tr>';
+      tbody.innerHTML = '<tr><td colspan="7"><div class="empty">' + esc(err.message) + '</div></td></tr>';
     }
   }
 
@@ -5783,6 +5976,8 @@ td.nowrap{white-space:nowrap}
       tbody.innerHTML = items.length ? items.map(function (x) {
         var owner = x.sme_count ? (x.sme_count + " KOBİ") : "—";
         if (x.directory) owner += ' <span class="badge blue">Dizin</span>';
+        var active = x.is_active !== false;
+        var status = active ? '<span class="badge ok">Aktif</span>' : '<span class="badge red">Pasif</span>';
         return '<tr>' +
           '<td class="strong">' + esc(x.name) + '</td>' +
           '<td>' + esc(x.email) + '</td>' +
@@ -5790,11 +5985,16 @@ td.nowrap{white-space:nowrap}
           '<td>' + esc((x.categories || []).join(", ") || "—") + '</td>' +
           '<td>' + owner + '</td>' +
           '<td class="nowrap">' + esc(fmtDate(x.created_at)) + '</td>' +
-          '<td class="nowrap"><button type="button" class="btn small" data-reset-kind="supplier" data-email="' + esc(x.email) + '" data-name="' + esc(x.name) + '">Şifre Sıfırla</button></td>' +
+          '<td>' + status + '</td>' +
+          '<td class="nowrap"><div style="display:flex;gap:6px;flex-wrap:wrap;">' +
+          '<button type="button" class="btn small" data-admin-action="supplier-detail" data-email="' + esc(x.email) + '">Detay</button>' +
+          '<button type="button" class="btn small' + (active ? '' : ' primary') + '" data-admin-action="' + (active ? 'supplier-deactivate' : 'supplier-activate') + '" data-email="' + esc(x.email) + '" data-name="' + esc(x.name) + '">' + (active ? 'Pasife Al' : 'Aktifleştir') + '</button>' +
+          '<button type="button" class="btn small" data-reset-kind="supplier" data-email="' + esc(x.email) + '" data-name="' + esc(x.name) + '">Şifre Sıfırla</button>' +
+          '</div></td>' +
           '</tr>';
-      }).join("") : '<tr><td colspan="7"><div class="empty">' + (q ? "Aramaya uygun tedarikçi hesabı bulunamadı." : "Henüz tedarikçi hesabı yok.") + '</div></td></tr>';
+      }).join("") : '<tr><td colspan="8"><div class="empty">' + (q ? "Aramaya uygun tedarikçi hesabı bulunamadı." : "Henüz tedarikçi hesabı yok.") + '</div></td></tr>';
     } catch (err) {
-      tbody.innerHTML = '<tr><td colspan="7"><div class="empty">' + esc(err.message) + '</div></td></tr>';
+      tbody.innerHTML = '<tr><td colspan="8"><div class="empty">' + esc(err.message) + '</div></td></tr>';
     }
   }
 
@@ -5850,6 +6050,118 @@ td.nowrap{white-space:nowrap}
         return { secret: res.temporary_password, message: name + " (" + res.email + ") tedarikçi paneli için yeni geçici şifre oluşturuldu." };
       }
     });
+  });
+
+  /* ---------- Hesap detayı, pasifleştirme ve CSV ---------- */
+  var detailBackdrop = document.getElementById("detail-backdrop");
+  function closeDetailModal() {
+    detailBackdrop.hidden = true;
+    document.body.style.overflow = "";
+  }
+  function openDetailModal(title, html) {
+    document.getElementById("detail-title").textContent = title;
+    document.getElementById("detail-body").innerHTML = html;
+    detailBackdrop.hidden = false;
+    document.body.style.overflow = "hidden";
+    document.getElementById("detail-close").focus();
+  }
+  document.getElementById("detail-close").addEventListener("click", closeDetailModal);
+  detailBackdrop.addEventListener("mousedown", function (e) { if (e.target === detailBackdrop) closeDetailModal(); });
+  document.addEventListener("keydown", function (e) { if (e.key === "Escape" && !detailBackdrop.hidden) closeDetailModal(); });
+
+  async function downloadAdminCsv(file) {
+    try {
+      var res = await fetch(API + "/admin/export/" + file, { headers: { Authorization: "Bearer " + adminToken } });
+      if (res.status === 401) { logout("Oturumunuz sona erdi. Lütfen tekrar giriş yapın."); return; }
+      if (!res.ok) {
+        var msg = "İndirme başarısız oldu.";
+        try { var d = await res.json(); if (d && d.detail) msg = d.detail; } catch (e) {}
+        throw new Error(msg);
+      }
+      var blob = await res.blob();
+      var a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = file;
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+      toast("CSV indirildi.");
+    } catch (err) { toast(err.message || "İndirme başarısız oldu."); }
+  }
+
+  function showSmeDetail(d) {
+    var s = d.sme || {};
+    var html = '<p><span class="badge ' + (s.is_active ? 'ok' : 'red') + '">' + (s.is_active ? 'Aktif' : 'Pasif') + '</span></p>' +
+      '<div class="detail-grid">' +
+      '<div><span class="muted">Firma</span><br><strong>' + esc(s.company_name) + '</strong></div>' +
+      '<div><span class="muted">E-posta</span><br><strong>' + esc(s.email) + '</strong></div>' +
+      '<div><span class="muted">Kayıt</span><br>' + esc(fmtDate(s.created_at)) + '</div>' +
+      '<div><span class="muted">Talep / Tedarikçi</span><br>' + esc(s.rfq_count) + ' talep · ' + esc(s.supplier_count) + ' tedarikçi</div>' +
+      '</div>' +
+      '<h3 style="margin:16px 0 6px;font-size:15px;">Talepler</h3>' +
+      ((d.rfqs || []).length ? '<div class="table-wrap"><table><thead><tr><th>Talep</th><th>Durum</th><th>Teklif</th><th>Tarih</th></tr></thead><tbody>' +
+        d.rfqs.map(function (r) { return '<tr><td>' + esc(r.title) + '</td><td>' + (r.status === 'awarded' ? 'Kazanan seçildi' : 'Açık') + '</td><td>' + esc(r.quote_count) + '</td><td class="nowrap">' + esc(fmtDate(r.created_at)) + '</td></tr>'; }).join('') +
+        '</tbody></table></div>' : '<p class="muted">Henüz talep yok.</p>') +
+      '<h3 style="margin:16px 0 6px;font-size:15px;">Tedarikçi Listesi</h3>' +
+      ((d.suppliers || []).length ? '<div class="table-wrap"><table><thead><tr><th>Firma</th><th>E-posta</th><th>Telefon</th><th>Durum</th></tr></thead><tbody>' +
+        d.suppliers.map(function (x) { return '<tr><td>' + esc(x.name) + '</td><td>' + esc(x.email || '—') + '</td><td>' + esc(x.phone || '—') + '</td><td>' + (x.is_active ? 'Aktif' : 'Pasif') + '</td></tr>'; }).join('') +
+        '</tbody></table></div>' : '<p class="muted">Henüz tedarikçi eklenmemiş.</p>');
+    openDetailModal(s.company_name || "KOBİ Detayı", html);
+  }
+
+  function showSupplierDetail(d) {
+    var html = '<p><span class="badge ' + (d.is_active ? 'ok' : 'red') + '">' + (d.is_active ? 'Aktif' : 'Pasif') + '</span></p>' +
+      '<div class="detail-grid">' +
+      '<div><span class="muted">Firma</span><br><strong>' + esc(d.name) + '</strong></div>' +
+      '<div><span class="muted">E-posta</span><br><strong>' + esc(d.email) + '</strong></div>' +
+      '<div><span class="muted">Kategoriler</span><br>' + esc((d.categories || []).join(", ") || "—") + '</div>' +
+      '</div>' +
+      '<h3 style="margin:16px 0 6px;font-size:15px;">Bağlı Kayıtlar</h3>' +
+      ((d.rows || []).length ? '<div class="table-wrap"><table><thead><tr><th>Firma</th><th>Bağlı KOBİ</th><th>Şehir</th><th>Telefon</th><th>Durum</th></tr></thead><tbody>' +
+        d.rows.map(function (x) { return '<tr><td>' + esc(x.name) + '</td><td>' + esc(x.sme_company || 'Dizin') + '</td><td>' + esc(x.city || '—') + '</td><td>' + esc(x.phone || '—') + '</td><td>' + (x.is_active ? 'Aktif' : 'Pasif') + '</td></tr>'; }).join('') +
+        '</tbody></table></div>' : '<p class="muted">Kayıt yok.</p>');
+    openDetailModal(d.name || d.email, html);
+  }
+
+  document.addEventListener("click", async function (e) {
+    var exportBtn = e.target.closest ? e.target.closest("button[data-export]") : null;
+    if (exportBtn) { downloadAdminCsv(exportBtn.dataset.export); return; }
+    var btn = e.target.closest ? e.target.closest("button[data-admin-action]") : null;
+    if (!btn) return;
+    var action = btn.dataset.adminAction;
+    try {
+      if (action === "sme-detail" || action === "supplier-detail") {
+        var data = action === "sme-detail"
+          ? await api("/admin/smes/" + encodeURIComponent(btn.dataset.id))
+          : await api("/admin/supplier-accounts/" + encodeURIComponent(btn.dataset.email));
+        if (action === "sme-detail") showSmeDetail(data); else showSupplierDetail(data);
+        return;
+      }
+      var kind = action.indexOf("supplier") === 0 ? "supplier" : "sme";
+      var activating = action.indexOf("activate") >= 0;
+      var id = btn.dataset.id || "";
+      var email = btn.dataset.email || "";
+      var name = btn.dataset.name || email;
+      confirmAction({
+        title: activating ? "Hesabı aktifleştir" : "Hesabı pasife al",
+        message: activating
+          ? name + " (" + email + ") hesabı yeniden aktifleştirilecek. Kullanıcı tekrar giriş yapabilecek."
+          : name + " (" + email + ") hesabı pasife alınacak. Kullanıcı giriş yapamayacak ve açık oturumları kapanacak. Veriler silinmez; daha sonra tekrar aktifleştirilebilir.",
+        confirmText: activating ? "Aktifleştir" : "Pasife Al",
+        danger: !activating,
+        run: async function () {
+          if (kind === "sme") {
+            await api("/admin/smes/" + encodeURIComponent(id) + "/set-active", { method: "POST", body: JSON.stringify({ active: activating }) });
+            await loadSmes();
+          } else {
+            await api("/admin/supplier-accounts/set-active", { method: "POST", body: JSON.stringify({ email: email, active: activating }) });
+            await loadSuppliers();
+          }
+          toast(activating ? "Hesap aktifleştirildi." : "Hesap pasife alındı.");
+          return {};
+        }
+      });
+    } catch (err) { if (!err.auth) toast(err.message); }
   });
 
   /* ---------- Yöneticiler ---------- */
