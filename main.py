@@ -1,4 +1,4 @@
-import os, secrets, hashlib, base64, hmac
+import os, secrets, hashlib, base64, hmac, json, urllib.request, urllib.error
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List
 
@@ -19,6 +19,12 @@ MAGIC_LINK_DAYS = 7
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./teklifmotoru.db")
 if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+
+# Otomatik e-posta: RESEND_API_KEY tanımlıysa Resend üzerinden gönderilir.
+# Anahtar yoksa sistem içi bildirimler çalışmaya devam eder, e-posta gönderilmez.
+APP_BASE_URL = os.getenv("APP_BASE_URL", "https://teklifmotoru-production-a6a28ded.up.railway.app").rstrip("/")
+RESEND_API_KEY = os.getenv("RESEND_API_KEY", "").strip()
+EMAIL_FROM = os.getenv("EMAIL_FROM", "TeklifMotoru <onboarding@resend.dev>")
 
 def utcnow():
     return datetime.now(timezone.utc).replace(tzinfo=None)
@@ -54,12 +60,14 @@ class Sme(Base):
 class Supplier(Base):
     __tablename__ = "supplier"
     id = Column(Integer, primary_key=True)
-    sme_id = Column(Integer, ForeignKey("sme.id"), nullable=False)
+    sme_id = Column(Integer, ForeignKey("sme.id"), nullable=True)  # NULL: bağımsız dizin tedarikçisi
     name = Column(String, nullable=False)
     email = Column(String)
     phone = Column(String)
     password_hash = Column(String, nullable=True)  # Tedarikçi paneli şifresi
     categories = Column(String, default="")  # Virgülle ayrılmış kategori kodları
+    city = Column(String, nullable=True)
+    about = Column(Text, nullable=True)
     created_at = Column(DateTime, default=utcnow)
     sme = relationship("Sme", back_populates="suppliers")
 
@@ -133,12 +141,26 @@ class Award(Base):
     quote_id = Column(Integer, ForeignKey("quote.id"), nullable=False)
     awarded_at = Column(DateTime, default=utcnow)
 
+class Notification(Base):
+    __tablename__ = "notification"
+    id = Column(Integer, primary_key=True)
+    audience = Column(String, nullable=False, index=True)   # "sme" veya "supplier"
+    user_key = Column(String, nullable=False, index=True)   # SME id veya tedarikçi e-postası
+    title = Column(String, nullable=False)
+    body = Column(Text, nullable=False)
+    link = Column(String, default="")
+    read = Column(Boolean, default=False)
+    created_at = Column(DateTime, default=utcnow)
+
 Base.metadata.create_all(bind=engine)
 
 # Mevcut (eski) veritabanlarına eksik sütunları ekle.
 for _sql in (
     "ALTER TABLE supplier ADD COLUMN password_hash VARCHAR",
     "ALTER TABLE supplier ADD COLUMN categories VARCHAR",
+    "ALTER TABLE supplier ADD COLUMN city VARCHAR",
+    "ALTER TABLE supplier ADD COLUMN about TEXT",
+    "ALTER TABLE supplier ALTER COLUMN sme_id DROP NOT NULL",
     "ALTER TABLE rfq ADD COLUMN category VARCHAR DEFAULT 'sebze_meyve'",
 ):
     with engine.connect() as _conn:
@@ -163,6 +185,8 @@ class SupplierCreate(BaseModel):
     email: Optional[str] = None
     phone: Optional[str] = None
     categories: Optional[str] = None
+    city: Optional[str] = None
+    about: Optional[str] = None
 
 class RfqItemCreate(BaseModel):
     product_name: str
@@ -200,6 +224,11 @@ class AwardRequest(BaseModel):
 class SupplierAuth(BaseModel):
     email: EmailStr
     password: str
+    company_name: Optional[str] = None
+    phone: Optional[str] = None
+    city: Optional[str] = None
+    about: Optional[str] = None
+    categories: Optional[List[str]] = None
 
 class SupplierCategories(BaseModel):
     categories: List[str]
@@ -293,15 +322,79 @@ def rfq_dict(rfq: Rfq, db: Session) -> dict:
         "quote_count": quote_count,
     }
 
+
+def supplier_dict(s: Supplier) -> dict:
+    return {"id": s.id, "name": s.name, "email": s.email, "phone": s.phone,
+            "city": s.city or "", "about": s.about or "",
+            "categories": s.categories or "", "directory": s.sme_id is None}
+
+
+def notification_dict(n: Notification) -> dict:
+    return {"id": n.id, "title": n.title, "body": n.body,
+            "link": n.link or "", "read": bool(n.read),
+            "created_at": n.created_at.isoformat() if n.created_at else None}
+
+
+def add_notification(db: Session, audience: str, user_key, title: str, body: str, link: str = ""):
+    db.add(Notification(audience=audience, user_key=str(user_key),
+                        title=title, body=body, link=link, read=False))
+
+
+def notifications_payload(db: Session, audience: str, user_key, limit: int = 30) -> dict:
+    cap = max(1, min(int(limit or 30), 100))
+    base = db.query(Notification).filter(Notification.audience == audience,
+                                         Notification.user_key == str(user_key))
+    rows = base.order_by(Notification.created_at.desc(), Notification.id.desc()).limit(cap).all()
+    unread = base.filter(Notification.read == False).count()
+    return {"notifications": [notification_dict(n) for n in rows],
+            "unread": unread, "email_enabled": bool(RESEND_API_KEY)}
+
+
+def absolute_url(path: str) -> str:
+    if not path:
+        return APP_BASE_URL + "/"
+    if path.startswith("http://") or path.startswith("https://"):
+        return path
+    return APP_BASE_URL + path
+
+
+def send_email(to_email: Optional[str], subject: str, text: str) -> bool:
+    """Resend API ile e-posta gönderir. Anahtar yoksa veya gönderim başarısızsa False döner."""
+    if not to_email or not RESEND_API_KEY:
+        return False
+    safe_subject = (subject or "TeklifMotoru").replace("\r", " ").replace("\n", " ")[:200]
+    payload = {"from": EMAIL_FROM, "to": [to_email], "subject": safe_subject, "text": text}
+    req = urllib.request.Request(
+        "https://api.resend.com/emails",
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Authorization": "Bearer " + RESEND_API_KEY,
+                 "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return 200 <= resp.status < 300
+    except Exception:
+        return False
+
+
+def send_notification_email(to_email: Optional[str], title: str, body: str, link: str = "") -> bool:
+    if not to_email or not RESEND_API_KEY:
+        return False
+    text = body + "\n\n" + absolute_url(link) + "\n\nTeklifMotoru"
+    return send_email(to_email, title, text)
+
+
 # ---------- APP ----------
-APP_VERSION = "0.5.0"
+APP_VERSION = "0.6.0"
 app = FastAPI(title="TeklifMotoru API", version=APP_VERSION)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True,
                    allow_methods=["*"], allow_headers=["*"])
 
 @app.get("/health")
 def health():
-    return {"ok": True, "version": APP_VERSION}
+    return {"ok": True, "version": APP_VERSION, "database": engine.name,
+            "email_enabled": bool(RESEND_API_KEY)}
 
 # ---------- KOBİ AUTH ----------
 @app.post("/api/auth/register")
@@ -325,19 +418,22 @@ def login(data: SmeLogin, db: Session = Depends(get_db)):
 # ---------- SUPPLIERS (KOBİ tarafı) ----------
 @app.get("/api/suppliers")
 def list_suppliers(sme: Sme = Depends(get_current_sme), db: Session = Depends(get_db)):
-    sups = db.query(Supplier).filter(Supplier.sme_id == sme.id).all()
-    return [{"id": s.id, "name": s.name, "email": s.email, "phone": s.phone,
-             "categories": s.categories or ""} for s in sups]
+    own = db.query(Supplier).filter(Supplier.sme_id == sme.id).order_by(Supplier.name.asc()).all()
+    own_emails = {(s.email or "").strip().lower() for s in own if s.email}
+    directory = db.query(Supplier).filter(Supplier.sme_id.is_(None)).order_by(Supplier.name.asc()).limit(300).all()
+    out = [supplier_dict(s) for s in own]
+    out += [supplier_dict(s) for s in directory
+            if not ((s.email or "").strip().lower() in own_emails and s.email)]
+    return out
 
 @app.post("/api/suppliers")
 def add_supplier(data: SupplierCreate, sme: Sme = Depends(get_current_sme),
                  db: Session = Depends(get_db)):
     cats = sorted(set(parse_categories(data.categories)))
     s = Supplier(sme_id=sme.id, name=data.name, email=data.email, phone=data.phone,
-                 categories=",".join(cats))
+                 categories=",".join(cats), city=data.city, about=data.about)
     db.add(s); db.commit(); db.refresh(s)
-    return {"id": s.id, "name": s.name, "email": s.email, "phone": s.phone,
-            "categories": s.categories or ""}
+    return supplier_dict(s)
 
 # ---------- RFQ (KOBİ tarafı) ----------
 @app.post("/api/rfqs")
@@ -377,8 +473,11 @@ def create_magic_links(rfq_id: int, data: MagicLinkRequest,
         raise HTTPException(status_code=404, detail="RFQ bulunamadı")
     created = []
     for sid in data.supplier_ids:
-        sup = db.query(Supplier).filter(Supplier.id == sid, Supplier.sme_id == sme.id).first()
+        sup = db.query(Supplier).filter(Supplier.id == sid).first()
         if not sup:
+            continue
+        # Yalnızca kendi tedarikçileri veya dizindeki bağımsız tedarikçiler davet edilebilir.
+        if sup.sme_id not in (sme.id, None):
             continue
         if rfq.category not in parse_categories(sup.categories):
             raise HTTPException(
@@ -388,11 +487,26 @@ def create_magic_links(rfq_id: int, data: MagicLinkRequest,
         token = secrets.token_urlsafe(24)
         db.add(MagicLink(rfq_id=rfq.id, supplier_id=sup.id, token=token,
                          expires_at=utcnow() + timedelta(days=MAGIC_LINK_DAYS)))
+        if sup.email:
+            deadline_txt = rfq.deadline.strftime("%d.%m.%Y %H:%M") if rfq.deadline else "Belirtilmedi"
+            body = (f"{sme.company_name} sizi '{rfq.title}' talebine davet etti. "
+                    f"Kategori: {CATEGORY_LABELS.get(rfq.category, rfq.category)}. "
+                    f"Son teklif tarihi: {deadline_txt}.")
+            add_notification(db, "supplier", sup.email, f"Yeni teklif talebi: {rfq.title}", body,
+                             f"/teklif/{token}")
         created.append({"supplier_id": sup.id, "supplier_name": sup.name,
                         "supplier_email": sup.email, "supplier_phone": sup.phone,
-                        "token": token, "url": f"/teklif/{token}"})
+                        "token": token, "url": f"/teklif/{token}",
+                        "email_sent": False})
     db.commit()
-    return {"links": created}
+    for item in created:
+        if item["supplier_email"]:
+            body = (f"{sme.company_name} sizi '{rfq.title}' talebine davet etti. "
+                    f"Kategori: {CATEGORY_LABELS.get(rfq.category, rfq.category)}. "
+                    f"Teklif vermek için bağlantıya tıklayın.")
+            item["email_sent"] = send_notification_email(
+                item["supplier_email"], f"Yeni teklif talebi: {rfq.title}", body, item["url"])
+    return {"links": created, "email_enabled": bool(RESEND_API_KEY)}
 
 @app.get("/api/rfqs/{rfq_id}/quotes")
 def list_quotes(rfq_id: int, sme: Sme = Depends(get_current_sme), db: Session = Depends(get_db)):
@@ -468,7 +582,26 @@ def award_rfq(rfq_id: int, data: AwardRequest, sme: Sme = Depends(get_current_sm
         raise HTTPException(status_code=404, detail="Teklif bulunamadı")
     db.add(Award(rfq_id=rfq_id, quote_id=q.id))
     rfq.status = "awarded"
+    notices = []
+    seen = set()
+    for quote in db.query(Quote).filter(Quote.rfq_id == rfq_id).all():
+        email = (quote.supplier.email or "").strip()
+        if not email or email.lower() in seen:
+            continue
+        seen.add(email.lower())
+        if quote.id == q.id:
+            title = "Tebrikler, teklifiniz seçildi"
+            body = (f"{rfq.sme.company_name}, '{rfq.title}' talebinde sizin teklifinizi seçti. "
+                    "Firma sizinle iletişime geçecektir.")
+        else:
+            title = "Teklif sonucu"
+            body = (f"{rfq.sme.company_name}, '{rfq.title}' talebi için başka bir teklifi seçti. "
+                    "İlginiz için teşekkür ederiz.")
+        add_notification(db, "supplier", email, title, body, "/tedarikci")
+        notices.append((email, title, body))
     db.commit()
+    for email, title, body in notices:
+        send_notification_email(email, title, body, "/tedarikci")
     return {"ok": True, "awarded_supplier": q.supplier.name, "quote_id": q.id}
 
 # ---------- PUBLIC / MAGIC LINK ----------
@@ -522,6 +655,8 @@ def submit_quote(token: str, data: QuoteInput, db: Session = Depends(get_db)):
         if not rfq_item:
             raise HTTPException(status_code=400, detail="Geçersiz ürün satırı")
         validated.append(it)
+    rfq_items = {i.id: i for i in db.query(RfqItem).filter(RfqItem.rfq_id == link.rfq_id).all()}
+    total = round(sum(it.unit_price * rfq_items[it.rfq_item_id].quantity for it in validated), 2)
     existing = db.query(Quote).filter(Quote.rfq_id == link.rfq_id,
                                        Quote.supplier_id == link.supplier_id).first()
     if existing:
@@ -533,7 +668,12 @@ def submit_quote(token: str, data: QuoteInput, db: Session = Depends(get_db)):
         for it in validated:
             db.add(QuoteItem(quote_id=existing.id, rfq_item_id=it.rfq_item_id, unit_price=it.unit_price))
         link.used = True
+        title = "Teklif güncellendi"
+        body = (f"{link.supplier.name}, '{rfq.title}' talebine teklifini güncelledi. "
+                f"Yeni toplam: {total:.2f} TL.")
+        add_notification(db, "sme", rfq.sme_id, title, body, "/kobi")
         db.commit()
+        send_notification_email(rfq.sme.email, title, body, "/kobi")
         return {"ok": True, "quote_id": existing.id, "updated": True}
     q = Quote(rfq_id=link.rfq_id, supplier_id=link.supplier_id,
               delivery_days=data.delivery_days, payment_terms_days=data.payment_terms_days,
@@ -542,21 +682,58 @@ def submit_quote(token: str, data: QuoteInput, db: Session = Depends(get_db)):
     for it in validated:
         db.add(QuoteItem(quote_id=q.id, rfq_item_id=it.rfq_item_id, unit_price=it.unit_price))
     link.used = True
+    title = "Yeni teklif alındı"
+    body = (f"{link.supplier.name}, '{rfq.title}' talebine teklif verdi. "
+            f"Toplam: {total:.2f} TL, teslim: {data.delivery_days} gün, "
+            f"vade: {data.payment_terms_days} gün.")
+    add_notification(db, "sme", rfq.sme_id, title, body, "/kobi")
     db.commit()
+    send_notification_email(rfq.sme.email, title, body, "/kobi")
     return {"ok": True, "quote_id": q.id, "updated": False}
 
 # ---------- SUPPLIER PORTAL AUTH & PANEL ----------
 @app.post("/api/supplier/register")
 def supplier_register(data: SupplierAuth, db: Session = Depends(get_db)):
-    sups = db.query(Supplier).filter(Supplier.email == data.email).all()
-    if not sups:
-        raise HTTPException(status_code=404,
-                            detail="Bu e-posta ile kayıtlı tedarikçi bulunamadı. Önce bir KOBİ sizi listesine eklemeli.")
+    email = str(data.email)
+    sups = db.query(Supplier).filter(Supplier.email == email).all()
     hp = hash_password(data.password)
-    for s in sups:
-        s.password_hash = hp
-    db.commit()
-    return {"token": create_supplier_token(data.email), "email": data.email, "name": sups[0].name}
+    provided_cats = sorted({c for c in (data.categories or []) if c in CATEGORY_LABELS})
+    if sups:
+        # KOBİ tarafından listeye eklenmiş tedarikçi ilk kez şifre belirliyor.
+        if any(s.password_hash for s in sups):
+            raise HTTPException(status_code=409,
+                                detail="Bu e-posta ile tedarikçi hesabı zaten oluşturulmuş. Giriş yapın.")
+        for s in sups:
+            s.password_hash = hp
+        directory_row = db.query(Supplier).filter(Supplier.email == email,
+                                                  Supplier.sme_id.is_(None)).first()
+        requested_name = (data.company_name or "").strip()
+        if not directory_row and requested_name:
+            cats = provided_cats or sorted({c for s in sups for c in parse_categories(s.categories)})
+            if not cats:
+                raise HTTPException(status_code=400, detail="Dizinde yer almak için en az bir kategori seçin.")
+            phone = data.phone or next((s.phone for s in sups if s.phone), None)
+            directory_row = Supplier(sme_id=None, name=requested_name, email=email,
+                                     phone=phone, categories=",".join(cats), password_hash=hp,
+                                     city=data.city, about=data.about)
+            db.add(directory_row)
+        elif directory_row and provided_cats:
+            directory_row.categories = ",".join(provided_cats)
+        db.commit()
+        return {"token": create_supplier_token(email), "email": email,
+                "name": directory_row.name if directory_row else sups[0].name,
+                "directory": bool(directory_row)}
+    # Bağımsız tedarikçi: KOBİ listesine eklenmeden kendi hesabını açar ve dizine girer.
+    if not data.company_name or not data.company_name.strip():
+        raise HTTPException(status_code=400, detail="Bağımsız kayıt için firma adı gerekli.")
+    if not provided_cats:
+        raise HTTPException(status_code=400, detail="En az bir kategori seçin.")
+    s = Supplier(sme_id=None, name=data.company_name.strip(), email=email,
+                 phone=data.phone, categories=",".join(provided_cats), password_hash=hp,
+                 city=data.city, about=data.about)
+    db.add(s); db.commit(); db.refresh(s)
+    return {"token": create_supplier_token(email), "email": email, "name": s.name,
+            "directory": True}
 
 @app.post("/api/supplier/login")
 def supplier_login(data: SupplierAuth, db: Session = Depends(get_db)):
@@ -620,7 +797,8 @@ def supplier_panel(email: str = Depends(get_current_supplier_email),
             "status": "won" if is_winner else ("lost" if rfq.status == "awarded" else "pending"),
         })
 
-    return {"name": sups[0].name, "incoming": incoming, "my_quotes": my_quotes,
+    display_name = next((s.name for s in sups if s.sme_id is None), sups[0].name)
+    return {"name": display_name, "incoming": incoming, "my_quotes": my_quotes,
             "categories": cats, "all_categories": CATEGORY_OPTIONS}
 
 @app.post("/api/supplier/categories")
@@ -638,6 +816,91 @@ def set_supplier_categories(data: SupplierCategories,
         s.categories = joined
     db.commit()
     return {"categories": sorted(set(valid))}
+
+
+# ---------- BİLDİRİMLER ----------
+@app.get("/api/notifications")
+def list_sme_notifications(limit: int = 30, sme: Sme = Depends(get_current_sme),
+                           db: Session = Depends(get_db)):
+    return notifications_payload(db, "sme", sme.id, limit)
+
+
+@app.post("/api/notifications/read-all")
+def read_all_sme_notifications(sme: Sme = Depends(get_current_sme),
+                               db: Session = Depends(get_db)):
+    rows = db.query(Notification).filter(Notification.audience == "sme",
+                                         Notification.user_key == str(sme.id),
+                                         Notification.read == False).all()
+    for n in rows:
+        n.read = True
+    db.commit()
+    return {"ok": True, "updated": len(rows)}
+
+
+@app.post("/api/notifications/{notif_id}/read")
+def read_sme_notification(notif_id: int, sme: Sme = Depends(get_current_sme),
+                          db: Session = Depends(get_db)):
+    n = db.query(Notification).filter(Notification.id == notif_id,
+                                      Notification.audience == "sme",
+                                      Notification.user_key == str(sme.id)).first()
+    if not n:
+        raise HTTPException(status_code=404, detail="Bildirim bulunamadı")
+    n.read = True
+    db.commit()
+    return {"ok": True}
+
+
+@app.get("/api/supplier/notifications")
+def list_supplier_notifications(limit: int = 30,
+                                email: str = Depends(get_current_supplier_email),
+                                db: Session = Depends(get_db)):
+    return notifications_payload(db, "supplier", email, limit)
+
+
+@app.post("/api/supplier/notifications/read-all")
+def read_all_supplier_notifications(email: str = Depends(get_current_supplier_email),
+                                    db: Session = Depends(get_db)):
+    rows = db.query(Notification).filter(Notification.audience == "supplier",
+                                         Notification.user_key == email,
+                                         Notification.read == False).all()
+    for n in rows:
+        n.read = True
+    db.commit()
+    return {"ok": True, "updated": len(rows)}
+
+
+@app.post("/api/supplier/notifications/{notif_id}/read")
+def read_supplier_notification(notif_id: int,
+                               email: str = Depends(get_current_supplier_email),
+                               db: Session = Depends(get_db)):
+    n = db.query(Notification).filter(Notification.id == notif_id,
+                                      Notification.audience == "supplier",
+                                      Notification.user_key == email).first()
+    if not n:
+        raise HTTPException(status_code=404, detail="Bildirim bulunamadı")
+    n.read = True
+    db.commit()
+    return {"ok": True}
+
+
+# ---------- TEDARİKÇİ DİZİNİ ----------
+@app.get("/api/directory")
+def supplier_directory(q: Optional[str] = None, category: Optional[str] = None,
+                       sme: Sme = Depends(get_current_sme),
+                       db: Session = Depends(get_db)):
+    query = db.query(Supplier).filter(Supplier.sme_id.is_(None))
+    if category and category in CATEGORY_LABELS:
+        query = query.filter(Supplier.categories.like("%" + category + "%"))
+    rows = query.order_by(Supplier.name.asc()).limit(200).all()
+    needle = (q or "").strip().lower()
+    if needle:
+        filtered = []
+        for s in rows:
+            haystack = " ".join([s.name or "", s.city or "", s.about or "", s.categories or ""]).lower()
+            if needle in haystack:
+                filtered.append(s)
+        rows = filtered
+    return [supplier_dict(s) for s in rows]
 
 # ---------- HTML PAGES ----------
 
@@ -826,6 +1089,9 @@ hr { border: none; border-top: 1px solid var(--line); margin: 18px 0; }
 #auth-view .tabs { justify-content: center; }
 #auth-view button[type="submit"] { width: 100%; margin-top: 8px; }
 
+.notif-bell { background: rgba(255,255,255,0.14) !important; color: #fff; box-shadow: none !important; padding: 8px 12px; }
+.notif-bell:hover { background: rgba(255,255,255,0.24) !important; }
+
 @media (max-width: 640px) {
   main { padding: 20px 12px 48px; }
   .card { padding: 18px; }
@@ -960,7 +1226,7 @@ hr { border: none; border-top: 1px solid var(--line); margin: 18px 0; }
     <p>Tek bir talebe tüm tedarikçilerden fiyat, vade ve teslim süresi toplayın; gerçek toplam maliyeti karşılaştırın, dakikalar içinde doğru kararı verin.</p>
     <div class="hero-actions">
       <a class="cta primary" href="/kobi">KOBİ Paneline Gir →</a>
-      <a class="cta secondary" href="/tedarikci">Tedarikçi Paneline Gir</a>
+      <a class="cta secondary" href="/tedarikci">Tedarikçi Girişi / Kayıt</a>
     </div>
   </section>
 
@@ -974,8 +1240,8 @@ hr { border: none; border-top: 1px solid var(--line); margin: 18px 0; }
     <article class="role-card">
       <div class="role-icon teal">🚚</div>
       <h2>Tedarikçi / Satıcı</h2>
-      <p>Üye olmadan linkten teklifini saniyeler içinde ilet. Sadece ilgilendiğin kategorilerdeki talepleri gör; verdiğin tekliflerin durumunu panelden takip et.</p>
-      <a class="cta secondary" href="/tedarikci">Tedarikçi olarak gir</a>
+      <p>Bağımsız tedarikçi hesabı aç, dizinde görün veya linkten üye olmadan teklif ver. İlgilendiğin kategorilerdeki talepleri gör, tekliflerinin durumunu takip et.</p>
+      <a class="cta secondary" href="/tedarikci">Tedarikçi olarak başla</a>
     </article>
   </section>
 
@@ -1271,7 +1537,15 @@ hr { border: none; border-top: 1px solid var(--line); margin: 18px 0; }
 <nav class="tabs">
 <button class="tab active" data-view="rfqs">RFQ'lar</button>
 <button class="tab" data-view="suppliers">Tedarikçiler</button>
+<button class="tab" data-view="directory">Tedarikçi Dizini</button>
 </nav>
+<div id="notif-panel" class="card" hidden style="padding:16px 18px;">
+<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+<strong>Bildirimler</strong>
+<button type="button" style="background:#e2e8f0;color:#334155;box-shadow:none;" onclick="markAllRead()">Tümünü Okundu Say</button>
+</div>
+<div id="notif-list"></div>
+</div>
 <div id="rfqs-view">
 <div class="card">
 <h2>Yeni Talep (RFQ)</h2>
@@ -1316,7 +1590,19 @@ hr { border: none; border-top: 1px solid var(--line); margin: 18px 0; }
 <button type="submit">Ekle</button>
 </form>
 </div>
-<div class="card"><h2>Tedarikçi Listesi</h2><div id="supplier-list"></div></div>
+<div class="card"><h2>Tedarikçilerim ve Dizin</h2><div id="supplier-list"></div></div>
+</div>
+<div id="directory-view" hidden>
+<div class="card">
+<h2>Tedarikçi Dizini</h2>
+<p class="muted">Bağımsız kayıtlı tedarikçileri keşfedin. Bir talebe davet etmek için RFQ detayında tedarikçiyi seçin.</p>
+<form id="directory-form" style="display:flex;gap:10px;flex-wrap:wrap;align-items:end;">
+<label style="flex:1;min-width:220px;">Firma, şehir veya ürün ara <input type="text" id="dir_q" placeholder="Örn. sebze, İstanbul"/></label>
+<label style="min-width:190px;">Kategori <select id="dir_category"><option value="">Tüm kategoriler</option></select></label>
+<button type="submit">Ara</button>
+</form>
+<div id="directory-list"></div>
+</div>
 </div>
 </section>
 <footer style="text-align:center;color:#64748b;font-size:12px;margin-top:24px;padding:12px;"><a href="/kvkk">KVKK</a> · <a href="/gizlilik">Gizlilik</a> · <a href="/kullanim-sartlari">Kullanım Şartları</a></footer>
@@ -1330,8 +1616,8 @@ document.querySelectorAll(".tab[data-tab]").forEach(btn=>{btn.onclick=()=>{docum
 document.getElementById("company-row").style.display="none";
 document.getElementById("auth-form").onsubmit=async(e)=>{e.preventDefault();const email=document.getElementById("email").value;const password=document.getElementById("password").value;try{let data;if(currentView==="register"){const company_name=document.getElementById("company_name").value;data=await api("/auth/register",{method:"POST",body:JSON.stringify({email,password,company_name})})}else{data=await api("/auth/login",{method:"POST",body:JSON.stringify({email,password})})}token=data.token;localStorage.setItem("token",token);localStorage.setItem("sme",JSON.stringify(data.sme));showApp()}catch(err){alert(err.message)}};
 function logout(){token=null;localStorage.clear();document.getElementById("auth-view").hidden=false;document.getElementById("app-view").hidden=true;document.getElementById("userbar").innerHTML=""}
-function showApp(){document.getElementById("auth-view").hidden=true;document.getElementById("app-view").hidden=false;const sme=JSON.parse(localStorage.getItem("sme")||"{}");document.getElementById("userbar").innerHTML=`<span class="chip">KOBİ Paneli</span><span class="company">${sme.company_name||""}</span><button onclick="logout()">Çıkış</button>`;loadRfqs();loadSuppliers()}
-document.querySelectorAll(".tab[data-view]").forEach(btn=>{btn.onclick=()=>{document.querySelectorAll(".tab[data-view]").forEach(b=>b.classList.remove("active"));btn.classList.add("active");const v=btn.dataset.view;document.getElementById("rfqs-view").hidden=v!=="rfqs";document.getElementById("suppliers-view").hidden=v!=="suppliers"}});
+function showApp(){document.getElementById("auth-view").hidden=true;document.getElementById("app-view").hidden=false;const sme=JSON.parse(localStorage.getItem("sme")||"{}");document.getElementById("userbar").innerHTML=`<span class="chip">KOBİ Paneli</span><span class="company">${sme.company_name||""}</span><button class="notif-bell" onclick="toggleNotifications()">🔔 <span id="notif-count"></span></button><button onclick="logout()">Çıkış</button>`;loadRfqs();loadSuppliers();loadNotifications()}
+document.querySelectorAll(".tab[data-view]").forEach(btn=>{btn.onclick=()=>{document.querySelectorAll(".tab[data-view]").forEach(b=>b.classList.remove("active"));btn.classList.add("active");const v=btn.dataset.view;document.getElementById("rfqs-view").hidden=v!=="rfqs";document.getElementById("suppliers-view").hidden=v!=="suppliers";document.getElementById("directory-view").hidden=v!=="directory";if(v==="directory")loadDirectory()}});
 function addItemRow(){const wrap=document.getElementById("items");const row=h("div",{class:"item-row"},h("input",{placeholder:"Ürün adı",class:"i-name"}),h("input",{type:"number",placeholder:"Miktar",class:"i-qty",step:"0.01"}),h("input",{placeholder:"Birim",class:"i-unit",value:"adet"}),h("button",{type:"button",onclick:()=>row.remove()},"×"));wrap.appendChild(row)}
 document.getElementById("add-item").onclick=addItemRow;addItemRow();
 document.getElementById("rfq_category").innerHTML = CATEGORIES.map(c => `<option value="${c.key}">${c.label}</option>`).join("");
@@ -1384,7 +1670,7 @@ async function openRfq(id) {
   }
   sups.forEach(s => {
     const cb = h("input", { type: "checkbox", value: s.id, style: "width:auto;margin-right:8px;" });
-    const lbl = h("label", { class: "checkbox", style: "margin:6px 0;" }, cb, s.name + (s.email ? " (" + s.email + ")" : ""));
+    const lbl = h("label", { class: "checkbox", style: "margin:6px 0;" }, cb, s.name + (s.directory ? " (Dizin)" : "") + (s.email ? " (" + s.email + ")" : ""));
     supBox.appendChild(lbl);
     checks.push(cb);
   });
@@ -1467,7 +1753,82 @@ async function openRfq(id) {
   loadRfqs();
 }
 document.getElementById("supplier-form").onsubmit=async(e)=>{e.preventDefault();const cats=[...document.querySelectorAll(".sup-cat:checked")].map(c=>c.value);if(!cats.length){alert("Tedarikçi için en az bir kategori seçin.");return}try{await api("/suppliers",{method:"POST",body:JSON.stringify({name:document.getElementById("sup_name").value,email:document.getElementById("sup_email").value||null,phone:document.getElementById("sup_phone").value||null,categories:cats.join(",")})});e.target.reset();loadSuppliers()}catch(err){alert(err.message)}};
-async function loadSuppliers(){const list=document.getElementById("supplier-list");try{const sups=await api("/suppliers");list.innerHTML=sups.length?sups.map(s=>{const cats=(s.categories||"").split(",").filter(Boolean).map(c=>CATEGORIES.find(x=>x.key===c)?.label||c).join(", ");return `<div class="row"><strong>${s.name}</strong><span>${s.email||""} ${s.phone||""}`+(cats?" <span class=\"muted\">"+cats+"</span>":" <span class=\"muted\">Kategori seçilmedi</span>")+`</span></div>`}).join(""):"<p>Henüz tedarikçi yok.</p>"}catch(err){list.innerHTML=`<p class="err">${err.message}</p>`}}
+async function loadSuppliers(){
+  const list = document.getElementById("supplier-list");
+  try {
+    const sups = await api("/suppliers");
+    list.innerHTML = "";
+    if (!sups.length) { list.appendChild(h("p", {}, "Henüz tedarikçi yok.")); return; }
+    sups.forEach(s => {
+      const cats = (s.categories || "").split(",").filter(Boolean).map(c => {
+        const x = CATEGORIES.find(y => y.key === c);
+        return x ? x.label : c;
+      }).join(", ");
+      const row = h("div", { class: "row" });
+      row.appendChild(h("strong", {}, (s.name || "") + (s.directory ? " (Dizin)" : "")));
+      const right = h("span", {}, (s.email || "") + " " + (s.phone || "") + " ");
+      right.appendChild(h("span", { class: "muted" }, cats || "Kategori seçilmedi"));
+      row.appendChild(right);
+      list.appendChild(row);
+    });
+  } catch (err) { list.innerHTML = `<p class="err">${err.message}</p>`; }
+}
+
+function toggleNotifications(){const p=document.getElementById("notif-panel");p.hidden=!p.hidden;if(!p.hidden)loadNotifications()}
+async function loadNotifications(){
+  const list=document.getElementById("notif-list");
+  const count=document.getElementById("notif-count");
+  try{
+    const data=await api("/notifications");
+    if(count) count.textContent=data.unread?"("+data.unread+")":"";
+    list.innerHTML="";
+    if(!data.notifications.length) list.appendChild(h("p",{class:"muted"},"Henüz bildiriminiz yok."));
+    data.notifications.forEach(n=>{
+      const row=h("div",{class:"row"});
+      const left=h("div",{});
+      left.appendChild(h("strong",{},(n.read?"":"● ")+n.title));
+      left.appendChild(h("div",{class:"muted"},n.body));
+      const when=n.created_at?new Date(n.created_at).toLocaleString("tr-TR"):"";
+      left.appendChild(h("div",{class:"muted"},when));
+      row.appendChild(left);
+      if(!n.read){
+        const btn=h("button",{type:"button",onclick:async()=>{try{await api(`/notifications/${n.id}/read`,{method:"POST"});loadNotifications()}catch(err){alert(err.message)}}},"Okundu");
+        row.appendChild(btn);
+      }
+      list.appendChild(row);
+    });
+    list.appendChild(h("p",{class:"muted"},data.email_enabled?"Otomatik e-posta bildirimleri açık.":"Otomatik e-posta şu an kapalı; bildirimler burada görünür."));
+  }catch(err){list.innerHTML=`<p class="err">${err.message}</p>`}
+}
+async function markAllRead(){try{await api("/notifications/read-all",{method:"POST"});loadNotifications()}catch(err){alert(err.message)}}
+document.getElementById("dir_category").innerHTML += CATEGORIES.map(c=>`<option value="${c.key}">${c.label}</option>`).join("");
+document.getElementById("directory-form").onsubmit=(e)=>{e.preventDefault();loadDirectory()};
+async function loadDirectory(){
+  const list=document.getElementById("directory-list");
+  try{
+    const params=new URLSearchParams();
+    const q=document.getElementById("dir_q").value.trim();
+    const cat=document.getElementById("dir_category").value;
+    if(q) params.set("q",q);
+    if(cat) params.set("category",cat);
+    const rows=await api("/directory?"+params.toString());
+    list.innerHTML="";
+    if(!rows.length){list.appendChild(h("p",{class:"muted"},"Aramanıza uygun dizin tedarikçisi bulunamadı."));return}
+    rows.forEach(s=>{
+      const cats=(s.categories||"").split(",").filter(Boolean).map(c=>{const x=CATEGORIES.find(y=>y.key===c);return x?x.label:c}).join(", ");
+      const row=h("div",{class:"row"});
+      const left=h("div",{});
+      left.appendChild(h("strong",{},s.name));
+      if(s.city) left.appendChild(h("span",{class:"muted"}," · "+s.city));
+      left.appendChild(h("div",{class:"muted"},cats||"Kategori belirtilmedi"));
+      if(s.about) left.appendChild(h("div",{},s.about));
+      const contact=[s.email,s.phone].filter(Boolean).join(" · ");
+      if(contact) left.appendChild(h("div",{class:"muted"},contact));
+      row.appendChild(left);
+      list.appendChild(row);
+    });
+  }catch(err){list.innerHTML=`<p class="err">${err.message}</p>`}
+}
 if(token){try{showApp()}catch{logout()}}
 </script>
 <script>
@@ -1994,19 +2355,34 @@ main { max-width: 960px; }
 <main>
 <section id="auth-view" class="card">
 <h2>Tedarikçi Girişi</h2>
-<p class="muted">Bir KOBİ sizi listesine eklediyse, e-posta adresinizle şifre belirleyip giriş yapabilirsiniz.</p>
+<p class="muted">Bağımsız tedarikçi hesabı açabilir veya bir KOBİ sizi listesine eklediyse e-posta adresinizle şifre belirleyebilirsiniz.</p>
 <p class="muted">KOBİ misiniz? <a href="/kobi">KOBİ paneline gidin</a></p>
 <div class="tabs">
 <button class="tab active" data-tab="login">Giriş Yap</button>
-<button class="tab" data-tab="register">İlk Kez Şifre Belirle</button>
+<button class="tab" data-tab="register">Bağımsız Kayıt / İlk Şifre</button>
 </div>
 <form id="auth-form">
 <label>E-posta <input type="email" id="email" required/></label>
 <label>Şifre <input type="password" id="password" required/></label>
+<div id="signup-fields" hidden>
+<p class="muted" style="margin-top:-4px;">Bir KOBİ tarafından eklendiyseniz yalnızca e-posta ve şifre yeterlidir. Yeni bağımsız kayıtta firma adı ve en az bir kategori zorunludur; firma adı girerseniz tedarikçi dizininde de görünürsünüz.</p>
+<label>Firma Adı <input type="text" id="sup_company"/></label>
+<label>Telefon <input type="text" id="sup_phone"/></label>
+<label>Şehir <input type="text" id="sup_city" placeholder="Örn. İstanbul"/></label>
+<div style="margin:6px 0 14px;padding:10px;border:1px solid #e2e8f0;border-radius:10px;background:#f8fafc;">
+<div class="muted" style="font-weight:600;margin-bottom:6px;">İlgilendiğiniz kategoriler</div>
+<div id="sup_signup_cats" style="display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;"></div>
+</div>
+<label>Kısa Tanıtım <textarea id="sup_about" placeholder="Ürünleriniz, hizmetiniz, teslimat bölgeniz..."></textarea></label>
+</div>
 <button type="submit">Devam Et</button>
 </form>
 </section>
 <section id="panel-view" hidden>
+<div class="card">
+<h2>Bildirimler <span id="sup-notif-count" class="badge" style="vertical-align:middle;"></span></h2>
+<div id="portal-notif-list"></div>
+</div>
 <div class="card">
 <h2>İlgilendiğim Kategoriler</h2>
 <p class="muted">Sadece seçtiğiniz kategorilerdeki teklif talepleri size gösterilir.</p>
@@ -2026,14 +2402,32 @@ main { max-width: 960px; }
 </main>
 <script>
 const API="/api";let token=localStorage.getItem("sup_token");let mode="login";
-document.querySelectorAll(".tab").forEach(btn=>{btn.onclick=()=>{document.querySelectorAll(".tab").forEach(b=>b.classList.remove("active"));btn.classList.add("active");mode=btn.dataset.tab}});
+const CATEGORIES = [{"key": "sebze_meyve", "label": "Sebze & Meyve"}, {"key": "et_tavuk", "label": "Et & Tavuk"}, {"key": "sut_urunleri", "label": "Süt Ürünleri"}, {"key": "temizlik", "label": "Temizlik & Hijyen"}, {"key": "ambalaj", "label": "Ambalaj"}, {"key": "kuru_gida", "label": "Kuru Gıda"}, {"key": "icecek", "label": "İçecek"}, {"key": "diger", "label": "Diğer"}];
+document.querySelectorAll(".tab").forEach(btn=>{btn.onclick=()=>{document.querySelectorAll(".tab").forEach(b=>b.classList.remove("active"));btn.classList.add("active");mode=btn.dataset.tab;document.getElementById("signup-fields").hidden=mode!=="register"}});
+document.getElementById("signup-fields").hidden=true;
+document.getElementById("sup_signup_cats").innerHTML = CATEGORIES.map(c => `<label class="checkbox" style="margin:0;"><input type="checkbox" class="signup-cat" value="${c.key}"/> ${c.label}</label>`).join("");
 async function api(path,opts={}){const headers={"Content-Type":"application/json",...(opts.headers||{})};if(token)headers["Authorization"]="Bearer "+token;const res=await fetch(API+path,{...opts,headers});const text=await res.text();let data;try{data=JSON.parse(text)}catch{data={detail:text}}if(!res.ok){if(res.status===401&&token){localStorage.removeItem("sup_token");localStorage.removeItem("sup_name");location.reload();return new Promise(()=>{});}throw new Error(Array.isArray(data.detail)?data.detail.map(x=>x.msg||JSON.stringify(x)).join("; "):(data.detail||"İstek başarısız"));}return data}
-document.getElementById("auth-form").onsubmit=async(e)=>{e.preventDefault();const email=document.getElementById("email").value;const password=document.getElementById("password").value;try{const path=mode==="register"?"/supplier/register":"/supplier/login";const data=await api(path,{method:"POST",body:JSON.stringify({email,password})});token=data.token;localStorage.setItem("sup_token",token);localStorage.setItem("sup_name",data.name);loadPanel()}catch(err){alert(err.message)}};
+document.getElementById("auth-form").onsubmit=async(e)=>{
+  e.preventDefault();
+  const email=document.getElementById("email").value;
+  const password=document.getElementById("password").value;
+  try{
+    let data;
+    if(mode==="register"){
+      const categories=[...document.querySelectorAll(".signup-cat:checked")].map(c=>c.value);
+      data=await api("/supplier/register",{method:"POST",body:JSON.stringify({email,password,company_name:document.getElementById("sup_company").value.trim()||null,phone:document.getElementById("sup_phone").value.trim()||null,city:document.getElementById("sup_city").value.trim()||null,about:document.getElementById("sup_about").value.trim()||null,categories})});
+    }else{
+      data=await api("/supplier/login",{method:"POST",body:JSON.stringify({email,password})});
+    }
+    token=data.token;localStorage.setItem("sup_token",token);localStorage.setItem("sup_name",data.name);loadPanel();
+  }catch(err){alert(err.message)}
+};
 function logout(){token=null;localStorage.removeItem("sup_token");location.reload()}
 async function loadPanel() {
   document.getElementById("auth-view").hidden = true;
   document.getElementById("panel-view").hidden = false;
   document.getElementById("userbar").innerHTML = `<span>${localStorage.getItem("sup_name") || ""}</span> <button onclick="logout()">Çıkış</button>`;
+  loadSupplierNotifications();
   const data = await api("/supplier/panel");
   const catWrap = document.getElementById("portal-categories");
   catWrap.innerHTML = (data.all_categories || []).map(c =>
@@ -2073,6 +2467,33 @@ async function loadPanel() {
     html += "</tbody></table>";
     ql.innerHTML = html;
   }
+}
+
+async function loadSupplierNotifications(){
+  const list=document.getElementById("portal-notif-list");
+  const badge=document.getElementById("sup-notif-count");
+  try{
+    const data=await api("/supplier/notifications");
+    badge.textContent=data.unread?data.unread+" yeni":"";
+    list.innerHTML="";
+    if(!data.notifications.length){list.appendChild(Object.assign(document.createElement("p"),{className:"muted",textContent:"Henüz bildiriminiz yok."}))}
+    data.notifications.forEach(n=>{
+      const row=document.createElement("div"); row.className="row";
+      const left=document.createElement("div");
+      const title=document.createElement("strong"); title.textContent=(n.read?"":"● ")+n.title; left.appendChild(title);
+      const body=document.createElement("div"); body.className="muted"; body.textContent=n.body; left.appendChild(body);
+      const dt=document.createElement("div"); dt.className="muted"; dt.textContent=n.created_at?new Date(n.created_at).toLocaleString("tr-TR"):""; left.appendChild(dt);
+      row.appendChild(left);
+      const right=document.createElement("div");
+      if(n.link && n.link.startsWith("/teklif/")){const a=document.createElement("a"); a.className="btn"; a.href=n.link; a.textContent="Teklifi Gör"; a.style.marginRight="6px"; right.appendChild(a)}
+      if(!n.read){const b=document.createElement("button"); b.type="button"; b.textContent="Okundu"; b.onclick=async()=>{try{await api(`/supplier/notifications/${n.id}/read`,{method:"POST"});loadSupplierNotifications()}catch(err){alert(err.message)}}; right.appendChild(b)}
+      row.appendChild(right);
+      list.appendChild(row);
+    });
+    const note=document.createElement("p"); note.className="muted";
+    note.textContent=data.email_enabled?"Otomatik e-posta bildirimleri açık.":"Otomatik e-posta şu an kapalı; bildirimler burada görünür.";
+    list.appendChild(note);
+  }catch(err){list.innerHTML=`<p class="err">${err.message}</p>`}
 }
 if(token){loadPanel().catch(()=>{localStorage.removeItem("sup_token");location.reload()})}
 </script>
