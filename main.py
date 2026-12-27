@@ -661,7 +661,7 @@ def send_notification_email(to_email: Optional[str], title: str, body: str, link
 
 
 # ---------- APP ----------
-APP_VERSION = "0.14.0"
+APP_VERSION = "0.15.0"
 app = FastAPI(title="TeklifMotoru API", version=APP_VERSION)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True,
                    allow_methods=["*"], allow_headers=["*"])
@@ -1795,8 +1795,12 @@ LANDING_HTML = r"""<!DOCTYPE html>
 <html lang="tr">
 <head>
 <meta charset="UTF-8"/>
-<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/>
 <meta name="theme-color" content="#1e3a8a"/>
+<meta name="mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-status-bar-style" content="default"/>
+<meta name="apple-mobile-web-app-title" content="TeklifMotoru"/>
 <meta name="description" content="TeklifMotoru: KOBİ'ler için tedarikçi teklif yönetimi ve karşılaştırma paneli."/>
 <link rel="manifest" href="/manifest.json"/>
 <link rel="apple-touch-icon" href="/icon-192.png"/>
@@ -2194,6 +2198,7 @@ if ("serviceWorker" in navigator) {
   });
 }
 </script>
+<script src="/app.js" defer></script>
 </body>
 </html>
 """
@@ -2202,8 +2207,12 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <html lang="tr">
 <head>
 <meta charset="UTF-8"/>
-<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/>
 <meta name="theme-color" content="#1e3a8a"/>
+<meta name="mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-status-bar-style" content="default"/>
+<meta name="apple-mobile-web-app-title" content="TeklifMotoru"/>
 <meta name="description" content="KOBİ'ler için tedarikçi teklif yönetimi ve karşılaştırma paneli."/>
 <link rel="manifest" href="/manifest.json"/>
 <link rel="apple-touch-icon" href="/icon-192.png"/>
@@ -2398,6 +2407,19 @@ hr { border: none; border-top: 1px solid var(--line); margin: 18px 0; }
   table { font-size: 12px; }
 }
 
+/* PWA: mobilde alt sekme çubuğu */
+@media (max-width: 640px) {
+  #app-view { padding-bottom: calc(84px + env(safe-area-inset-bottom)); }
+  #app-view > .tabs {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 900;
+    margin: 0; display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px;
+    padding: 8px 10px calc(8px + env(safe-area-inset-bottom));
+    background: rgba(255,255,255,.97); border-top: 1px solid var(--line);
+    box-shadow: 0 -8px 24px rgba(15,23,42,.10);
+  }
+  #app-view > .tabs .tab { margin: 0; padding: 12px 4px; font-size: 13px; text-align: center; background: #eef2f7; }
+  #app-view > .tabs .tab.active { background: var(--brand); color: #fff; }
+}
 
 </style>
 </head>
@@ -2526,6 +2548,7 @@ hr { border: none; border-top: 1px solid var(--line); margin: 18px 0; }
 <footer style="text-align:center;color:#64748b;font-size:12px;margin-top:24px;padding:12px;"><a href="/kvkk">KVKK</a> · <a href="/gizlilik">Gizlilik</a> · <a href="/kullanim-sartlari">Kullanım Şartları</a></footer>
 </main>
 <script src="/ui.js"></script>
+<script src="/app.js" defer></script>
 <script>
 const CATEGORIES = [{"key": "sebze_meyve", "label": "Sebze & Meyve"}, {"key": "et_tavuk", "label": "Et & Tavuk"}, {"key": "sut_urunleri", "label": "Süt Ürünleri"}, {"key": "temizlik", "label": "Temizlik & Hijyen"}, {"key": "ambalaj", "label": "Ambalaj"}, {"key": "kuru_gida", "label": "Kuru Gıda"}, {"key": "icecek", "label": "İçecek"}, {"key": "diger", "label": "Diğer"}];
 const API="/api";let token=localStorage.getItem("token");let currentView="login";let currentRfq=null;let messageUnreadOnly=false;let allRfqs=[];let allSuppliers=[];
@@ -3450,8 +3473,12 @@ SUPPLIER_HTML = r"""<!DOCTYPE html>
 <html lang="tr">
 <head>
 <meta charset="UTF-8"/>
-<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/>
 <meta name="theme-color" content="#1e3a8a"/>
+<meta name="mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-status-bar-style" content="default"/>
+<meta name="apple-mobile-web-app-title" content="TeklifMotoru"/>
 <meta name="description" content="Tedarikçi teklif formu: üye olmadan fiyat teklifi gönderin."/>
 <link rel="manifest" href="/manifest.json"/>
 <link rel="apple-touch-icon" href="/icon-192.png"/>
@@ -3697,6 +3724,7 @@ main { max-width: 760px; }
 <footer style="text-align:center;color:#64748b;font-size:12px;margin-top:24px;padding:12px;"><a href="/kvkk">KVKK</a> · <a href="/gizlilik">Gizlilik</a> · <a href="/kullanim-sartlari">Kullanım Şartları</a></footer>
 </main>
 <script src="/ui.js"></script>
+<script src="/app.js" defer></script>
 <script>
 const token=location.pathname.split("/").pop();
 async function api(path,opts={}){const res=await fetch("/api"+path,{...opts,headers:{"Content-Type":"application/json",...(opts.headers||{})}});const text=await res.text();let data;try{data=JSON.parse(text)}catch{data={detail:text}}if(!res.ok)throw new Error(Array.isArray(data.detail)?data.detail.map(x=>x.msg||JSON.stringify(x)).join("; "):(data.detail||"İstek başarısız"));return data}
@@ -3829,8 +3857,12 @@ SUPPLIER_PORTAL_HTML = r"""<!DOCTYPE html>
 <html lang="tr">
 <head>
 <meta charset="UTF-8"/>
-<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/>
 <meta name="theme-color" content="#1e3a8a"/>
+<meta name="mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-status-bar-style" content="default"/>
+<meta name="apple-mobile-web-app-title" content="TeklifMotoru"/>
 <meta name="description" content="Tedarikçi paneli: gelen teklif taleplerini ve verdiğiniz teklifleri takip edin."/>
 <link rel="manifest" href="/manifest.json"/>
 <link rel="apple-touch-icon" href="/icon-192.png"/>
@@ -4026,6 +4058,23 @@ hr { border: none; border-top: 1px solid var(--line); margin: 18px 0; }
 }
 
 main { max-width: 960px; }
+
+/* PWA: tedarikçi paneli mobil alt gezinme */
+.sup-tabbar { display: none; }
+@media (max-width: 640px) {
+  #panel-view { padding-bottom: calc(84px + env(safe-area-inset-bottom)); }
+  #panel-view .card[data-sup-section] { display: none; }
+  #panel-view .card[data-sup-section].sup-active { display: block; }
+  .sup-tabbar {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 900;
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; margin: 0;
+    padding: 8px 8px calc(8px + env(safe-area-inset-bottom));
+    background: rgba(255,255,255,.97); border-top: 1px solid var(--line);
+    box-shadow: 0 -8px 24px rgba(15,23,42,.10);
+  }
+  .sup-tabbar button { border: 0; background: transparent; color: #475569; font-weight: 700; font-size: 11.5px; padding: 11px 4px; border-radius: 10px; cursor: pointer; box-shadow: none; margin: 0; }
+  .sup-tabbar button.active { background: var(--brand); color: #fff; }
+}
 </style>
 </head>
 <body>
@@ -4072,32 +4121,39 @@ main { max-width: 960px; }
 </form>
 </section>
 <section id="panel-view" hidden>
-<div class="card">
+<div class="card" data-sup-section="profile">
 <h2>Performans Puanınız <span id="supplier-rating-badge" class="badge" style="vertical-align:middle;"></span></h2>
 <div id="supplier-rating">Yükleniyor...</div>
 </div>
-<div class="card">
+<div class="card" data-sup-section="notifications">
 <h2>Bildirimler <span id="sup-notif-count" class="badge" style="vertical-align:middle;"></span></h2>
 <div id="portal-notif-list"></div>
 </div>
-<div class="card">
+<div class="card" data-sup-section="profile">
 <h2>İlgilendiğim Kategoriler</h2>
 <p class="muted">Sadece seçtiğiniz kategorilerdeki teklif talepleri size gösterilir.</p>
 <div id="portal-categories" style="display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;margin-bottom:10px;"></div>
 <button type="button" id="save-categories">Kategorileri Kaydet</button>
 </div>
-<div class="card">
+<div class="card" data-sup-section="incoming">
 <h2>Size Gelen Teklif Talepleri <span id="incoming-unread" class="badge" style="vertical-align:middle;"></span></h2>
 <div id="incoming-list"></div>
 </div>
-<div class="card">
+<div class="card" data-sup-section="quotes">
 <h2>Verdiğiniz Teklifler</h2>
 <div id="quotes-list"></div>
 </div>
+<nav id="sup-tabbar" class="sup-tabbar" aria-label="Tedarikçi menüsü">
+  <button type="button" data-sup-tab="incoming" class="active">Gelen Talepler</button>
+  <button type="button" data-sup-tab="quotes">Tekliflerim</button>
+  <button type="button" data-sup-tab="profile">Profil</button>
+  <button type="button" data-sup-tab="notifications">Bildirimler</button>
+</nav>
 </section>
 <footer style="text-align:center;color:#64748b;font-size:12px;margin-top:24px;padding:12px;"><a href="/kvkk">KVKK</a> · <a href="/gizlilik">Gizlilik</a> · <a href="/kullanim-sartlari">Kullanım Şartları</a></footer>
 </main>
 <script src="/ui.js"></script>
+<script src="/app.js" defer></script>
 <script>
 const API="/api";let token=localStorage.getItem("sup_token");let mode="login";
 const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -4139,9 +4195,12 @@ document.getElementById("sup-show-forgot").onclick=()=>{document.getElementById(
 document.getElementById("sup-hide-forgot").onclick=()=>{document.getElementById("auth-form").hidden=false;document.getElementById("sup-show-forgot").hidden=false;document.querySelector("#auth-view .tabs").hidden=false;document.getElementById("sup-forgot-form").hidden=true;};
 document.getElementById("sup-forgot-form").onsubmit=async(e)=>{e.preventDefault();const email=document.getElementById("sup_forgot_email").value;const msg=document.getElementById("sup-forgot-msg");try{const data=await api("/supplier/forgot-password",{method:"POST",body:JSON.stringify({email})});msg.textContent=data.email_enabled?"Eğer bu e-posta kayıtlıysa 30 dakika geçerli sıfırlama bağlantısı gönderildi. Gelen kutunuzu ve spam klasörünü kontrol edin.":"Otomatik e-posta şu an kapalı. Şifre sıfırlama için TeklifMotoru yöneticisiyle iletişime geçin.";}catch(err){msg.textContent=err.message;}};
 function logout(){token=null;localStorage.removeItem("sup_token");location.reload()}
+function setSupTab(name){document.querySelectorAll("#sup-tabbar button").forEach(b=>b.classList.toggle("active",b.dataset.supTab===name));document.querySelectorAll("#panel-view [data-sup-section]").forEach(c=>c.classList.toggle("sup-active",c.dataset.supSection===name));}
+document.querySelectorAll("#sup-tabbar button").forEach(b=>b.addEventListener("click",()=>setSupTab(b.dataset.supTab)));
 async function loadPanel() {
   document.getElementById("auth-view").hidden = true;
   document.getElementById("panel-view").hidden = false;
+  if(!document.querySelector("#panel-view .sup-active")) setSupTab("incoming");
   document.getElementById("userbar").innerHTML = `<span>${localStorage.getItem("sup_name") || ""}</span> <button onclick="logout()">Çıkış</button>`;
   loadSupplierNotifications();
   const data = await api("/supplier/panel");
@@ -4247,8 +4306,12 @@ KVKK_HTML = r"""<!DOCTYPE html>
 <html lang="tr">
 <head>
 <meta charset="UTF-8"/>
-<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/>
 <meta name="theme-color" content="#1e3a8a"/>
+<meta name="mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-status-bar-style" content="default"/>
+<meta name="apple-mobile-web-app-title" content="TeklifMotoru"/>
 <link rel="manifest" href="/manifest.json"/>
 <link rel="apple-touch-icon" href="/icon-192.png"/>
 <title>KVKK Aydınlatma Metni — TeklifMotoru</title>
@@ -4280,8 +4343,12 @@ PRIVACY_HTML = r"""<!DOCTYPE html>
 <html lang="tr">
 <head>
 <meta charset="UTF-8"/>
-<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/>
 <meta name="theme-color" content="#1e3a8a"/>
+<meta name="mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-status-bar-style" content="default"/>
+<meta name="apple-mobile-web-app-title" content="TeklifMotoru"/>
 <link rel="manifest" href="/manifest.json"/>
 <link rel="apple-touch-icon" href="/icon-192.png"/>
 <title>Gizlilik Politikası — TeklifMotoru</title>
@@ -4313,8 +4380,12 @@ TERMS_HTML = r"""<!DOCTYPE html>
 <html lang="tr">
 <head>
 <meta charset="UTF-8"/>
-<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/>
 <meta name="theme-color" content="#1e3a8a"/>
+<meta name="mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-status-bar-style" content="default"/>
+<meta name="apple-mobile-web-app-title" content="TeklifMotoru"/>
 <link rel="manifest" href="/manifest.json"/>
 <link rel="apple-touch-icon" href="/icon-192.png"/>
 <title>Kullanım Şartları — TeklifMotoru</title>
@@ -4539,8 +4610,11 @@ RESET_HTML = r"""<!DOCTYPE html>
 <html lang="tr">
 <head>
 <meta charset="UTF-8"/>
-<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/>
 <meta name="robots" content="noindex,nofollow"/>
+<meta name="theme-color" content="#1e3a8a"/>
+<link rel="manifest" href="/manifest.json"/>
+<link rel="apple-touch-icon" href="/icon-192.png"/>
 <title>Şifre Sıfırla — TeklifMotoru</title>
 <style>
 :root { --ink:#0f172a; --muted:#64748b; --brand:#2563eb; --line:#e2e8f0; --bg:#f4f7fb; }
@@ -4593,6 +4667,7 @@ footer { text-align:center; color:#64748b; font-size:12px; margin-top:24px; }
 <footer><a href="/kvkk">KVKK</a> · <a href="/gizlilik">Gizlilik</a> · <a href="/kullanim-sartlari">Kullanım Şartları</a></footer>
 </main>
 <script src="/ui.js"></script>
+<script src="/app.js" defer></script>
 <script>
 const resetToken = new URLSearchParams(location.search).get("token") || "";
 async function resetApi(path, opts = {}) {
@@ -4658,7 +4733,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
 <html lang="tr">
 <head>
 <meta charset="UTF-8"/>
-<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/>
 <meta name="theme-color" content="#0f172a"/>
 <meta name="robots" content="noindex,nofollow"/>
 <link rel="icon" href="/icon-192.png"/>
@@ -5378,14 +5453,182 @@ td.nowrap{white-space:nowrap}
 </html>
 """
 
-SW_JS = r"""const CACHE = 'teklifmotoru-v1';
-self.addEventListener('install', (event) => { self.skipWaiting(); });
-self.addEventListener('activate', (event) => { event.waitUntil(self.clients.claim()); });
+APP_JS = r"""(function () {
+  "use strict";
+  if (window.__TM_APP_JS__) return;
+  window.__TM_APP_JS__ = true;
+
+  if ("serviceWorker" in navigator) {
+    window.addEventListener("load", function () {
+      navigator.serviceWorker.register("/sw.js").catch(function () {});
+    });
+  }
+
+  var deferredPrompt = null;
+  var shown = false;
+
+  var style = document.createElement("style");
+  style.textContent = [
+    ".tm-install-btn{position:fixed;right:18px;bottom:calc(18px + env(safe-area-inset-bottom));z-index:950;border:0;border-radius:999px;background:#0f172a;color:#fff;font:700 13.5px/1 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;padding:12px 16px;box-shadow:0 10px 28px rgba(15,23,42,.32);cursor:pointer;display:inline-flex;align-items:center;gap:8px;}",
+    ".tm-install-btn:active{transform:scale(.98);}",
+    ".tm-install-backdrop{position:fixed;inset:0;background:rgba(15,23,42,.6);z-index:100002;display:flex;align-items:center;justify-content:center;padding:18px;}",
+    ".tm-install-sheet{background:#fff;color:#0f172a;border-radius:18px;box-shadow:0 26px 70px rgba(15,23,42,.4);width:min(430px,100%);padding:24px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;}",
+    ".tm-install-sheet h3{margin:0 0 8px;font-size:19px;}",
+    ".tm-install-sheet p{margin:0 0 12px;color:#475569;font-size:14px;line-height:1.55;}",
+    ".tm-install-sheet ol{margin:0 0 16px;padding-left:20px;color:#334155;font-size:14px;line-height:1.7;}",
+    ".tm-install-sheet button{width:100%;border:0;border-radius:11px;background:#2563eb;color:#fff;font-weight:700;font-size:14px;padding:12px;cursor:pointer;}",
+    "@media (max-width:640px){.tm-install-btn{right:12px;bottom:calc(16px + env(safe-area-inset-bottom));padding:11px 14px;font-size:13px;}body:has(#app-view:not([hidden])) .tm-install-btn,body:has(#panel-view:not([hidden])) .tm-install-btn{bottom:calc(88px + env(safe-area-inset-bottom));}}"
+  ].join("");
+  document.head.appendChild(style);
+
+  function isStandalone() {
+    return (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches) || window.navigator.standalone === true;
+  }
+  function isIOS() {
+    return /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  }
+  function showHelp() {
+    var steps = isIOS() ? [
+      "Safari'nin altındaki <strong>Paylaş</strong> düğmesine dokunun.",
+      "<strong>Ana Ekrana Ekle</strong> seçeneğini seçin.",
+      "Sağ üstteki <strong>Ekle</strong> düğmesine dokunun."
+    ] : [
+      "Tarayıcı menüsünü açın.",
+      "<strong>Uygulamayı yükle</strong> veya <strong>Ana ekrana ekle</strong> seçeneğini seçin."
+    ];
+    var backdrop = document.createElement("div");
+    backdrop.className = "tm-install-backdrop";
+    var sheet = document.createElement("div");
+    sheet.className = "tm-install-sheet";
+    sheet.setAttribute("role", "dialog");
+    sheet.setAttribute("aria-modal", "true");
+    sheet.innerHTML = "<h3>Telefonuna uygulama olarak ekle</h3><p>TeklifMotoru'nu ana ekranından tek dokunuşla aç; uygulama gibi tam ekran çalışır.</p><ol><li>" + steps.join("</li><li>") + "</li></ol><button type='button'>Anladım</button>";
+    backdrop.appendChild(sheet);
+    document.body.appendChild(backdrop);
+    function close() { backdrop.remove(); }
+    sheet.querySelector("button").addEventListener("click", close);
+    backdrop.addEventListener("click", function (e) { if (e.target === backdrop) close(); });
+    document.addEventListener("keydown", function onKey(e) {
+      if (e.key === "Escape") { close(); document.removeEventListener("keydown", onKey); }
+    });
+  }
+  function mountButton() {
+    if (shown || isStandalone()) return;
+    shown = true;
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "tm-install-btn";
+    btn.textContent = "📲 Uygulamayı Yükle";
+    btn.setAttribute("aria-label", "TeklifMotoru'nu uygulama olarak yükle");
+    btn.addEventListener("click", async function () {
+      if (deferredPrompt) {
+        var ev = deferredPrompt;
+        deferredPrompt = null;
+        ev.prompt();
+        try { await ev.userChoice; } catch (e) {}
+        if (!isStandalone()) { btn.remove(); shown = false; }
+      } else {
+        showHelp();
+      }
+    });
+    document.body.appendChild(btn);
+  }
+
+  window.addEventListener("beforeinstallprompt", function (e) {
+    e.preventDefault();
+    deferredPrompt = e;
+    mountButton();
+  });
+  window.addEventListener("appinstalled", function () {
+    deferredPrompt = null;
+    var b = document.querySelector(".tm-install-btn");
+    if (b) b.remove();
+    shown = false;
+  });
+  if (isIOS() && !isStandalone()) {
+    setTimeout(mountButton, 1200);
+  }
+})();"""
+
+OFFLINE_HTML = r"""<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/>
+<meta name="theme-color" content="#1e3a8a"/>
+<link rel="manifest" href="/manifest.json"/>
+<link rel="apple-touch-icon" href="/icon-192.png"/>
+<title>Çevrimdışı — TeklifMotoru</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;background:radial-gradient(circle at top left,#dbeafe 0,transparent 45%),#f4f7fb;color:#0f172a;line-height:1.6}
+.box{max-width:440px;width:100%;background:#fff;border:1px solid #e2e8f0;border-radius:20px;box-shadow:0 24px 60px rgba(15,23,42,.12);padding:32px;text-align:center}
+.logo{width:52px;height:52px;border-radius:14px;background:linear-gradient(135deg,#38bdf8,#2dd4bf);color:#082f49;display:grid;place-items:center;font-weight:900;font-size:22px;margin:0 auto 14px}
+h1{font-size:23px;margin:0 0 8px;letter-spacing:-.02em}
+p{color:#475569;font-size:14.5px;margin:0 0 14px}
+button{width:100%;border:0;border-radius:11px;background:#2563eb;color:#fff;font-weight:700;font-size:15px;padding:12px;cursor:pointer;margin-bottom:10px}
+a{color:#2563eb;font-size:13.5px;font-weight:600;text-decoration:none}
+.muted{font-size:12.5px;color:#94a3b8;margin-top:16px}
+</style>
+</head>
+<body>
+<div class="box">
+  <div class="logo">T</div>
+  <h1>Bağlantı yok</h1>
+  <p>İnternet bağlantınız yok gibi görünüyor. Bağlantı geri geldiğinde tekrar deneyin.</p>
+  <button type="button" onclick="location.reload()">Tekrar Dene</button>
+  <div><a href="/">Ana sayfaya dön</a></div>
+  <p class="muted">Daha önce açtığınız sayfalar çevrimdışı görüntülenebilir; veri göndermek için bağlantı gerekir.</p>
+</div>
+</body>
+</html>"""
+
+SW_JS = r"""const CACHE = 'teklifmotoru-v2';
+const CORE = ['/', '/kobi', '/tedarikci', '/cevrimdisi', '/ui.js', '/app.js', '/manifest.json', '/icon-192.png', '/icon-512.png'];
+
+self.addEventListener('install', (event) => {
+  event.waitUntil(
+    caches.open(CACHE).then((cache) =>
+      Promise.all(CORE.map((u) => cache.add(new Request(u, { cache: 'reload' })).catch(() => {})))
+    ).then(() => self.skipWaiting())
+  );
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches.keys().then((keys) =>
+      Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))
+    ).then(() => self.clients.claim())
+  );
+});
+
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
-  if (url.origin !== self.location.origin || url.pathname.startsWith('/api/')) return;
+  if (url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith('/api/') || url.pathname === '/yonetim' || url.pathname.startsWith('/yonetim/')) return;
+  const sensitive = url.pathname.startsWith('/sifre-sifirla') || url.pathname.startsWith('/teklif/');
+  if (req.mode === 'navigate') {
+    event.respondWith(
+      fetch(req).then((res) => {
+        if (res && res.ok && !sensitive) {
+          const copy = res.clone();
+          caches.open(CACHE).then((c) => c.put(req, copy)).catch(() => {});
+        }
+        return res;
+      }).catch(async () => {
+        if (!sensitive) {
+          const hit = await caches.match(req, { ignoreSearch: true });
+          if (hit) return hit;
+        }
+        const offline = await caches.match('/cevrimdisi');
+        if (offline) return offline;
+        return new Response('Çevrimdışısınız.', { status: 503, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+      })
+    );
+    return;
+  }
   event.respondWith(
     fetch(req).then((res) => {
       if (res && res.ok) {
@@ -5393,11 +5636,42 @@ self.addEventListener('fetch', (event) => {
         caches.open(CACHE).then((c) => c.put(req, copy)).catch(() => {});
       }
       return res;
-    }).catch(() => caches.match(req).then((hit) => hit || new Response('Çevrimdışısınız.', { status: 503, headers: { 'Content-Type': 'text/plain; charset=utf-8' } })))
+    }).catch(async () => {
+      const hit = await caches.match(req);
+      if (hit) return hit;
+      return new Response('', { status: 503 });
+    })
   );
 });"""
 
-MANIFEST = {'name': 'TeklifMotoru — KOBİ Teklif Yönetimi', 'short_name': 'TeklifMotoru', 'description': "KOBİ'ler için tedarikçi teklif yönetimi ve karşılaştırma paneli.", 'start_url': '/', 'scope': '/', 'display': 'standalone', 'background_color': '#f4f7fb', 'theme_color': '#1e3a8a', 'lang': 'tr', 'icons': [{'src': '/icon-192.png', 'sizes': '192x192', 'type': 'image/png', 'purpose': 'any maskable'}, {'src': '/icon-512.png', 'sizes': '512x512', 'type': 'image/png', 'purpose': 'any maskable'}]}
+MANIFEST = {
+    'id': '/',
+    'name': 'TeklifMotoru — KOBİ Teklif Yönetimi',
+    'short_name': 'TeklifMotoru',
+    'description': "KOBİ'ler için tedarikçi teklif yönetimi ve karşılaştırma paneli.",
+    'start_url': '/?source=pwa',
+    'scope': '/',
+    'display': 'standalone',
+    'display_override': ['standalone', 'minimal-ui'],
+    'background_color': '#f4f7fb',
+    'theme_color': '#1e3a8a',
+    'lang': 'tr',
+    'dir': 'ltr',
+    'orientation': 'any',
+    'categories': ['business', 'productivity'],
+    'icons': [
+        {'src': '/icon-192.png', 'sizes': '192x192', 'type': 'image/png', 'purpose': 'any'},
+        {'src': '/icon-192.png', 'sizes': '192x192', 'type': 'image/png', 'purpose': 'maskable'},
+        {'src': '/icon-512.png', 'sizes': '512x512', 'type': 'image/png', 'purpose': 'any'},
+        {'src': '/icon-512.png', 'sizes': '512x512', 'type': 'image/png', 'purpose': 'maskable'},
+      ],
+    'shortcuts': [
+        {'name': 'KOBİ Paneli', 'short_name': 'KOBİ', 'url': '/kobi',
+         'icons': [{'src': '/icon-192.png', 'sizes': '192x192', 'type': 'image/png'}]},
+        {'name': 'Tedarikçi Paneli', 'short_name': 'Tedarikçi', 'url': '/tedarikci',
+         'icons': [{'src': '/icon-192.png', 'sizes': '192x192', 'type': 'image/png'}]},
+    ],
+}
 
 @app.get("/", response_class=HTMLResponse)
 def landing():
@@ -5438,6 +5712,14 @@ def terms():
 @app.get("/manifest.json")
 def manifest():
     return MANIFEST
+
+@app.get("/cevrimdisi", response_class=HTMLResponse)
+def offline_page():
+    return OFFLINE_HTML
+
+@app.get("/app.js")
+def app_script():
+    return Response(content=APP_JS, media_type="application/javascript")
 
 @app.get("/ui.js")
 def ui_script():
