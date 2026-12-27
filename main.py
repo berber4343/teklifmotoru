@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional, List
 
 import jwt
-from fastapi import FastAPI, Depends, HTTPException
+from fastapi import FastAPI, Depends, HTTPException, Header
 from fastapi.responses import HTMLResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
@@ -25,6 +25,7 @@ if DATABASE_URL.startswith("postgres://"):
 APP_BASE_URL = os.getenv("APP_BASE_URL", "https://teklifmotoru-production-a6a28ded.up.railway.app").rstrip("/")
 RESEND_API_KEY = os.getenv("RESEND_API_KEY", "").strip()
 EMAIL_FROM = os.getenv("EMAIL_FROM", "TeklifMotoru <onboarding@resend.dev>")
+ADMIN_RESET_KEY = os.getenv("ADMIN_RESET_KEY", "").strip()
 
 def utcnow():
     return datetime.now(timezone.utc).replace(tzinfo=None)
@@ -290,6 +291,11 @@ class ForgotPasswordRequest(BaseModel):
 class PasswordResetConfirm(BaseModel):
     token: str
     new_password: str
+
+class AdminResetInput(BaseModel):
+    email: EmailStr
+    new_password: str
+    role: Optional[str] = None  # "sme", "supplier" veya boş bırakılırsa mevcut tüm roller
 
 # ---------- HELPERS ----------
 
@@ -577,7 +583,7 @@ def send_notification_email(to_email: Optional[str], title: str, body: str, link
 
 
 # ---------- APP ----------
-APP_VERSION = "0.12.1"
+APP_VERSION = "0.13.0"
 app = FastAPI(title="TeklifMotoru API", version=APP_VERSION)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True,
                    allow_methods=["*"], allow_headers=["*"])
@@ -662,6 +668,36 @@ def confirm_password_reset(data: PasswordResetConfirm, db: Session = Depends(get
     db.commit()
     login_url = "/tedarikci" if record.role == "supplier" else "/kobi"
     return {"ok": True, "role": record.role, "login_url": login_url}
+
+
+@app.post("/api/admin/reset-password")
+def admin_reset_password(data: AdminResetInput,
+                         x_admin_key: Optional[str] = Header(default=None, alias="X-Admin-Key"),
+                         db: Session = Depends(get_db)):
+    if not ADMIN_RESET_KEY or not x_admin_key or not hmac.compare_digest(x_admin_key, ADMIN_RESET_KEY):
+        raise HTTPException(status_code=403, detail="Yönetici işlemi yetkisiz veya kapalı")
+    if data.role not in (None, "", "sme", "supplier"):
+        raise HTTPException(status_code=400, detail="Geçersiz hesap türü")
+    validate_password(data.new_password)
+    email = str(data.email)
+    hp = hash_password(data.new_password)
+    updated = []
+    if data.role in (None, "", "sme"):
+        sme = db.query(Sme).filter(Sme.email == email).first()
+        if sme:
+            sme.hashed_password = hp
+            updated.append("sme")
+    if data.role in (None, "", "supplier"):
+        sups = db.query(Supplier).filter(Supplier.email == email).all()
+        if sups:
+            for sup in sups:
+                sup.password_hash = hp
+            updated.append("supplier")
+    if not updated:
+        raise HTTPException(status_code=404, detail="Bu e-posta ile hesap bulunamadı")
+    db.query(PasswordResetToken).filter(PasswordResetToken.email == email).update({"used": True})
+    db.commit()
+    return {"ok": True, "email": email, "updated": updated}
 
 # ---------- SUPPLIERS (KOBİ tarafı) ----------
 @app.get("/api/suppliers")
