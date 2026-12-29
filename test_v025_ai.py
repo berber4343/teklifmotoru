@@ -76,7 +76,7 @@ sup = c.get("/teklif/testtoken").text
 check("kobi AI karti", 'id="ai-rfq-card"' in kobi and "AI ile 5 Saniyede Doldur" in kobi)
 check("kobi AI karti gizli baslar", 'id="ai-rfq-card" hidden' in kobi)
 check("kobi AI notu", "saklanmaz; onaylamadan önce rakamları kontrol edin" in kobi)
-check("supplier AI karti", 'id="ai-quote-card"' in sup and "Teklifinizi Yazın veya Fotoğrafını Atın" in sup)
+check("supplier AI karti", 'id="ai-quote-card"' in sup and "Teklifinizi Yazın, Fotoğrafını Atın veya Sesle Gönderin" in sup)
 check("supplier AI karti gizli baslar", 'id="ai-quote-card" hidden' in sup)
 
 # Test verisi
