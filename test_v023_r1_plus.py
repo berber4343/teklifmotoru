@@ -181,7 +181,7 @@ for bad in [
 page = c.get("/hesapla")
 check("hesapla 200", page.status_code == 200)
 check("hesapla noindex yok", "noindex" not in page.text.lower())
-check("hesapla kobi CTA", "/kobi" in page.text and "Tüm Tedarikçilerinden Teklif Topla" in page.text)
+check("hesapla kobi CTA", "/kobi" in page.text and "Bu Hesaplamayla Gerçek Talep Oluştur" in page.text)
 db = main.SessionLocal()
 try:
     before = {m.__tablename__: db.query(m).count() for m in [main.Sme, main.Supplier, main.Rfq, main.RfqItem, main.Quote, main.QuoteItem, main.Award]}
