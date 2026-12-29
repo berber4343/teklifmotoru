@@ -79,7 +79,7 @@ def _env_int(name, default):
 AI_ENABLED = _env_bool("AI_ENABLED", False)
 AI_PROVIDER = (os.getenv("AI_PROVIDER", "gemini").strip().lower() or "gemini")
 AI_API_KEY = os.getenv("AI_API_KEY", "").strip()
-AI_MODEL = os.getenv("AI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+AI_MODEL = os.getenv("AI_MODEL", "gemini-3.1-flash-lite").strip() or "gemini-3.1-flash-lite"
 AI_TIMEOUT_SECONDS = max(1, _env_int("AI_TIMEOUT_SECONDS", 20))
 AI_MAX_IMAGE_BYTES = max(1024, _env_int("AI_MAX_IMAGE_BYTES", 5 * 1024 * 1024))
 AI_MONTHLY_CALL_LIMIT = max(0, _env_int("AI_MONTHLY_CALL_LIMIT", 1000))
@@ -1332,7 +1332,7 @@ def send_push_to(audience: str, user_key: str, title: str, body: str, link: str 
 
 
 # ---------- APP ----------
-APP_VERSION = "0.25.1"
+APP_VERSION = "0.25.2"
 CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", APP_BASE_URL).split(",") if o.strip()]
 app = FastAPI(title="TeklifMotoru API", version=APP_VERSION,
               docs_url=None, redoc_url=None, openapi_url=None)
@@ -2817,6 +2817,13 @@ def create_manual_quote(rfq_id: int, data: ManualQuoteIn,
         raise HTTPException(status_code=422, detail="Geçersiz nakliye tutarı")
     if shipping_cost < 0 or shipping_cost > MAX_AMOUNT:
         raise HTTPException(status_code=422, detail="Nakliye tutarı geçerli aralık dışında")
+    if (not data.shipping_included) and shipping_cost > 0:
+        shipping_suffix = " (Nakliye hariç: " + _v023_fmt_money(shipping_cost) + " TL)"
+        if entry_note:
+            base_limit = max(0, 300 - len(shipping_suffix))
+            entry_note = entry_note[:base_limit].rstrip() + shipping_suffix
+        else:
+            entry_note = shipping_suffix.strip()
     valid_until = as_naive_utc(data.valid_until)
     if valid_until and valid_until <= utcnow():
         raise HTTPException(status_code=422, detail="Teklifin geçerlilik tarihi gelecekte olmalıdır")
@@ -3721,7 +3728,7 @@ a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visib
       <div class="tm-preview-badges"><span>Kapalı Zarf</span><span>WhatsApp Linki</span></div>
       <div class="tm-preview-rows">
         <div><span>Teklif A — Peşin</span><strong>100.000,00 TL</strong></div>
-        <div><span>Teklif B — 106.000 TL / 60 gün</span><strong>106.000,00 TL</strong></div>
+        <div><span>Teklif B — 60 gün vadeli</span><strong>106.000,00 TL</strong></div>
       </div>
       <div class="tm-preview-result">
         <small>Bugünkü nakit maliyeti</small>
@@ -4208,7 +4215,7 @@ document.getElementById("forgot-form").onsubmit=async(e)=>{e.preventDefault();co
 document.getElementById("password").addEventListener("input",function(){TMUI.renderPasswordRules(document.getElementById("kobi-pw-rules"),this.value);});
 TMUI.renderPasswordRules(document.getElementById("kobi-pw-rules"),"");
 async function logout(){try{if(token)await api("/auth/logout",{method:"POST"});}catch(e){}token=null;localStorage.clear();document.getElementById("auth-view").hidden=false;document.getElementById("app-view").hidden=true;document.getElementById("userbar").innerHTML="";const em=document.getElementById("email");if(em)em.value="";const pw=document.getElementById("password");if(pw)pw.value="";const af=document.getElementById("auth-form");if(af)af.hidden=false;const ff=document.getElementById("forgot-form");if(ff)ff.hidden=true;const sf=document.getElementById("show-forgot");if(sf)sf.hidden=false;const tabs=document.querySelector("#auth-view .tabs");if(tabs)tabs.hidden=false;}
-function showApp(){document.getElementById("auth-view").hidden=true;document.getElementById("app-view").hidden=false;const sme=JSON.parse(localStorage.getItem("sme")||"{}");document.getElementById("userbar").innerHTML=`<span class="chip">KOBİ Paneli</span><span class="company">${escHtml(sme.company_name||"")}</span><button class="notif-bell" aria-label="Bildirimler" onclick="toggleNotifications()">🔔 <span id="notif-count"></span></button><button onclick="logout()">Çıkış</button>`;loadRfqs();loadSuppliers();loadNotifications();const accEmail=document.getElementById("account-email");if(accEmail)accEmail.textContent=sme.email||"";TMUI.initPush({api:api,buttonId:"sme-push-btn",statusId:"sme-push-status",subscribeUrl:"/notifications/push/subscribe",unsubscribeUrl:"/notifications/push/unsubscribe"});if(location.hash&&location.hash.startsWith("#rfq-"))setTimeout(()=>openKobiDeepLink("/kobi"+location.hash).catch(()=>{}),200)}
+function showApp(){document.getElementById("auth-view").hidden=true;document.getElementById("app-view").hidden=false;const sme=JSON.parse(localStorage.getItem("sme")||"{}");document.getElementById("userbar").innerHTML=`<span class="chip">KOBİ Paneli</span><span class="company">${escHtml(sme.company_name||"")}</span><button class="notif-bell" id="tm-notif-bell" aria-label="Bildirimler" onclick="toggleNotifications()" style="display:none"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/><path d="M10 21h4"/></svg><span id="notif-count"></span></button><button onclick="logout()">Çıkış</button>`;loadRfqs();loadSuppliers();loadNotifications();const accEmail=document.getElementById("account-email");if(accEmail)accEmail.textContent=sme.email||"";TMUI.initPush({api:api,buttonId:"sme-push-btn",statusId:"sme-push-status",subscribeUrl:"/notifications/push/subscribe",unsubscribeUrl:"/notifications/push/unsubscribe"});if(location.hash&&location.hash.startsWith("#rfq-"))setTimeout(()=>openKobiDeepLink("/kobi"+location.hash).catch(()=>{}),200)}
 document.querySelectorAll(".tab[data-view]").forEach(btn=>{btn.onclick=()=>{document.querySelectorAll(".tab[data-view]").forEach(b=>b.classList.remove("active"));btn.classList.add("active");const v=btn.dataset.view;document.getElementById("rfqs-view").hidden=v!=="rfqs";document.getElementById("suppliers-view").hidden=v!=="suppliers";document.getElementById("directory-view").hidden=v!=="directory";if(v==="directory")loadDirectory()}});
 function addItemRow(){const wrap=document.getElementById("items");const row=h("div",{class:"item-row"},h("input",{placeholder:"Ürün adı",class:"i-name"}),h("input",{type:"number",placeholder:"Miktar",class:"i-qty",step:"0.01"}),h("input",{placeholder:"Birim",class:"i-unit",value:"adet"}),h("button",{type:"button",class:"tm-del",onclick:()=>row.remove()},"×"));wrap.appendChild(row)}
 document.getElementById("add-item").onclick=addItemRow;addItemRow();
@@ -4923,6 +4930,8 @@ async function loadNotifications(){
   try{
     const data=await api("/notifications");
     if(count) count.textContent=data.unread?"("+data.unread+")":"";
+    const bell=document.getElementById("tm-notif-bell");
+    if(bell) bell.style.display=data.unread?"":"none";
     list.innerHTML="";
     if(!data.notifications.length) list.appendChild(h("p",{class:"muted"},"Henüz bildiriminiz yok."));
     data.notifications.forEach(n=>{
@@ -5028,7 +5037,7 @@ async function loadRfqConversations(rfqId, listEl, threadEl) {
       ? allConvs.filter(c => c.unread > 0)
       : allConvs.filter(c => (c.last_message || c.unread > 0));
     if (!convs.length) {
-      listEl.appendChild(h("p", { class: "muted" }, messageUnreadOnly ? "Okunmamış sohbet yok." : (allConvs.length ? "Henüz soru-cevap mesajı yok. Tedarikçiler sekmesinden davet gönderdiğiniz tedarikçilere buradan mesaj yazabilirsiniz." : "Henüz tedarikçi yok. Tedarikçiler sekmesinden davet gönderdiğinizde burada sohbet başlatabilirsiniz.")));
+      listEl.appendChild(h("p", { class: "muted" }, messageUnreadOnly ? "Okunmamış sohbet yok." : "Tedarikçilerinizden gelen sorular burada görünür."));
       return;
     }
     convs.forEach(c => {
@@ -9025,7 +9034,10 @@ def kobi_overview_stats(sme: Sme = Depends(get_current_sme), db: Session = Depen
         for i, a in enumerate(activities[:8])
     ]
     return {
-        "active_rfqs": sum(1 for r in rfqs if r.status == "open"),
+        "active_rfqs": sum(
+            1 for r in rfqs
+            if r.status == "open" and (r.deadline is None or r.deadline > utcnow())
+        ),
         "decision_pending": sum(1 for r in rfqs if r.status == "open" and any(q.rfq_id == r.id for q in quotes)),
         "quotes_total": len(quotes),
         "quotes_last_30_days": quotes_last_30,
