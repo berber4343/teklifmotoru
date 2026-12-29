@@ -82,6 +82,7 @@ AI_API_KEY = os.getenv("AI_API_KEY", "").strip()
 AI_MODEL = os.getenv("AI_MODEL", "gemini-3.1-flash-lite").strip() or "gemini-3.1-flash-lite"
 AI_TIMEOUT_SECONDS = max(1, _env_int("AI_TIMEOUT_SECONDS", 20))
 AI_MAX_IMAGE_BYTES = max(1024, _env_int("AI_MAX_IMAGE_BYTES", 5 * 1024 * 1024))
+AI_MAX_AUDIO_BYTES = max(1024, _env_int("AI_MAX_AUDIO_BYTES", 5 * 1024 * 1024))
 AI_MONTHLY_CALL_LIMIT = max(0, _env_int("AI_MONTHLY_CALL_LIMIT", 1000))
 AI_DAILY_LIMIT_PER_SME = max(0, _env_int("AI_DAILY_LIMIT_PER_SME", 20))
 AI_DAILY_LIMIT_PER_MAGIC_LINK = max(0, _env_int("AI_DAILY_LIMIT_PER_MAGIC_LINK", 5))
@@ -1332,7 +1333,7 @@ def send_push_to(audience: str, user_key: str, title: str, body: str, link: str 
 
 
 # ---------- APP ----------
-APP_VERSION = "0.25.2"
+APP_VERSION = "0.25.3"
 CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", APP_BASE_URL).split(",") if o.strip()]
 app = FastAPI(title="TeklifMotoru API", version=APP_VERSION,
               docs_url=None, redoc_url=None, openapi_url=None)
@@ -9117,7 +9118,32 @@ def _ai_detect_image(data: bytes):
     return None
 
 
-def _ai_parse_form_input(raw_text, image):
+AI_ALLOWED_AUDIO_MIMES = {
+    "audio/webm", "audio/ogg", "audio/opus", "audio/mp4",
+    "audio/m4a", "audio/x-m4a", "audio/mpeg", "audio/wav",
+}
+
+
+def _ai_detect_audio(data: bytes):
+    """Ses dosyasının türünü yalnızca magic-byte üzerinden belirler."""
+    if not data:
+        return None
+    if data[:4] == b"\x1a\x45\xdf\xa3":
+        return "audio/webm"
+    if data[:4] == b"OggS":
+        return "audio/ogg"
+    if len(data) >= 8 and data[4:8] == b"ftyp":
+        return "audio/mp4"
+    if data[:3] == b"ID3":
+        return "audio/mpeg"
+    if len(data) >= 2 and data[0] == 0xFF and data[1] in (0xFB, 0xF3, 0xF2):
+        return "audio/mpeg"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+        return "audio/wav"
+    return None
+
+
+def _ai_parse_form_input(raw_text, image, audio=None):
     text = (raw_text or "").strip()
     if len(text) > 4000:
         raise HTTPException(status_code=422, detail="Metin en fazla 4000 karakter olabilir.")
@@ -9139,10 +9165,40 @@ def _ai_parse_form_input(raw_text, image):
         mime = _ai_detect_image(data)
         if not mime:
             raise HTTPException(status_code=400, detail="Yalnızca gerçek JPEG, PNG veya WebP görselleri kabul edilir.")
-    if not text and not data:
-        raise HTTPException(status_code=422, detail="Metin veya görselden en az biri gerekli.")
-    input_type = "text_and_image" if (text and data) else ("image" if data else "text")
-    return {"text": text, "image_bytes": data or None, "mime": mime, "input_type": input_type}
+    audio_data = b""
+    audio_mime = None
+    if audio is not None:
+        declared_mime = (getattr(audio, "content_type", "") or "").split(";")[0].strip().lower()
+        if declared_mime and declared_mime not in AI_ALLOWED_AUDIO_MIMES and declared_mime != "application/octet-stream":
+            raise HTTPException(status_code=400, detail="Desteklenmeyen ses dosyası türü.")
+        try:
+            size = getattr(audio, "size", None)
+            if size is not None and size > AI_MAX_AUDIO_BYTES:
+                raise HTTPException(status_code=413, detail="Ses dosyası izin verilen boyuttan büyük.")
+            audio_data = audio.file.read(AI_MAX_AUDIO_BYTES + 1)
+        finally:
+            try:
+                audio.file.seek(0)
+            except Exception:
+                pass
+        if len(audio_data) > AI_MAX_AUDIO_BYTES:
+            raise HTTPException(status_code=413, detail="Ses dosyası izin verilen boyuttan büyük.")
+        if not audio_data:
+            raise HTTPException(status_code=400, detail="Ses dosyası boş olamaz.")
+        audio_mime = _ai_detect_audio(audio_data)
+        if not audio_mime:
+            raise HTTPException(status_code=400, detail="Desteklenmeyen veya bozuk ses dosyası.")
+    if not text and not data and not audio_data:
+        raise HTTPException(status_code=422, detail="Metin, görsel veya ses kaydından en az biri gerekli.")
+    if audio_data:
+        input_type = "mixed" if (text or data) else "audio"
+    else:
+        input_type = "text_and_image" if (text and data) else ("image" if data else "text")
+    return {
+        "text": text, "image_bytes": data or None, "mime": mime,
+        "audio_bytes": audio_data or None, "audio_mime": audio_mime,
+        "input_type": input_type,
+    }
 
 
 def _ai_period_starts(now=None):
@@ -9366,10 +9422,11 @@ def _ai_quota_exceeded(monthly_count, daily_count, monthly_limit, daily_limit):
 
 @app.post("/api/ai/draft-rfq", response_model=AiRfqDraftOut)
 def ai_draft_rfq(raw_text: Optional[str] = Form(None), image: Optional[UploadFile] = File(None),
+                 audio: Optional[UploadFile] = File(None),
                  sme: Sme = Depends(get_current_sme), db: Session = Depends(get_db)):
     if not _ai_runtime_enabled():
         raise HTTPException(status_code=503, detail="AI özelliği şu an aktif değil")
-    parsed = _ai_parse_form_input(raw_text, image)
+    parsed = _ai_parse_form_input(raw_text, image, audio)
     try:
         provider = make_provider(AI_PROVIDER, AI_API_KEY, AI_MODEL, AI_TIMEOUT_SECONDS)
     except Exception:
@@ -9384,7 +9441,9 @@ def ai_draft_rfq(raw_text: Optional[str] = Form(None), image: Optional[UploadFil
         raise HTTPException(status_code=429, detail="AI kullanım limitine ulaşıldı. Lütfen daha sonra tekrar deneyin.")
     started = time.monotonic()
     try:
-        data = provider.extract_rfq_draft(parsed["text"], parsed["image_bytes"], parsed["mime"], CATEGORY_OPTIONS)
+        data = provider.extract_rfq_draft(
+            parsed["text"], parsed["image_bytes"], parsed["mime"], CATEGORY_OPTIONS,
+            audio_bytes=parsed["audio_bytes"], audio_mime=parsed["audio_mime"])
     except AIProviderTimeout:
         latency = int((time.monotonic() - started) * 1000)
         _ai_log(db, "rfq_draft", provider.name, provider.model, parsed["input_type"], "error", latency, sme_id=sme.id)
@@ -9419,6 +9478,7 @@ def ai_draft_rfq(raw_text: Optional[str] = Form(None), image: Optional[UploadFil
 
 @app.post("/api/public/magic/{token}/ai-draft-quote", response_model=AiQuoteDraftOut)
 def ai_draft_quote(token: str, raw_text: Optional[str] = Form(None), image: Optional[UploadFile] = File(None),
+                   audio: Optional[UploadFile] = File(None),
                    db: Session = Depends(get_db)):
     if not _ai_runtime_enabled():
         raise HTTPException(status_code=503, detail="AI özelliği şu an aktif değil")
@@ -9434,7 +9494,7 @@ def ai_draft_quote(token: str, raw_text: Optional[str] = Form(None), image: Opti
         raise HTTPException(status_code=404, detail="RFQ bulunamadı")
     if rfq.status != "open" or (rfq.deadline and rfq.deadline < utcnow()):
         raise HTTPException(status_code=409, detail="Bu talep kapandığı için AI taslağı oluşturulamaz.")
-    parsed = _ai_parse_form_input(raw_text, image)
+    parsed = _ai_parse_form_input(raw_text, image, audio)
     try:
         provider = make_provider(AI_PROVIDER, AI_API_KEY, AI_MODEL, AI_TIMEOUT_SECONDS)
     except Exception:
@@ -9452,7 +9512,9 @@ def ai_draft_quote(token: str, raw_text: Optional[str] = Form(None), image: Opti
                   for it in rfq_items]
     started = time.monotonic()
     try:
-        data = provider.extract_quote_draft(parsed["text"], parsed["image_bytes"], parsed["mime"], safe_items)
+        data = provider.extract_quote_draft(
+            parsed["text"], parsed["image_bytes"], parsed["mime"], safe_items,
+            audio_bytes=parsed["audio_bytes"], audio_mime=parsed["audio_mime"])
     except AIProviderTimeout:
         latency = int((time.monotonic() - started) * 1000)
         _ai_log(db, "quote_draft", provider.name, provider.model, parsed["input_type"], "error", latency,
