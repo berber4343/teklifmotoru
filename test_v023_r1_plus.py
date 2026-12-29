@@ -128,7 +128,7 @@ def set_quote_valid_until(quote_id, value):
 
 
 # ---------- 1. Çekirdek ----------
-check("health version", c.get("/health").json()["version"] == main.APP_VERSION == "0.23.0")
+check("health version", c.get("/health").json()["version"] == main.APP_VERSION)
 check("core 100k/0", calculate_effective_cost(100000, 0)["effective_cost_try"] == "100000.00")
 check("core 106k/60", calculate_effective_cost(106000, 60)["effective_cost_try"] == "98002.96")
 check("core 130k/90", calculate_effective_cost(130000, 90)["effective_cost_try"] == "115569.53")
