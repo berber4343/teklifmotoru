@@ -1333,7 +1333,7 @@ def send_push_to(audience: str, user_key: str, title: str, body: str, link: str 
 
 
 # ---------- APP ----------
-APP_VERSION = "0.25.3"
+APP_VERSION = "0.25.4"
 CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", APP_BASE_URL).split(",") if o.strip()]
 app = FastAPI(title="TeklifMotoru API", version=APP_VERSION,
               docs_url=None, redoc_url=None, openapi_url=None)
@@ -1353,7 +1353,7 @@ async def security_headers(request: Request, call_next):
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
-    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(self), geolocation=(), payment=()")
     response.headers.setdefault("Content-Security-Policy", SECURITY_CSP)
     response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     path = request.url.path
