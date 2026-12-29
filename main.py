@@ -1,4 +1,4 @@
-import os, re, secrets, hashlib, base64, hmac, json, time, struct, threading, tempfile, csv, io, urllib.request, urllib.error, urllib.parse
+import os, re, secrets, hashlib, base64, hmac, json, time, struct, threading, tempfile, csv, io, logging, urllib.request, urllib.error, urllib.parse
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Any
 from decimal import Decimal, ROUND_HALF_UP
@@ -15,6 +15,9 @@ from sqlalchemy.orm import declarative_base, sessionmaker, Session, relationship
 
 from effective_cost import (calculate_effective_cost, to_decimal,
                             MIN_RATE, MAX_RATE, MAX_AMOUNT)
+from v024_ui import apply_theme, apply_kobi_ui
+
+logger = logging.getLogger("teklifmotoru")
 
 try:
     from pywebpush import webpush, WebPushException
@@ -1152,7 +1155,7 @@ def send_push_to(audience: str, user_key: str, title: str, body: str, link: str 
 
 
 # ---------- APP ----------
-APP_VERSION = "0.23.0"
+APP_VERSION = "0.24.0"
 CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", APP_BASE_URL).split(",") if o.strip()]
 app = FastAPI(title="TeklifMotoru API", version=APP_VERSION,
               docs_url=None, redoc_url=None, openapi_url=None)
@@ -2290,7 +2293,8 @@ def public_magic(token: str, db: Session = Depends(get_db)):
             "items": [{"rfq_item_id": qi.rfq_item_id, "unit_price": qi.unit_price} for qi in qitems],
         }
     can_edit = rfq.status == "open" and (rfq.deadline is None or rfq.deadline > utcnow())
-    return {"rfq": {"id": rfq.id, "title": rfq.title, "description": rfq.description,
+    return {"buyer_name": (rfq.sme.company_name if rfq.sme else ""),
+            "rfq": {"id": rfq.id, "title": rfq.title, "description": rfq.description,
                     "category": rfq.category,
                     "category_label": CATEGORY_LABELS.get(rfq.category, rfq.category),
                     "deadline": rfq.deadline.isoformat() if rfq.deadline else None,
@@ -3162,6 +3166,7 @@ a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visib
 <header class="topbar">
   <a class="brand" href="/"><img class="brand-mark" src="/icon-192.png" alt="" style="object-fit:cover;background:transparent;box-shadow:none;display:block;"/><span>TeklifMotoru</span></a>
   <div class="userbar">
+    <a href="/hesapla">Ücretsiz Vade Hesaplayıcı</a>
     <a href="/kobi">KOBİ Girişi</a>
     <a href="/tedarikci">Tedarikçi Girişi</a>
   </div>
@@ -3174,6 +3179,7 @@ a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visib
     <p>Tek bir talebe tüm tedarikçilerden fiyat, vade ve teslim süresi toplayın; gerçek toplam maliyeti karşılaştırın, dakikalar içinde doğru kararı verin.</p>
     <div class="hero-actions">
       <a class="cta primary" href="/kobi">KOBİ Paneline Gir →</a>
+      <a class="cta secondary" href="/hesapla">Ücretsiz Vade Hesaplayıcı</a>
       <a class="cta secondary" href="/tedarikci">Tedarikçi Girişi / Kayıt</a>
     </div>
   </section>
@@ -3704,37 +3710,82 @@ document.getElementById("rfq_template").addEventListener("change", function () {
 });
 document.getElementById("rfq-form").onsubmit=async(e)=>{e.preventDefault();const items=[...document.querySelectorAll(".item-row")].map(r=>({product_name:r.querySelector(".i-name").value,quantity:parseFloat(r.querySelector(".i-qty").value),unit:r.querySelector(".i-unit").value||"adet"})).filter(i=>i.product_name&&i.quantity>0);if(!items.length){alert("En az bir ürün adı ve geçerli miktar girin.");return}const submitBtn=e.target.querySelector('button[type=submit]');TMUI.busy(submitBtn,true);const body={title:document.getElementById("rfq_title").value,description:document.getElementById("rfq_desc").value||null,category:document.getElementById("rfq_category").value,deadline:document.getElementById("rfq_deadline").value?new Date(document.getElementById("rfq_deadline").value).toISOString():null,weight_price:parseFloat(document.getElementById("w_price").value),weight_payment:parseFloat(document.getElementById("w_payment").value),weight_delivery:parseFloat(document.getElementById("w_delivery").value),weight_shipping:parseFloat(document.getElementById("w_shipping").value),items};try{await api("/rfqs",{method:"POST",body:JSON.stringify(body)});e.target.reset();document.getElementById("items").innerHTML="";addItemRow();loadRfqs();TMUI.busy(submitBtn,false)}catch(err){alert(err.message);TMUI.busy(submitBtn,false)}};
 function renderRfqList(){
+  /* v0.24: eski "Detay →" etiketi "İncele" olarak yenilendi. */
   const list=document.getElementById("rfq-list");
   const search=(document.getElementById("rfq-search")?.value||"").toLowerCase().trim();
   const status=document.getElementById("rfq-status-filter")?.value||"";
   const category=document.getElementById("rfq-category-filter")?.value||"";
   const days=document.getElementById("rfq-date-filter")?.value||"";
+  const activeCount = (r) => r.active_quote_count!==undefined ? r.active_quote_count : (r.quote_count||0);
   const filtered=allRfqs.filter(r=>{
     if(search && !((r.title||"")+" "+(r.description||"")).toLowerCase().includes(search)) return false;
-    if(status && r.status!==status) return false;
+    if(status==="decision"){ if(!(r.status==="open" && activeCount(r)>0)) return false; }
+    else if(status && r.status!==status) return false;
     if(category && r.category!==category) return false;
     if(days){ const t=new Date(r.created_at||"").getTime(); if(!Number.isFinite(t) || Date.now()-t > Number(days)*86400000) return false; }
     return true;
   });
   list.innerHTML="";
-  if(!allRfqs.length){list.appendChild(h("p",{},"Henüz talep yok."));return;}
+  if(!allRfqs.length){
+    const box=h("div",{class:"tm-empty-onboarding"});
+    box.appendChild(h("h3",{},"İlk talebinizi 3 adımda oluşturun"));
+    const steps=h("div",{class:"tm-empty-steps"});
+    [["1. Listeni gir","Ürünleri, miktarları ve son teklif tarihini yaz."],["2. WhatsApp linki at","Tedarikçilerine özel bağlantıyı gönder."],["3. Vade dahil kıyasla","Gelen teklifleri vade düzeltmeli nakit maliyetiyle karşılaştır."]].forEach(pair=>{
+      steps.appendChild(h("div",{class:"tm-empty-step"},h("strong",{},pair[0]),pair[1]));
+    });
+    box.appendChild(steps);
+    const firstBtn=h("button",{type:"button",class:"tm-btn tm-btn-primary"},"İlk Talebini Oluştur");
+    firstBtn.addEventListener("click",()=>{
+      if(window.TMV024Navigate) window.TMV024Navigate("rfqs");
+      setTimeout(()=>{const t=document.getElementById("rfq_title"); if(t){ t.scrollIntoView({behavior:"smooth",block:"center"}); t.focus(); }},80);
+    });
+    box.appendChild(firstBtn);
+    list.appendChild(box);
+    return;
+  }
   if(!filtered.length){list.appendChild(h("p",{class:"muted"},"Filtrelere uygun talep bulunamadı."));return;}
   filtered.forEach(r=>{
-    const row=h("div",{class:"row"});
+    const active=activeCount(r);
+    const invited=new Set((r.magic_links||[]).map(l=>l.supplier_id)).size;
+    const pct=invited?Math.min(100,Math.round(active/invited*100)):0;
+    const row=h("div",{class:"row tm-rfq-row"});
+    row.dataset.rfqId=r.id;
     const left=h("div",{});
-    left.appendChild(h("strong",{},r.title));
-    const active=r.active_quote_count!==undefined?r.active_quote_count:r.quote_count;
-    const statusText=r.status==="awarded"?"Kazanan seçildi":"Açık";
-    left.appendChild(h("div",{class:"muted"},`${r.category_label||""} · ${r.items.length} kalem · ${active} aktif teklif · ${statusText}`));
-    if(r.unread_messages) left.appendChild(h("span",{class:"badge pending",style:"margin-top:4px;"},`${r.unread_messages} yeni mesaj`));
-    if(r.rejected_quote_count) left.appendChild(h("span",{class:"badge lost",style:"margin-left:6px;margin-top:4px;"},`${r.rejected_quote_count} reddedildi`));
+    const titleLine=h("div",{style:"display:flex;gap:8px;align-items:center;flex-wrap:wrap;"});
+    titleLine.appendChild(h("strong",{class:"tm-rfq-title"},r.title));
+    titleLine.appendChild(h("span",{class:"badge quoted"},r.category_label||r.category||"Kategori"));
+    left.appendChild(titleLine);
+    const meta=h("div",{class:"tm-rfq-meta"});
+    meta.appendChild(h("span",{},`${r.items.length} kalem`));
+    meta.appendChild(h("span",{},"·"));
+    meta.appendChild(h("span",{},`${active} aktif teklif`));
+    if(r.unread_messages) meta.appendChild(h("span",{class:"badge pending"},`${r.unread_messages} yeni mesaj`));
+    if(r.rejected_quote_count) meta.appendChild(h("span",{class:"badge lost"},`${r.rejected_quote_count} reddedildi`));
+    left.appendChild(meta);
+    const prog=h("div",{class:"tm-rfq-progress"});
+    prog.appendChild(h("div",{class:"tm-rfq-progress-track"},h("div",{class:"tm-rfq-progress-bar",style:"width:"+pct+"%"})));
+    prog.appendChild(h("div",{class:"tm-rfq-progress-text"},`${active}/${invited} teklif geldi`));
+    left.appendChild(prog);
     row.appendChild(left);
-    row.appendChild(h("button",{type:"button","aria-label":"Talebin detayını aç: "+r.title,onclick:()=>openRfq(r.id).catch(err=>alert(err.message))},"Detay →"));
+    const deadlineMs=r.deadline?new Date(r.deadline).getTime():NaN;
+    let deadlineText="-";
+    if(Number.isFinite(deadlineMs)){
+      const diff=deadlineMs-Date.now();
+      if(diff<0) deadlineText="Süresi doldu";
+      else { const dleft=Math.ceil(diff/86400000); deadlineText=dleft<=0?"Bugün son gün":dleft+" gün kaldı"; }
+    }
+    const right=h("div",{class:"tm-rfq-right"});
+    const stCls=r.status==="awarded"?"awarded":(r.status==="open"&&active>0?"decision":"");
+    const stText=r.status==="awarded"?"Onaylanan":(r.status==="open"&&active>0?"Karar Bekliyor":"Açık");
+    right.appendChild(h("span",{class:"tm-rfq-status "+stCls},stText));
+    right.appendChild(h("span",{class:"tm-rfq-deadline"},deadlineText));
+    right.appendChild(h("button",{type:"button",class:"tm-btn tm-btn-outline","aria-label":"Talebin detayını aç: "+r.title,onclick:()=>openRfq(r.id).catch(err=>alert(err.message))},"İncele"));
+    row.appendChild(right);
     list.appendChild(row);
   });
 }
 async function loadRfqs(){
-  try{ allRfqs=await api("/rfqs"); renderOnboarding(allRfqs); renderRfqList(); }
+  try{ allRfqs=await api("/rfqs"); renderOnboarding(allRfqs); renderRfqList(); if(window.TMV024AfterLoad) window.TMV024AfterLoad(); }
   catch(err){ document.getElementById("rfq-list").innerHTML=`<p class="err">${escHtml(err.message)}</p>`; }
 }
 function renderOnboarding(rfqs){
@@ -3858,7 +3909,7 @@ async function openRfq(id) {
       await openRfq(copy.id);
     } catch (err) { alert(err.message); }
   });
-  const reportBtn = h("button", { type: "button", style: "background:#7c3aed;box-shadow:none;" }, "📄 PDF / Yazdır");
+  const reportBtn = h("button", { type: "button", style: "background:var(--tm-primary);box-shadow:none;" }, "📄 PDF / Yazdır");
   reportBtn.addEventListener("click", () => openComparisonReport(id));
   const csvBtn = h("button", { type: "button", style: "background:#0f766e;box-shadow:none;" }, "⬇️ Excel (CSV)");
   csvBtn.addEventListener("click", async () => {
@@ -4096,7 +4147,7 @@ async function openRfq(id) {
       });
       card.appendChild(metaGrid);
       const scoresBox = h("div", { style: "display:grid;grid-template-columns:1fr 1fr;gap:6px 18px;font-size:12px;margin-bottom:10px;" });
-      [["Fiyat", s.score_price, "#2563eb"], ["Vade", s.score_payment, "#7c3aed"], ["Teslim hızı", s.score_delivery, "#0d9488"], ["Nakliye", s.score_shipping, "#f59e0b"]].forEach(([label, value, color]) => {
+      [["Fiyat", s.score_price, "#2563eb"], ["Vade", s.score_payment, "#4f46e5"], ["Teslim hızı", s.score_delivery, "#0d9488"], ["Nakliye", s.score_shipping, "#f59e0b"]].forEach(([label, value, color]) => {
         const line = h("div", {});
         const top = h("div", { style: "display:flex;justify-content:space-between;align-items:center;" });
         top.appendChild(h("span", { class: "muted" }, label));
@@ -4931,6 +4982,9 @@ async function exportRfqCsv(id) {
     return el("span", "display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:800;background:" + css + ";", text);
   }
 
+  window.TMV023OpenFeedback = openFeedback;
+  window.TMV023OpenPatron = openPatronSummary;
+  window.TMV023GetRate = getRate;
   window.TMV023EnhanceOffer = function (id) {
     var section = document.getElementById("offer-section");
     if (!section || !currentRfq || currentRfq.id !== id) return;
@@ -4939,15 +4993,23 @@ async function exportRfqCsv(id) {
 
     var originalNodes = Array.prototype.slice.call(section.childNodes);
     var weightedPane = el("div", "");
+    weightedPane.id = "tmv023-weighted-pane";
     originalNodes.forEach(function (node) { weightedPane.appendChild(node); });
 
     var tabBar = el("div", "display:flex;gap:4px;flex-wrap:wrap;margin:2px 0 12px;");
+    tabBar.id = "tmv023-view-switch";
+    tabBar.className = "tm-segmented";
     tabBar.setAttribute("role", "tablist");
     var weightedBtn = btn("Ağırlıklı Puan", "background:#2563eb;color:#fff;box-shadow:none;padding:9px 13px;font-size:13px;border-radius:10px;");
     var cashBtn = btn("Vade Düzeltmeli Nakit Maliyeti", "background:#e2e8f0;color:#334155;box-shadow:none;padding:9px 13px;font-size:13px;border-radius:10px;");
     tabBar.appendChild(weightedBtn);
     tabBar.appendChild(cashBtn);
+    weightedBtn.id = "tmv023-weighted-tab";
+    weightedBtn.className = "tm-segment active";
+    cashBtn.id = "tmv023-cash-tab";
+    cashBtn.className = "tm-segment";
     var cashPane = el("div", "");
+    cashPane.id = "tmv023-cash-pane";
     cashPane.hidden = true;
 
     var rateBox = el("div", "display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:10px 12px;margin:0 0 10px;");
@@ -4955,6 +5017,7 @@ async function exportRfqCsv(id) {
     var slider = document.createElement("input");
     slider.type = "range"; slider.min = "1"; slider.max = "10"; slider.step = "0.1";
     slider.value = String(getRate());
+    slider.id = "tmv023-rate-slider";
     slider.setAttribute("aria-label", "Aylık finansman maliyeti yüzdesi");
     slider.style.cssText = "width:170px;max-width:42%;accent-color:#2563eb;margin:0;";
     rateBox.appendChild(slider);
@@ -4963,10 +5026,12 @@ async function exportRfqCsv(id) {
     cashPane.appendChild(rateBox);
     cashPane.appendChild(el("p", "font-size:12px;color:#64748b;margin:0 0 10px;", "KDV hariç TL. Sıralama yalnızca tam, güncel, reddedilmemiş ve nakliyesi dahil teklifler üzerinden yapılır. Ağırlıklı puanlama görünümü değiştirilmedi."));
     var cashTop = el("div", "display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:0 0 10px;");
-    var patronBtn = btn("Patron Özeti Paylaş (WhatsApp)", "background:#7c3aed;color:#fff;box-shadow:none;padding:9px 13px;font-size:13px;", function () { openPatronSummary(id); });
+    var patronBtn = btn("Patron Özeti", "background:var(--tm-whatsapp);color:#fff;box-shadow:none;padding:9px 13px;font-size:13px;", function () { openPatronSummary(id); });
+    patronBtn.id = "tmv023-patron-btn";
     cashTop.appendChild(patronBtn);
     cashPane.appendChild(cashTop);
     var cashResults = el("div", "");
+    cashResults.id = "tmv023-cash-results";
     cashPane.appendChild(cashResults);
 
     weightedBtn.addEventListener("click", function () {
@@ -5004,7 +5069,7 @@ async function exportRfqCsv(id) {
     }
 
     function feedbackButton(quoteId) {
-      return btn("Sonuç Geri Bildirimi (Rakip Bilgisi Gizli)", "background:#fff;color:#334155;border:1px solid #cbd5e1;box-shadow:none;padding:8px 11px;font-size:12px;margin-top:8px;", function () { openFeedback(id, quoteId); });
+      return btn("Sonuç Bildir", "background:#fff;color:#334155;border:1px solid #cbd5e1;box-shadow:none;padding:8px 11px;font-size:12px;margin-top:8px;", function () { openFeedback(id, quoteId); });
     }
 
     function renderCash(data) {
@@ -5059,7 +5124,7 @@ async function exportRfqCsv(id) {
         if (String(card.getAttribute("data-quote-id")) === awardId) return;
         if (card.querySelector("[data-tmv023-feedback]")) return;
         var wrap = el("div", "margin-top:10px;");
-        var b = btn("Sonuç Geri Bildirimi (Rakip Bilgisi Gizli)", "background:#fff;color:#334155;border:1px solid #cbd5e1;box-shadow:none;padding:8px 11px;font-size:12px;", function () { openFeedback(id, card.getAttribute("data-quote-id")); });
+        var b = btn("Sonuç Bildir", "background:#fff;color:#334155;border:1px solid #cbd5e1;box-shadow:none;padding:8px 11px;font-size:12px;", function () { openFeedback(id, card.getAttribute("data-quote-id")); });
         b.setAttribute("data-tmv023-feedback", "1");
         wrap.appendChild(b);
         card.appendChild(wrap);
@@ -5299,6 +5364,7 @@ main { max-width: 760px; }
 <div class="card" id="loading">Yükleniyor…</div>
 <div class="card" id="error" hidden></div>
 <div class="card" id="form-view" hidden>
+<div id="tm-trust-band" class="tm-trust-band" hidden></div>
 <h2 id="title"></h2>
 <p id="desc"></p>
 <p id="deadline" class="muted"></p>
@@ -5318,6 +5384,10 @@ main { max-width: 760px; }
 <label>Not <textarea id="notes"></textarea></label>
 <button type="submit">Teklifi Gönder</button>
 </form>
+<div class="tm-sticky-summary" id="tm-sticky-summary">
+  <div><div class="tm-sticky-label">Anlık Toplam (KDV Hariç)</div><strong id="tm-sticky-total">0,00 TL</strong></div>
+  <button type="button" id="tm-sticky-submit">Teklifi Gönder</button>
+</div>
 </div>
 <div class="card" id="success" hidden>
 <h2>✅ Teklifiniz alındı</h2>
@@ -5359,6 +5429,8 @@ async function api(path,opts={}){const res=await fetch("/api"+path,{...opts,head
     document.getElementById("title").textContent=info.rfq.title;
     document.getElementById("desc").textContent=(info.rfq.category_label?"Kategori: "+info.rfq.category_label+(info.rfq.description?" — ":""):"")+(info.rfq.description||"");
     if(info.rfq.deadline){const dt=new Date(info.rfq.deadline);document.getElementById("deadline").textContent="Son teklif tarihi: "+dt.toLocaleString("tr-TR")}
+    const trustBand=document.getElementById("tm-trust-band");
+    if(trustBand){trustBand.hidden=false;trustBand.textContent="🔒 Kapalı Zarf Garantisi: Fiyatınızı yalnızca "+(info.buyer_name||"alıcı firma")+" görür; diğer tedarikçilerle paylaşılmaz."}
     if(existing){
       document.getElementById("delivery_days").value=existing.delivery_days;
       document.getElementById("payment_terms_days").value=existing.payment_terms_days;
@@ -5377,19 +5449,40 @@ async function api(path,opts={}){const res=await fetch("/api"+path,{...opts,head
     const priceByItem={};
     if(existing) existing.items.forEach(it=>{priceByItem[it.rfq_item_id]=it.unit_price});
     const rowsWrap=document.getElementById("item-rows");
+    const stickyTotal=document.getElementById("tm-sticky-total");
+    function updateTotals(){
+      let total=0;
+      document.querySelectorAll("#item-rows .item-row").forEach(function(row){
+        const p=parseFloat(row.querySelector(".price-input").value);
+        const q=parseFloat(row.dataset.quantity);
+        const val=(isFinite(p)&&isFinite(q))?p*q:0;
+        const lt=row.querySelector(".tm-line-total");
+        if(lt) lt.textContent=(isFinite(p)&&isFinite(q))?val.toLocaleString("tr-TR",{minimumFractionDigits:2,maximumFractionDigits:2})+" TL":"";
+        total+=val;
+      });
+      if(stickyTotal) stickyTotal.textContent=total.toLocaleString("tr-TR",{minimumFractionDigits:2,maximumFractionDigits:2})+" TL";
+    }
+    const stickyBtn=document.getElementById("tm-sticky-submit");
+    if(stickyBtn) stickyBtn.onclick=function(){const b=document.querySelector("#quote-form button[type=submit]"); if(b) b.click();};
     info.rfq.items.forEach(it=>{
       const row=document.createElement("div");
       row.className="item-row";
       row.dataset.itemId=it.id;
+      row.dataset.quantity=it.quantity;
       const price=priceByItem[it.id]!==undefined?priceByItem[it.id]:"";
       const label=document.createElement("span");
       label.textContent=it.product_name+" — "+it.quantity+" "+it.unit;
       const priceInput=document.createElement("input");
       priceInput.type="number"; priceInput.step="0.01"; priceInput.placeholder="Birim fiyat (TL)";
+      priceInput.inputMode="decimal";
       priceInput.className="price-input"; priceInput.required=true; priceInput.value=price===""?"":String(price);
-      row.appendChild(label); row.appendChild(priceInput);
+      const lineTotal=document.createElement("span");
+      lineTotal.className="tm-line-total";
+      priceInput.addEventListener("input",updateTotals);
+      row.appendChild(label); row.appendChild(priceInput); row.appendChild(lineTotal);
       rowsWrap.appendChild(row);
     });
+    updateTotals();
     document.getElementById("quote-form").onsubmit=async(e)=>{
       e.preventDefault();
       const items=[...document.querySelectorAll("#item-rows .item-row")].map(r=>({rfq_item_id:parseInt(r.dataset.itemId),unit_price:parseFloat(r.querySelector(".price-input").value)}));
@@ -7784,6 +7877,12 @@ HESAPLA_HTML = r"""<!DOCTYPE html>
 <link rel="apple-touch-icon" href="/icon-192.png"/>
 <link rel="icon" type="image/png" href="/icon-192.png"/>
 <title>Peşin mi Vadeli mi? — TeklifMotoru</title>
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"WebApplication","name":"TeklifMotoru Vade Hesaplayıcı","url":"https://teklifmotoru-production-a6a28ded.up.railway.app/hesapla","applicationCategory":"BusinessApplication","operatingSystem":"All","inLanguage":"tr-TR","description":"KDV hariç iki teklifin vade, nakliye ve aylık finansman maliyetine göre bugünkü nakit maliyetini karşılaştırır.","offers":{"@type":"Offer","price":"0","priceCurrency":"TRY"}}
+</script>
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"FAQPage","mainEntity":[{"@type":"Question","name":"Vade düzeltmeli nakit maliyeti nedir?","acceptedAnswer":{"@type":"Answer","text":"Vadeli bir teklifin, aylık finansman maliyeti dikkate alınarak bugünkü nakit karşılığıdır."}},{"@type":"Question","name":"Hesaplama KDV dahil mi?","acceptedAnswer":{"@type":"Answer","text":"Hayır. Hesaplama KDV hariç TL tutarlarla yapılır."}},{"@type":"Question","name":"Hangi oranı kullanmalıyım?","acceptedAnswer":{"@type":"Answer","text":"Kendi aylık ticari kredi veya alternatif getiri oranınızı girin; varsayılan aylık %4'tür."}}]}
+</script>
 <style>
 :root{--bg:#f4f7fb;--ink:#0f172a;--muted:#64748b;--brand:#2563eb;--brand-dark:#1e3a8a;--accent:#0d9488;--card:#fff;--line:#e2e8f0;--soft:#f8fafc;--danger:#dc2626;--radius:16px;--shadow:0 12px 32px rgba(15,23,42,.08)}
 *{box-sizing:border-box}
@@ -7892,7 +7991,7 @@ button:disabled{opacity:.6;cursor:not-allowed;transform:none}
     </section>
   </section>
   <div class="cta">
-    <a class="btn-primary" style="display:inline-block;padding:12px 16px;border-radius:11px;color:#fff;font-weight:800;box-shadow:0 8px 20px rgba(15,23,42,.12);" href="/kobi">Tüm Tedarikçilerinden Teklif Topla → Ücretsiz Başla</a>
+    <a id="tm-hesapla-cta" class="btn-primary" style="display:inline-block;padding:12px 16px;border-radius:11px;color:#fff;font-weight:800;box-shadow:0 8px 20px rgba(15,23,42,.12);" href="/kobi">Tüm Tedarikçilerinden Teklif Topla → Ücretsiz Başla</a>
   </div>
   <footer class="foot"><a href="/kvkk">KVKK</a> · <a href="/gizlilik">Gizlilik</a> · <a href="/kullanim-sartlari">Kullanım Şartları</a></footer>
 </main>
@@ -7984,9 +8083,43 @@ button:disabled{opacity:.6;cursor:not-allowed;transform:none}
       });
       grid.appendChild(card);
     });
-    summary.textContent = data.summary_text || "";
+    renderSummary(data);
     results.hidden = false;
     errorBox.hidden = true;
+  }
+  function strongNode(text) {
+    var s = document.createElement("strong");
+    s.textContent = text;
+    return s;
+  }
+  function renderSummary(data) {
+    summary.innerHTML = "";
+    var rate = String(data.monthly_cost_pct || "4.00").replace(".", ",");
+    var base = "Aylık %" + rate + " finansman maliyeti varsayımıyla (KDV hariç): ";
+    if (data.winner === "EQUAL") {
+      summary.appendChild(document.createTextNode(base + "İki teklif bugünkü nakit maliyetinde eşit."));
+      return;
+    }
+    var wKey = data.winner;
+    var w = data["offer_" + (wKey === "A" ? "a" : "b")];
+    var o = data["offer_" + (wKey === "A" ? "b" : "a")];
+    var advantage = fmtMoney(data.winner_advantage_try) + " TL";
+    if (parseFloat(w.nominal_try) > parseFloat(o.nominal_try)) {
+      var diff = fmtMoney(Math.abs(parseFloat(data.nominal_diff_try))) + " TL";
+      summary.appendChild(document.createTextNode(base + "Kağıt üstünde "));
+      summary.appendChild(strongNode(o.label));
+      summary.appendChild(document.createTextNode(" " + diff + " ucuz; ancak vade/nakliye hesaba katıldığında "));
+      summary.appendChild(strongNode(w.label));
+      summary.appendChild(document.createTextNode(" bugünkü nakitte "));
+      summary.appendChild(strongNode(advantage));
+      summary.appendChild(document.createTextNode(" daha avantajlı."));
+    } else {
+      summary.appendChild(document.createTextNode(base));
+      summary.appendChild(strongNode(w.label));
+      summary.appendChild(document.createTextNode(" bugünkü nakit maliyetinde "));
+      summary.appendChild(strongNode(advantage));
+      summary.appendChild(document.createTextNode(" daha avantajlı."));
+    }
   }
   form.addEventListener("submit", async function (ev) {
     ev.preventDefault();
@@ -8020,6 +8153,27 @@ button:disabled{opacity:.6;cursor:not-allowed;transform:none}
       calcBtn.disabled = false;
       calcBtn.textContent = "Karşılaştır";
     }
+  });
+  var autoTimer = null;
+  function scheduleAuto() {
+    clearTimeout(autoTimer);
+    autoTimer = setTimeout(function () {
+      if (!document.getElementById("a-price").value || !document.getElementById("b-price").value) return;
+      if (form.requestSubmit) form.requestSubmit();
+      else form.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+    }, 250);
+  }
+  form.querySelectorAll("input").forEach(function (inp) {
+    inp.addEventListener("input", scheduleAuto);
+    inp.addEventListener("change", scheduleAuto);
+  });
+  var ctaLink = document.getElementById("tm-hesapla-cta");
+  if (ctaLink) ctaLink.addEventListener("click", function () {
+    try {
+      var blob = new Blob([JSON.stringify({ event: "hesapla_cta_click" })], { type: "application/json" });
+      if (navigator.sendBeacon) navigator.sendBeacon("/api/public/calc-event", blob);
+      else fetch("/api/public/calc-event", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ event: "hesapla_cta_click" }), keepalive: true }).catch(function () {});
+    } catch (e) {}
   });
   document.getElementById("reset-btn").addEventListener("click", function () {
     form.reset();
@@ -8176,6 +8330,7 @@ def public_effective_cost_calc(data: EffectiveCostCalcIn):
         else:
             summary += (f"{winner_label} bugünkü nakit maliyetinde {_v023_fmt_money(winner_advantage)} TL daha avantajlı.")
     share_text = summary + "\n" + APP_BASE_URL + "/hesapla"
+    logger.info("calc_event event=hesapla_submit")
     return {
         "monthly_cost_pct": _v023_rate_str(rate),
         "basis": "TRY_EXCL_VAT",
@@ -8190,9 +8345,57 @@ def public_effective_cost_calc(data: EffectiveCostCalcIn):
     }
 
 
+@app.get("/api/kobi/overview-stats")
+def kobi_overview_stats(sme: Sme = Depends(get_current_sme), db: Session = Depends(get_db)):
+    """KOBİ Genel Bakış KPI'ları; yalnızca mevcut tablolardan salt okunur özet."""
+    rfqs = db.query(Rfq).filter(Rfq.sme_id == sme.id).all()
+    rfq_ids = [r.id for r in rfqs]
+    quotes = db.query(Quote).filter(Quote.rfq_id.in_(rfq_ids)).all() if rfq_ids else []
+    links = db.query(MagicLink).filter(MagicLink.rfq_id.in_(rfq_ids)).all() if rfq_ids else []
+    cutoff = utcnow() - timedelta(days=30)
+    quotes_last_30 = sum(1 for q in quotes if q.created_at and q.created_at >= cutoff)
+    invited_pairs = {(l.rfq_id, l.supplier_id) for l in links}
+    quote_pairs = {(q.rfq_id, q.supplier_id) for q in quotes}
+    respondents = len(invited_pairs & quote_pairs)
+    response_rate = round(100.0 * respondents / len(invited_pairs), 1) if invited_pairs else 0.0
+    awards = db.query(Award).join(Rfq, Award.rfq_id == Rfq.id).filter(Rfq.sme_id == sme.id).count()
+    notifications = db.query(Notification).filter(
+        Notification.audience == "sme", Notification.user_key == str(sme.id)
+    ).order_by(Notification.created_at.desc(), Notification.id.desc()).limit(8).all()
+    return {
+        "active_rfqs": sum(1 for r in rfqs if r.status == "open"),
+        "decision_pending": sum(1 for r in rfqs if r.status == "open" and any(q.rfq_id == r.id for q in quotes)),
+        "quotes_total": len(quotes),
+        "quotes_last_30_days": quotes_last_30,
+        "awards": awards,
+        "invitations": len(invited_pairs),
+        "respondents": respondents,
+        "response_rate": response_rate,
+        "recent_activity": [
+            {"id": n.id, "title": n.title, "body": n.body, "link": n.link or "",
+             "read": bool(n.read), "created_at": n.created_at.isoformat() if n.created_at else None}
+            for n in notifications
+        ],
+    }
+
+
 @app.get("/hesapla", response_class=HTMLResponse)
 def hesapla_page():
+    logger.info("calc_event event=hesapla_view")
     return HESAPLA_HTML
+
+
+class CalcEventIn(BaseModel):
+    event: str
+
+
+@app.post("/api/public/calc-event")
+def public_calc_event(data: CalcEventIn):
+    """PII'siz hafif ölçüm: yalnızca whitelist'teki anonim olay adı loglanır."""
+    if data.event not in ("hesapla_view", "hesapla_submit", "hesapla_cta_click"):
+        raise HTTPException(status_code=400, detail="Geçersiz olay")
+    logger.info("calc_event event=%s", data.event)
+    return {"ok": True}
 
 
 # ---------- v0.23.0-R1+ : Aşama 2 (salt okunur, sıfır migration) ----------
@@ -8601,6 +8804,16 @@ def icon_192():
 @app.get("/icon-512.png")
 def icon_512():
     return Response(content=base64.b64decode(ICON_512_B64), media_type="image/png")
+
+
+# ---------- v0.24.0 : tasarım sistemi ve KOBİ arayüz katmanı ----------
+for _tm_name in (
+    "LANDING_HTML", "SUPPLIER_HTML", "SUPPLIER_PORTAL_HTML", "HESAPLA_HTML",
+    "ADMIN_HTML", "KVKK_HTML", "PRIVACY_HTML", "TERMS_HTML", "RESET_HTML",
+    "OFFLINE_HTML",
+):
+    globals()[_tm_name] = apply_theme(globals()[_tm_name])
+INDEX_HTML = apply_kobi_ui(INDEX_HTML)
 
 if __name__ == "__main__":
     import uvicorn
