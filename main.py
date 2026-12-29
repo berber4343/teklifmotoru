@@ -10,15 +10,18 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, EmailStr
 from sqlalchemy import (create_engine, Column, Integer, String, Float,
-                        DateTime, ForeignKey, Text, Boolean, func)
+                        DateTime, ForeignKey, Text, Boolean, func, inspect as sa_inspect)
 from sqlalchemy.orm import declarative_base, sessionmaker, Session, relationship
 
 from effective_cost import (calculate_effective_cost, to_decimal,
                             MIN_RATE, MAX_RATE, MAX_AMOUNT)
 from v024_ui import apply_theme, apply_kobi_ui
 from v025_ui import apply_kobi_ai, apply_supplier_ai
+from v0251_ui import (apply_public_polish, apply_kobi_v2, apply_supplier_v2)
 from ai_extractor import (AIExtractorError, AIProviderTimeout, AIInvalidJSON,
                           AIInvalidOutput, make_provider)
+from analytics_events import record_product_event, ALLOWED_EVENTS
+from rfq_paste_parser import parse_rfq_paste
 
 logger = logging.getLogger("teklifmotoru")
 
@@ -96,6 +99,15 @@ def _ai_runtime_enabled():
 
 def utcnow():
     return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _iso_z(dt):
+    """Naive UTC datetime'ı tarayıcının doğru yerel saate çevireceği Z'li ISO'ya yazar."""
+    if dt is None:
+        return None
+    if getattr(dt, "tzinfo", None) is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt.replace(microsecond=0).isoformat() + "Z"
 
 
 def as_naive_utc(dt):
@@ -189,6 +201,8 @@ class MagicLink(Base):
     expires_at = Column(DateTime, nullable=False)
     used = Column(Boolean, default=False)
     created_at = Column(DateTime, default=utcnow)
+    last_reminded_at = Column(DateTime, nullable=True)
+    reminder_count = Column(Integer, default=0)
     rfq = relationship("Rfq", back_populates="magic_links")
     supplier = relationship("Supplier")
 
@@ -203,6 +217,9 @@ class Quote(Base):
     notes = Column(Text)
     valid_until = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=utcnow)
+    entered_by_sme = Column(Boolean, default=False)
+    entry_channel = Column(String(32), default="magic_link")
+    entry_note = Column(String(300), nullable=True)
     rfq = relationship("Rfq", back_populates="quotes")
     supplier = relationship("Supplier")
     items = relationship("QuoteItem", back_populates="quote", cascade="all, delete-orphan")
@@ -330,6 +347,15 @@ class AiUsageLog(Base):
     created_at = Column(DateTime, default=utcnow, index=True)
 
 
+class ProductEvent(Base):
+    """v0.25.1 anonim ürün analitiği; sıfır PII."""
+    __tablename__ = "product_event"
+    id = Column(Integer, primary_key=True)
+    event_name = Column(String(40), nullable=False, index=True)
+    created_at = Column(DateTime, default=utcnow, index=True)
+    meta_json = Column(Text, nullable=True)
+
+
 Base.metadata.create_all(bind=engine)
 
 # Mevcut (eski) veritabanlarına eksik sütunları ekle.
@@ -355,6 +381,48 @@ for _sql in (
             _conn.commit()
         except Exception:
             pass
+
+
+def _ensure_expand_only_columns():
+    """v0.25.1 genişletmeleri: SQLite ve PostgreSQL'de idempotent.
+
+    Yeni sütunlar yalnızca eklenir (expand-only); mevcut sütunlara
+    dokunulmaz. PostgreSQL'de transaction abort olmaması için her ALTER
+    ayrı bağlantıda denenir.
+    """
+    bool_default = "0" if engine.dialect.name == "sqlite" else "FALSE"
+    expansions = [
+        ("magic_link", "last_reminded_at", "TIMESTAMP"),
+        ("magic_link", "reminder_count", "INTEGER DEFAULT 0"),
+        ("quote", "entered_by_sme", f"BOOLEAN DEFAULT {bool_default}"),
+        ("quote", "entry_channel", "VARCHAR(32) DEFAULT 'magic_link'"),
+        ("quote", "entry_note", "VARCHAR(300)"),
+    ]
+    try:
+        inspector = sa_inspect(engine)
+    except Exception:
+        return
+    for table, column, ddl in expansions:
+        try:
+            existing = {c["name"] for c in inspector.get_columns(table)}
+        except Exception:
+            continue
+        if column in existing:
+            continue
+        try:
+            with engine.connect() as conn:
+                conn.exec_driver_sql(
+                    f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+                conn.commit()
+        except Exception:
+            pass
+    try:
+        inspector.clear_cache()
+    except Exception:
+        pass
+
+
+_ensure_expand_only_columns()
 
 # ---------- SCHEMAS ----------
 class SmeRegister(BaseModel):
@@ -389,6 +457,9 @@ class RfqCreate(BaseModel):
     weight_delivery: float = 20.0
     weight_shipping: float = 10.0
     items: List[RfqItemCreate]
+    # v0.25.1 analitik meta bayrakları (isteğe bağlı, geriye uyumlu)
+    used_paste: bool = False
+    from_hesapla: bool = False
 
 class QuoteItemInput(BaseModel):
     rfq_item_id: int
@@ -401,6 +472,38 @@ class QuoteInput(BaseModel):
     notes: Optional[str] = None
     valid_until: Optional[datetime] = None
     items: List[QuoteItemInput]
+
+
+class ManualQuoteItemIn(BaseModel):
+    rfq_item_id: int
+    unit_price: Any
+
+
+class ManualQuoteIn(BaseModel):
+    supplier_id: Optional[int] = None
+    supplier_name: Optional[str] = None
+    supplier_phone: Optional[str] = None
+    entry_channel: Optional[str] = None
+    entry_note: Optional[str] = None
+    # Şartname tekil `payment_term_days` kullanır; mevcut istemciler için
+    # çoğul `payment_terms_days` de kabul edilir.
+    payment_term_days: Optional[int] = None
+    payment_terms_days: Optional[int] = None
+    shipping_included: bool = True
+    shipping_cost: Any = "0.00"
+    delivery_days: int = 3
+    valid_until: Optional[datetime] = None
+    items: List[ManualQuoteItemIn]
+
+
+class ParsePasteIn(BaseModel):
+    raw_text: str = ""
+
+
+class ProductEventIn(BaseModel):
+    event_name: Optional[str] = None
+    event: Optional[str] = None
+    meta: dict = {}
 
 class MagicLinkRequest(BaseModel):
     supplier_ids: List[int]
@@ -904,7 +1007,9 @@ def rfq_dict(rfq: Rfq, db: Session) -> dict:
                    "quantity": i.quantity, "unit": i.unit} for i in items],
         "magic_links": [{"token": l.token, "supplier_id": l.supplier_id,
                          "supplier_name": l.supplier.name, "used": l.used,
-                         "expires_at": l.expires_at.isoformat()} for l in links],
+                         "expires_at": l.expires_at.isoformat(),
+                         "last_reminded_at": l.last_reminded_at.isoformat() if l.last_reminded_at else None,
+                         "reminder_count": int(l.reminder_count or 0)} for l in links],
         "quote_count": quote_count,
         "active_quote_count": max(quote_count - rejected_quote_count, 0),
         "rejected_quote_count": rejected_quote_count,
@@ -918,6 +1023,23 @@ def supplier_dict(s: Supplier) -> dict:
     return {"id": s.id, "name": s.name, "email": s.email, "phone": s.phone,
             "city": s.city or "", "about": s.about or "",
             "categories": s.categories or "", "directory": s.sme_id is None}
+
+
+MANUAL_ENTRY_CHANNELS = {
+    "sme_manual_phone": "Telefon",
+    "sme_manual_whatsapp": "WhatsApp",
+    "sme_manual_email": "E-posta",
+    "sme_manual_pdf": "PDF",
+}
+
+
+def _manual_entry_label(quote) -> str:
+    """Manuel girilen teklif için arayüzde gösterilecek nötr rozet metni."""
+    if not bool(getattr(quote, "entered_by_sme", False)):
+        return ""
+    channel = getattr(quote, "entry_channel", "") or ""
+    label = MANUAL_ENTRY_CHANNELS.get(channel, "Manuel")
+    return "Manuel Girildi · " + label
 
 
 def rating_stats_for_email(db: Session, email: Optional[str]) -> dict:
@@ -1210,7 +1332,7 @@ def send_push_to(audience: str, user_key: str, title: str, body: str, link: str 
 
 
 # ---------- APP ----------
-APP_VERSION = "0.25.0"
+APP_VERSION = "0.25.1"
 CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", APP_BASE_URL).split(",") if o.strip()]
 app = FastAPI(title="TeklifMotoru API", version=APP_VERSION,
               docs_url=None, redoc_url=None, openapi_url=None)
@@ -1684,6 +1806,32 @@ def admin_stats(admin: AdminUser = Depends(get_current_admin), db: Session = Dep
     }
 
 
+@app.get("/api/admin/product-events-summary")
+def admin_product_events_summary(days: int = 30,
+                                 admin: AdminUser = Depends(get_current_admin),
+                                 db: Session = Depends(get_db)):
+    """Son N gün için 6 anonim ürün olayının toplam sayıları."""
+    try:
+        days_i = int(days)
+    except (TypeError, ValueError):
+        days_i = 30
+    days_i = max(1, min(days_i, 90))
+    since = utcnow() - timedelta(days=days_i)
+    rows = db.query(ProductEvent.event_name, func.count(ProductEvent.id)).filter(
+        ProductEvent.created_at >= since).group_by(ProductEvent.event_name).all()
+    counts = {name: 0 for name in ALLOWED_EVENTS}
+    for name, count in rows:
+        if name in counts:
+            counts[name] = int(count or 0)
+    return {
+        "days": days_i,
+        "since": since.isoformat() + "Z",
+        "events": counts,
+        "counts": counts,
+        "total": sum(counts.values()),
+    }
+
+
 @app.get("/api/admin/smes")
 def admin_list_smes(q: Optional[str] = None, limit: int = 200,
                     admin: AdminUser = Depends(get_current_admin), db: Session = Depends(get_db)):
@@ -2012,6 +2160,22 @@ def add_supplier(data: SupplierCreate, sme: Sme = Depends(get_current_sme),
     db.add(s); db.commit(); db.refresh(s)
     return supplier_dict(s)
 
+
+@app.delete("/api/suppliers/{supplier_id}")
+def archive_supplier(supplier_id: int, sme: Sme = Depends(get_current_sme),
+                     db: Session = Depends(get_db)):
+    """KOBİ'nin kendi tedarikçisini pasife alır (soft-delete/arşiv).
+
+    Bağımsız dizin tedarikçileri bu uç noktadan değiştirilemez.
+    """
+    sup = db.query(Supplier).filter(Supplier.id == supplier_id,
+                                     Supplier.sme_id == sme.id).first()
+    if not sup:
+        raise HTTPException(status_code=404, detail="Tedarikçi bulunamadı")
+    sup.is_active = False
+    db.commit()
+    return {"ok": True, "id": supplier_id, "archived": True}
+
 # ---------- RFQ (KOBİ tarafı) ----------
 @app.post("/api/rfqs")
 def create_rfq(data: RfqCreate, sme: Sme = Depends(get_current_sme),
@@ -2028,7 +2192,28 @@ def create_rfq(data: RfqCreate, sme: Sme = Depends(get_current_sme),
         db.add(RfqItem(rfq_id=rfq.id, product_name=it.product_name,
                        quantity=it.quantity, unit=it.unit))
     db.commit(); db.refresh(rfq)
+    record_product_event(db, "rfq_created", {
+        "item_count": len(data.items),
+        "used_paste": bool(data.used_paste),
+        "from_hesapla": bool(data.from_hesapla),
+    })
     return rfq_dict(rfq, db)
+
+
+@app.post("/api/rfqs/parse-paste")
+def parse_paste(data: ParsePasteIn, response: Response,
+                sme: Sme = Depends(get_current_sme)):
+    """Excel/Sheets/WhatsApp listesini sıfır-AI deterministik ayrıştırır."""
+    response.headers["Cache-Control"] = "no-store"
+    raw = data.raw_text or ""
+    if len(raw) > 20000:
+        raise HTTPException(status_code=422, detail="Yapıştırılan metin en fazla 20000 karakter olabilir")
+    if not raw.strip():
+        raise HTTPException(status_code=422, detail="Yapıştırılacak liste boş olamaz")
+    result = parse_rfq_paste(raw, max_rows=50)
+    if not result.get("items"):
+        raise HTTPException(status_code=422, detail="Listede ayrıştırılabilir ürün satırı bulunamadı")
+    return result
 
 @app.get("/api/rfqs")
 def list_rfqs(sme: Sme = Depends(get_current_sme), db: Session = Depends(get_db)):
@@ -2151,6 +2336,7 @@ async def import_suppliers(rfq_id: int, file: UploadFile = File(...),
     created = _create_magic_links_for_suppliers(db, rfq, sme, suppliers)
     db.commit()
     _send_invite_emails(rfq, sme, created)
+    record_product_event(db, "invite_sent", {"channel": "link", "supplier_count": len(created)})
     return {"ok": True, "total_rows": len(rows), "imported": imported, "updated": updated,
             "skipped": skipped, "errors": errors, "links": created,
             "email_enabled": bool(RESEND_API_KEY)}
@@ -2171,7 +2357,110 @@ def create_magic_links(rfq_id: int, data: MagicLinkRequest,
     created = _create_magic_links_for_suppliers(db, rfq, sme, suppliers)
     db.commit()
     _send_invite_emails(rfq, sme, created)
+    record_product_event(db, "invite_sent", {"channel": "link", "supplier_count": len(created)})
     return {"links": created, "email_enabled": bool(RESEND_API_KEY)}
+
+
+@app.get("/api/rfqs/{rfq_id}/invitations")
+def list_rfq_invitations(rfq_id: int, sme: Sme = Depends(get_current_sme),
+                         db: Session = Depends(get_db)):
+    """RFQ'ya bağlı tüm magic_link kayıtlarını davet/yanıt durumuyla listeler."""
+    rfq = db.query(Rfq).filter(Rfq.id == rfq_id, Rfq.sme_id == sme.id).first()
+    if not rfq:
+        raise HTTPException(status_code=404, detail="RFQ bulunamadı")
+    links = db.query(MagicLink).filter(MagicLink.rfq_id == rfq.id).order_by(
+        MagicLink.created_at.desc(), MagicLink.id.desc()).all()
+    quotes = {q.supplier_id: q for q in db.query(Quote).filter(Quote.rfq_id == rfq.id).all()}
+    award = db.query(Award).filter(Award.rfq_id == rfq.id).first()
+    item_qty = {i.id: i.quantity for i in db.query(RfqItem).filter(RfqItem.rfq_id == rfq.id).all()}
+    items = []
+    for link in links:
+        q = quotes.get(link.supplier_id)
+        rejected = False
+        quote_total = None
+        if q:
+            rejected = db.query(QuoteRejection).filter(QuoteRejection.quote_id == q.id).first() is not None
+            qis = db.query(QuoteItem).filter(QuoteItem.quote_id == q.id).all()
+            total = 0.0
+            for qi in qis:
+                if qi.rfq_item_id in item_qty:
+                    total += float(qi.unit_price) * float(item_qty[qi.rfq_item_id])
+            quote_total = round(total, 2)
+        expires = bool(link.expires_at and link.expires_at < utcnow())
+        if q and award and award.quote_id == q.id:
+            status = "won"
+        elif q and award and award.quote_id != q.id:
+            status = "lost"
+        elif q and rejected:
+            status = "rejected"
+        elif q:
+            status = "quoted"
+        elif expires:
+            status = "expired"
+        else:
+            status = "pending"
+        items.append({
+            "link_id": link.id,
+            "token": link.token,
+            "url": f"/teklif/{link.token}",
+            "supplier_id": link.supplier_id,
+            "supplier_name": link.supplier.name if link.supplier else "Tedarikçi",
+            "supplier_phone": (link.supplier.phone or "") if link.supplier else "",
+            "supplier_email": (link.supplier.email or "") if link.supplier else "",
+            "used": bool(link.used),
+            "status": status,
+            "expired": expires,
+            "created_at": _iso_z(link.created_at),
+            "expires_at": _iso_z(link.expires_at),
+            "last_reminded_at": _iso_z(link.last_reminded_at),
+            "reminder_count": int(link.reminder_count or 0),
+            "quote_id": q.id if q else None,
+            "quote_total": quote_total,
+            "payment_terms_days": q.payment_terms_days if q else None,
+            "can_remind": bool(not q and not expires and rfq.status == "open"),
+            "can_manual": bool(q is None),
+        })
+    return {"rfq_id": rfq.id, "rfq_status": rfq.status, "invitations": items}
+
+
+@app.post("/api/rfqs/{rfq_id}/magic-links/{link_id}/remind")
+def remind_magic_link(rfq_id: int, link_id: int,
+                      sme: Sme = Depends(get_current_sme), db: Session = Depends(get_db)):
+    """Teklif vermemiş tedarikçi için WhatsApp hatırlatma metnini hazırlar."""
+    rfq = db.query(Rfq).filter(Rfq.id == rfq_id, Rfq.sme_id == sme.id).first()
+    if not rfq:
+        raise HTTPException(status_code=404, detail="RFQ bulunamadı")
+    link = db.query(MagicLink).filter(MagicLink.id == link_id,
+                                       MagicLink.rfq_id == rfq.id).first()
+    if not link:
+        raise HTTPException(status_code=404, detail="Davet bulunamadı")
+    if rfq.status != "open":
+        raise HTTPException(status_code=409, detail="Kapanmış talep için hatırlatma gönderilemez")
+    existing = db.query(Quote).filter(Quote.rfq_id == rfq.id,
+                                       Quote.supplier_id == link.supplier_id).first()
+    if existing:
+        raise HTTPException(status_code=409, detail="Tedarikçi bu talebe zaten teklif verdi")
+    link.last_reminded_at = utcnow()
+    link.reminder_count = int(link.reminder_count or 0) + 1
+    db.commit()
+    record_product_event(db, "invite_sent", {"channel": "remind", "supplier_count": 1})
+    supplier_name = link.supplier.name if link.supplier else "Tedarikçi"
+    link_url = f"{APP_BASE_URL}/teklif/{link.token}"
+    message_text = (f"Merhaba {supplier_name}, {sme.company_name} olarak "
+                    f"'{rfq.title}' talebimiz için teklifinizi bekliyoruz. "
+                    f"Üyelik gerekmeden 1 dakikada fiyat girebilirsiniz: {link_url}")
+    phone = _v023_whatsapp_phone(link.supplier.phone if link.supplier else "")
+    wa_url = None
+    if phone:
+        wa_url = "https://wa.me/" + phone + "?text=" + urllib.parse.quote(message_text)
+    last_iso = _iso_z(link.last_reminded_at)
+    return {
+        "link_id": link.id,
+        "reminder_count": link.reminder_count,
+        "last_reminded_at": last_iso,
+        "whatsapp_share_url": wa_url,
+        "message_text": message_text,
+    }
 
 
 @app.get("/api/rfqs/{rfq_id}/quotes")
@@ -2191,6 +2480,10 @@ def list_quotes(rfq_id: int, sme: Sme = Depends(get_current_sme), db: Session = 
                                  "email": q.supplier.email or "", "phone": q.supplier.phone or ""},
                     "delivery_days": q.delivery_days, "payment_terms_days": q.payment_terms_days,
                     "shipping_included": q.shipping_included, "notes": q.notes,
+                    "entered_by_sme": bool(q.entered_by_sme),
+                    "entry_channel": q.entry_channel or "magic_link",
+                    "entry_note": q.entry_note or "",
+                    "entry_label": _manual_entry_label(q),
                     "valid_until": q.valid_until.isoformat() if q.valid_until else None,
                     "expired": bool(q.valid_until and q.valid_until < utcnow()),
                     "total": round(total, 2),
@@ -2283,6 +2576,20 @@ def award_rfq(rfq_id: int, data: AwardRequest, sme: Sme = Depends(get_current_sm
         add_notification(db, "supplier", email, title, body, "/tedarikci")
         notices.append((email, title, body))
     db.commit()
+    try:
+        evals = _v023_evaluate_rfq_quotes(db, rfq, Decimal("4.00"))
+        comparable_count = sum(1 for e in evals if e["eligible"])
+    except Exception:
+        comparable_count = 0
+    used_cash_view = False
+    if rfq.created_at:
+        used_cash_view = db.query(ProductEvent).filter(
+            ProductEvent.event_name == "cash_view_opened",
+            ProductEvent.created_at >= rfq.created_at).first() is not None
+    record_product_event(db, "awarded", {
+        "comparable_count": comparable_count,
+        "used_cash_view": bool(used_cash_view),
+    })
     for email, title, body in notices:
         send_notification_email(email, title, body, "/tedarikci")
     return {"ok": True, "awarded_supplier": q.supplier.name, "quote_id": q.id}
@@ -2332,39 +2639,68 @@ def public_magic(token: str, db: Session = Depends(get_db)):
     link = db.query(MagicLink).filter(MagicLink.token == token).first()
     if not link:
         raise HTTPException(status_code=404, detail="Geçersiz link")
-    if link.expires_at < utcnow():
-        raise HTTPException(status_code=410, detail="Link süresi dolmuş")
     if link.supplier is not None and link.supplier.is_active is False:
         raise HTTPException(status_code=403, detail="Bu tedarikçi hesabı geçici olarak pasife alındı.")
     rfq = db.query(Rfq).filter(Rfq.id == link.rfq_id).first()
     items = db.query(RfqItem).filter(RfqItem.rfq_id == rfq.id).all()
     existing = db.query(Quote).filter(Quote.rfq_id == rfq.id,
                                        Quote.supplier_id == link.supplier_id).first()
+    link_expired = bool(link.expires_at and link.expires_at < utcnow())
+    # Teklif göndermiş tedarikçi, link süresi dolmuş olsa bile durum kartını
+    # görebilir. Hiç teklif yoksa süresi dolmuş link eskisi gibi 410 döner.
+    if link_expired and not existing:
+        raise HTTPException(status_code=410, detail="Link süresi dolmuş")
     existing_payload = None
     rejection = None
+    existing_total = None
     if existing:
         qitems = db.query(QuoteItem).filter(QuoteItem.quote_id == existing.id).all()
         rejection = db.query(QuoteRejection).filter(QuoteRejection.quote_id == existing.id).first()
+        items_by_id = {i.id: i for i in items}
+        total = 0.0
+        for qi in qitems:
+            if qi.rfq_item_id in items_by_id:
+                total += float(qi.unit_price) * float(items_by_id[qi.rfq_item_id].quantity)
+        existing_total = round(total, 2)
         existing_payload = {
             "delivery_days": existing.delivery_days,
             "payment_terms_days": existing.payment_terms_days,
             "shipping_included": existing.shipping_included,
             "notes": existing.notes or "",
-            "valid_until": existing.valid_until.isoformat() if existing.valid_until else None,
+            "created_at": _iso_z(existing.created_at),
+            "total": existing_total,
+            "valid_until": _iso_z(existing.valid_until),
             "items": [{"rfq_item_id": qi.rfq_item_id, "unit_price": qi.unit_price} for qi in qitems],
         }
-    can_edit = rfq.status == "open" and (rfq.deadline is None or rfq.deadline > utcnow())
+    can_edit = (rfq.status == "open" and not link_expired
+                and (rfq.deadline is None or rfq.deadline > utcnow()))
+    award = db.query(Award).filter(Award.rfq_id == rfq.id).first()
+    if award:
+        public_status = ("awarded_winner" if existing and award.quote_id == existing.id
+                         else "closed_other")
+    elif existing:
+        if rejection and not can_edit:
+            public_status = "closed_other"
+        elif rejection:
+            public_status = "rejected_open"
+        else:
+            public_status = "submitted_pending"
+    elif not can_edit:
+        public_status = "closed_other"
+    else:
+        public_status = "open"
     return {"buyer_name": (rfq.sme.company_name if rfq.sme else ""),
             "rfq": {"id": rfq.id, "title": rfq.title, "description": rfq.description,
                     "category": rfq.category,
                     "category_label": CATEGORY_LABELS.get(rfq.category, rfq.category),
-                    "deadline": rfq.deadline.isoformat() if rfq.deadline else None,
+                    "deadline": _iso_z(rfq.deadline),
                     "items": [{"id": i.id, "product_name": i.product_name,
                                "quantity": i.quantity, "unit": i.unit} for i in items]},
             "supplier": {"id": link.supplier.id, "name": link.supplier.name},
             "used": link.used, "can_edit": can_edit, "existing_quote": existing_payload,
             "rejected": bool(rejection),
-            "rejection_reason": (rejection.reason or "") if rejection else ""}
+            "rejection_reason": (rejection.reason or "") if rejection else "",
+            "public_status": public_status}
 
 @app.post("/api/public/magic/{token}/quote")
 def submit_quote(token: str, data: QuoteInput, db: Session = Depends(get_db)):
@@ -2401,6 +2737,9 @@ def submit_quote(token: str, data: QuoteInput, db: Session = Depends(get_db)):
         existing.shipping_included = data.shipping_included
         existing.notes = data.notes
         existing.valid_until = valid_until
+        existing.entered_by_sme = False
+        existing.entry_channel = "magic_link"
+        existing.entry_note = None
         db.query(QuoteItem).filter(QuoteItem.quote_id == existing.id).delete()
         for it in validated:
             db.add(QuoteItem(quote_id=existing.id, rfq_item_id=it.rfq_item_id, unit_price=it.unit_price))
@@ -2421,10 +2760,11 @@ def submit_quote(token: str, data: QuoteInput, db: Session = Depends(get_db)):
         db.commit()
         send_notification_email(rfq.sme.email, title, body, target_link)
         return {"ok": True, "quote_id": existing.id, "updated": True}
+    first_quote = db.query(Quote).filter(Quote.rfq_id == link.rfq_id).count() == 0
     q = Quote(rfq_id=link.rfq_id, supplier_id=link.supplier_id,
               delivery_days=data.delivery_days, payment_terms_days=data.payment_terms_days,
               shipping_included=data.shipping_included, notes=data.notes,
-              valid_until=valid_until)
+              valid_until=valid_until, entered_by_sme=False, entry_channel="magic_link")
     db.add(q); db.flush()
     for it in validated:
         db.add(QuoteItem(quote_id=q.id, rfq_item_id=it.rfq_item_id, unit_price=it.unit_price))
@@ -2439,7 +2779,130 @@ def submit_quote(token: str, data: QuoteInput, db: Session = Depends(get_db)):
     add_notification(db, "sme", rfq.sme_id, title, body, target_link)
     db.commit()
     send_notification_email(rfq.sme.email, title, body, target_link)
+    if first_quote:
+        age_minutes = 0
+        if rfq.created_at:
+            age_minutes = max(0, int((utcnow() - rfq.created_at).total_seconds() / 60))
+        record_product_event(db, "quote_first", {
+            "rfq_age_minutes": age_minutes,
+            "entry_channel": "magic_link",
+        })
     return {"ok": True, "quote_id": q.id, "updated": False}
+
+
+@app.post("/api/rfqs/{rfq_id}/quotes/manual")
+def create_manual_quote(rfq_id: int, data: ManualQuoteIn,
+                        sme: Sme = Depends(get_current_sme),
+                        db: Session = Depends(get_db)):
+    """KOBİ'nin telefon/WhatsApp/e-posta/PDF'ten aldığı teklifi sisteme girmesi."""
+    rfq = db.query(Rfq).filter(Rfq.id == rfq_id, Rfq.sme_id == sme.id).first()
+    if not rfq:
+        raise HTTPException(status_code=404, detail="RFQ bulunamadı")
+    channel = (data.entry_channel or "").strip()
+    if channel not in MANUAL_ENTRY_CHANNELS:
+        raise HTTPException(status_code=422, detail="Geçersiz teklif giriş kanalı")
+    entry_note = (data.entry_note or "").strip()
+    if len(entry_note) > 300:
+        raise HTTPException(status_code=422, detail="Açıklama en fazla 300 karakter olabilir")
+    terms = data.payment_term_days if data.payment_term_days is not None else data.payment_terms_days
+    if terms is None:
+        raise HTTPException(status_code=422, detail="Ödeme vadesi (gün) zorunludur")
+    if isinstance(terms, bool) or not isinstance(terms, int) or terms < 0 or terms > 365:
+        raise HTTPException(status_code=422, detail="Ödeme vadesi 0-365 gün arasında olmalıdır")
+    if isinstance(data.delivery_days, bool) or data.delivery_days < 0 or data.delivery_days > 365:
+        raise HTTPException(status_code=422, detail="Teslim süresi 0-365 gün arasında olmalıdır")
+    try:
+        shipping_cost = to_decimal(data.shipping_cost if data.shipping_cost is not None else "0.00")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Geçersiz nakliye tutarı")
+    if shipping_cost < 0 or shipping_cost > MAX_AMOUNT:
+        raise HTTPException(status_code=422, detail="Nakliye tutarı geçerli aralık dışında")
+    valid_until = as_naive_utc(data.valid_until)
+    if valid_until and valid_until <= utcnow():
+        raise HTTPException(status_code=422, detail="Teklifin geçerlilik tarihi gelecekte olmalıdır")
+
+    supplier = None
+    if data.supplier_id is not None:
+        supplier = db.query(Supplier).filter(Supplier.id == data.supplier_id).first()
+        if (not supplier or supplier.is_active is False
+                or supplier.sme_id not in (sme.id, None)):
+            raise HTTPException(status_code=404, detail="Tedarikçi bulunamadı")
+    else:
+        name = " ".join((data.supplier_name or "").split())
+        if len(name) < 2 or len(name) > 120:
+            raise HTTPException(status_code=422, detail="Tedarikçi adı 2-120 karakter olmalıdır")
+        supplier = db.query(Supplier).filter(
+            Supplier.sme_id == sme.id,
+            func.lower(Supplier.name) == name.lower()).first()
+        if not supplier:
+            phone = " ".join((data.supplier_phone or "").split())[:50] or None
+            supplier = Supplier(sme_id=sme.id, name=name, phone=phone,
+                                categories=rfq.category)
+            db.add(supplier)
+            db.flush()
+    if not data.items:
+        raise HTTPException(status_code=422, detail="En az bir fiyat satırı girin")
+    existing = db.query(Quote).filter(Quote.rfq_id == rfq.id,
+                                       Quote.supplier_id == supplier.id).first()
+    if existing:
+        raise HTTPException(status_code=409,
+                            detail="Bu tedarikçi için teklif zaten var. Mevcut teklifi güncelleyin.")
+    rfq_items = {i.id: i for i in db.query(RfqItem).filter(RfqItem.rfq_id == rfq.id).all()}
+    seen_ids = set()
+    validated = []
+    total = Decimal("0")
+    for it in data.items:
+        if it.rfq_item_id in seen_ids:
+            raise HTTPException(status_code=422, detail="Aynı ürün satırı birden fazla girildi")
+        seen_ids.add(it.rfq_item_id)
+        item = rfq_items.get(it.rfq_item_id)
+        if not item:
+            raise HTTPException(status_code=422, detail="Geçersiz ürün satırı")
+        try:
+            price = to_decimal(it.unit_price)
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Geçersiz birim fiyat")
+        if price <= 0 or price > MAX_AMOUNT:
+            raise HTTPException(status_code=422, detail="Birim fiyat sıfırdan büyük olmalıdır")
+        price = price.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        total += price * to_decimal(item.quantity)
+        validated.append((it.rfq_item_id, price))
+    if total > MAX_AMOUNT:
+        raise HTTPException(status_code=422, detail="Teklif toplamı geçerli aralık dışında")
+
+    had_quotes = db.query(Quote).filter(Quote.rfq_id == rfq.id).count()
+    q = Quote(rfq_id=rfq.id, supplier_id=supplier.id,
+              delivery_days=int(data.delivery_days),
+              payment_terms_days=int(terms),
+              shipping_included=bool(data.shipping_included),
+              notes=(entry_note or None), valid_until=valid_until,
+              entered_by_sme=True, entry_channel=channel,
+              entry_note=entry_note or None)
+    db.add(q)
+    db.flush()
+    for rfq_item_id, price in validated:
+        db.add(QuoteItem(quote_id=q.id, rfq_item_id=rfq_item_id,
+                         unit_price=float(price)))
+    db.commit()
+    db.refresh(q)
+    if had_quotes == 0:
+        age_minutes = 0
+        if rfq.created_at:
+            age_minutes = max(0, int((utcnow() - rfq.created_at).total_seconds() / 60))
+        record_product_event(db, "quote_first", {
+            "rfq_age_minutes": age_minutes,
+            "entry_channel": channel,
+        })
+    return {
+        "ok": True,
+        "quote_id": q.id,
+        "supplier_id": supplier.id,
+        "supplier_name": supplier.name,
+        "entered_by_sme": True,
+        "entry_channel": channel,
+        "entry_label": _manual_entry_label(q),
+        "total": f"{(total.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)):.2f}",
+    }
 
 # ---------- SUPPLIER PORTAL AUTH & PANEL ----------
 @app.post("/api/supplier/register")
@@ -3226,11 +3689,10 @@ a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visib
 <body class="landing">
 <header class="topbar">
   <a class="brand" href="/"><img class="brand-mark" src="/icon-192.png" alt="" style="object-fit:cover;background:transparent;box-shadow:none;display:block;"/><span>TeklifMotoru</span></a>
-  <div class="userbar">
-    <a href="/hesapla">Ücretsiz Vade Hesaplayıcı</a>
+  <nav class="tm-public-nav" aria-label="Üst menü">
+    <a href="/hesapla">Vade Hesaplayıcı</a>
     <a href="/kobi">KOBİ Girişi</a>
-    <a href="/tedarikci">Tedarikçi Girişi</a>
-  </div>
+  </nav>
 </header>
 
 <main class="landing-main">
@@ -3242,6 +3704,30 @@ a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visib
       <a class="cta primary" href="/kobi">KOBİ Paneline Gir →</a>
       <a class="cta secondary" href="/hesapla">Ücretsiz Vade Hesaplayıcı</a>
       <a class="cta secondary" href="/tedarikci">Tedarikçi Girişi / Kayıt</a>
+    </div>
+  </section>
+
+  <section class="tm-hero-preview" aria-label="Gerçek ürün önizlemesi">
+    <div class="tm-preview-copy">
+      <span class="tm-preview-kicker">Gerçek ürün deneyimi</span>
+      <h2>Vade farkı da hesaba katılmış gerçek karşılaştırma</h2>
+      <p>100.000 TL peşin teklif ile 106.000 TL / 60 gün vadeli teklifi yalnızca fiyatına göre değil, aylık %4 finansman maliyetiyle bugünkü nakit karşılığına göre karşılaştırın.</p>
+      <div class="tm-preview-actions">
+        <a class="cta primary" href="/hesapla">Ücretsiz Vade Hesaplayıcı</a>
+        <a class="cta secondary" href="/kobi">KOBİ Girişi / Başla</a>
+      </div>
+    </div>
+    <div class="tm-preview-card">
+      <div class="tm-preview-badges"><span>Kapalı Zarf</span><span>WhatsApp Linki</span></div>
+      <div class="tm-preview-rows">
+        <div><span>Teklif A — Peşin</span><strong>100.000,00 TL</strong></div>
+        <div><span>Teklif B — 106.000 TL / 60 gün</span><strong>106.000,00 TL</strong></div>
+      </div>
+      <div class="tm-preview-result">
+        <small>Bugünkü nakit maliyeti</small>
+        <strong>98.002,96 TL</strong>
+        <span>En avantajlı · 1.997,04 TL avantaj</span>
+      </div>
     </div>
   </section>
 
@@ -3308,11 +3794,7 @@ a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visib
     <p>Chrome veya Safari'de sayfayı aç, menüden <strong>“Uygulamayı yükle”</strong> ya da <strong>“Ana ekrana ekle”</strong> seçeneğini kullan. TeklifMotoru tam ekran açılır, her an elinin altında olur.</p>
   </section>
 
-  <footer class="landing-footer">
-    <span>© 2026 TeklifMotoru</span>
-    <span>KOBİ'ler için akıllı teklif yönetimi.</span>
-    <span><a href="/kvkk">KVKK</a> · <a href="/gizlilik">Gizlilik</a> · <a href="/kullanim-sartlari">Kullanım Şartları</a></span>
-  </footer>
+  <footer class="tm-shared-footer"><span>&copy; 2026 TeklifMotoru</span><span><a href="/hesapla">Vade Hesaplayıcı</a> &middot; <a href="/kobi">KOBİ Girişi</a> &middot; <a href="/tedarikci">Tedarikçi Girişi</a></span><span><a href="/kvkk">KVKK</a> &middot; <a href="/gizlilik">Gizlilik</a> &middot; <a href="/kullanim-sartlari">Kullanım Şartları</a></span></footer>
 </main>
 
 <script>
@@ -3563,7 +4045,7 @@ button.detail-back:hover { background: #f1f5f9; box-shadow: none; transform: non
 </header>
 <main>
 <section id="auth-view" class="card">
-<h2>KOBİ Girişi</h2><p class="muted" style="text-align:center;margin-top:-8px;">Teklif taleplerinizi yönetin, tedarikçilerden teklif toplayın.</p>
+<h1>KOBİ Girişi</h1><p class="muted" style="text-align:center;margin-top:-8px;">Teklif taleplerinizi yönetin, tedarikçilerden teklif toplayın.</p>
 <div class="tabs">
 <button class="tab active" data-tab="login">Giriş</button>
 <button class="tab" data-tab="register">Kayıt Ol</button>
@@ -3578,7 +4060,7 @@ button.detail-back:hover { background: #f1f5f9; box-shadow: none; transform: non
 <label id="company-row">Şirket Adı <input type="text" id="company_name"/></label>
 <button type="submit">Devam Et</button>
 </form>
-<button type="button" id="show-forgot" style="background:#e2e8f0;color:#334155;box-shadow:none;width:100%;margin:8px 0 0;">Şifremi unuttum</button>
+<button type="button" id="show-forgot" class="btn-link">Şifremi unuttum</button>
 <form id="forgot-form" hidden>
 <label>E-posta <input type="email" id="forgot_email" required/></label>
 <p class="muted" style="margin-top:-4px;">Kayıtlı e-posta adresinize 30 dakika geçerli bir sıfırlama bağlantısı gönderilir.</p>
@@ -3626,7 +4108,7 @@ button.detail-back:hover { background: #f1f5f9; box-shadow: none; transform: non
 <div id="notif-list"></div>
 </div>
 <div id="rfqs-view">
-<div class="card">
+<div class="card" id="rfq-new-card" hidden>
 <h2>Yeni Talep (RFQ)</h2>
 <form id="rfq-form">
 <label>Hızlı şablon <select id="rfq_template">
@@ -3695,7 +4177,7 @@ button.detail-back:hover { background: #f1f5f9; box-shadow: none; transform: non
 </div>
 </div>
 </section>
-<footer style="text-align:center;color:#64748b;font-size:12px;margin-top:24px;padding:12px;"><a href="/kvkk">KVKK</a> · <a href="/gizlilik">Gizlilik</a> · <a href="/kullanim-sartlari">Kullanım Şartları</a></footer>
+<footer class="tm-shared-footer"><span>&copy; 2026 TeklifMotoru</span><span><a href="/hesapla">Vade Hesaplayıcı</a> &middot; <a href="/kobi">KOBİ Girişi</a> &middot; <a href="/tedarikci">Tedarikçi Girişi</a></span><span><a href="/kvkk">KVKK</a> &middot; <a href="/gizlilik">Gizlilik</a> &middot; <a href="/kullanim-sartlari">Kullanım Şartları</a></span></footer>
 </main>
 <script src="/ui.js"></script>
 <script src="/app.js" defer></script>
@@ -3728,7 +4210,7 @@ TMUI.renderPasswordRules(document.getElementById("kobi-pw-rules"),"");
 async function logout(){try{if(token)await api("/auth/logout",{method:"POST"});}catch(e){}token=null;localStorage.clear();document.getElementById("auth-view").hidden=false;document.getElementById("app-view").hidden=true;document.getElementById("userbar").innerHTML="";const em=document.getElementById("email");if(em)em.value="";const pw=document.getElementById("password");if(pw)pw.value="";const af=document.getElementById("auth-form");if(af)af.hidden=false;const ff=document.getElementById("forgot-form");if(ff)ff.hidden=true;const sf=document.getElementById("show-forgot");if(sf)sf.hidden=false;const tabs=document.querySelector("#auth-view .tabs");if(tabs)tabs.hidden=false;}
 function showApp(){document.getElementById("auth-view").hidden=true;document.getElementById("app-view").hidden=false;const sme=JSON.parse(localStorage.getItem("sme")||"{}");document.getElementById("userbar").innerHTML=`<span class="chip">KOBİ Paneli</span><span class="company">${escHtml(sme.company_name||"")}</span><button class="notif-bell" aria-label="Bildirimler" onclick="toggleNotifications()">🔔 <span id="notif-count"></span></button><button onclick="logout()">Çıkış</button>`;loadRfqs();loadSuppliers();loadNotifications();const accEmail=document.getElementById("account-email");if(accEmail)accEmail.textContent=sme.email||"";TMUI.initPush({api:api,buttonId:"sme-push-btn",statusId:"sme-push-status",subscribeUrl:"/notifications/push/subscribe",unsubscribeUrl:"/notifications/push/unsubscribe"});if(location.hash&&location.hash.startsWith("#rfq-"))setTimeout(()=>openKobiDeepLink("/kobi"+location.hash).catch(()=>{}),200)}
 document.querySelectorAll(".tab[data-view]").forEach(btn=>{btn.onclick=()=>{document.querySelectorAll(".tab[data-view]").forEach(b=>b.classList.remove("active"));btn.classList.add("active");const v=btn.dataset.view;document.getElementById("rfqs-view").hidden=v!=="rfqs";document.getElementById("suppliers-view").hidden=v!=="suppliers";document.getElementById("directory-view").hidden=v!=="directory";if(v==="directory")loadDirectory()}});
-function addItemRow(){const wrap=document.getElementById("items");const row=h("div",{class:"item-row"},h("input",{placeholder:"Ürün adı",class:"i-name"}),h("input",{type:"number",placeholder:"Miktar",class:"i-qty",step:"0.01"}),h("input",{placeholder:"Birim",class:"i-unit",value:"adet"}),h("button",{type:"button",onclick:()=>row.remove()},"×"));wrap.appendChild(row)}
+function addItemRow(){const wrap=document.getElementById("items");const row=h("div",{class:"item-row"},h("input",{placeholder:"Ürün adı",class:"i-name"}),h("input",{type:"number",placeholder:"Miktar",class:"i-qty",step:"0.01"}),h("input",{placeholder:"Birim",class:"i-unit",value:"adet"}),h("button",{type:"button",class:"tm-del",onclick:()=>row.remove()},"×"));wrap.appendChild(row)}
 document.getElementById("add-item").onclick=addItemRow;addItemRow();
 document.getElementById("rfq_category").innerHTML = CATEGORIES.map(c => `<option value="${c.key}">${c.label}</option>`).join("");
 document.getElementById("sup_categories").innerHTML = CATEGORIES.map(c => `<label class="checkbox" style="margin:0;"><input type="checkbox" class="sup-cat" value="${c.key}"/> ${c.label}</label>`).join("");
@@ -3961,7 +4443,7 @@ async function openRfq(id) {
     detail.appendChild(panel);
   });
 
-  const duplicateBtn = h("button", { type: "button", style: "background:#0f766e;box-shadow:none;" }, "Bu Talebi Tekrarla");
+  const duplicateBtn = h("button", { type: "button", class: "tm-btn tm-btn-outline" }, "Bu Talebi Tekrarla");
   duplicateBtn.addEventListener("click", async () => {
     if (!(await uiConfirm("Bu talebin ürünleri ve ağırlıklarıyla yeni bir açık talep oluşturulsun mu?", {title: "Talebi kopyala", confirmText: "Kopyala"}))) return;
     try {
@@ -3970,9 +4452,9 @@ async function openRfq(id) {
       await openRfq(copy.id);
     } catch (err) { alert(err.message); }
   });
-  const reportBtn = h("button", { type: "button", style: "background:var(--tm-primary);box-shadow:none;" }, "📄 PDF / Yazdır");
+  const reportBtn = h("button", { type: "button", class: "tm-btn tm-btn-outline" }, "PDF / Yazdır");
   reportBtn.addEventListener("click", () => openComparisonReport(id));
-  const csvBtn = h("button", { type: "button", style: "background:#0f766e;box-shadow:none;" }, "⬇️ Excel (CSV)");
+  const csvBtn = h("button", { type: "button", class: "tm-btn tm-btn-outline" }, "Excel (CSV)");
   csvBtn.addEventListener("click", async () => {
     try { await exportRfqCsv(id); }
     catch (err) { alert(err.message); }
@@ -3982,7 +4464,7 @@ async function openRfq(id) {
   reportPanel.appendChild(reportBtn);
   reportPanel.appendChild(csvBtn);
   if (currentRfq.award) {
-    const orderBtn = h("button", { type: "button", style: "background:#1d4ed8;box-shadow:none;" }, "🧾 Sipariş Formu / PDF");
+    const orderBtn = h("button", { type: "button", class: "tm-btn tm-btn-outline" }, "Sipariş Formu / PDF");
     orderBtn.addEventListener("click", () => openOrderForm(id));
     reportPanel.appendChild(orderBtn);
   }
@@ -3996,8 +4478,8 @@ async function openRfq(id) {
   const importTools = h("div", { style: "border:1px solid #cbd5e1;padding:12px;border-radius:10px;margin:10px 0;background:#f8fafc;" });
   importTools.appendChild(h("div", { style: "font-weight:700;margin-bottom:6px;" }, "Toplu Tedarikçi Yükle"));
   importTools.appendChild(h("p", { class: "muted", style: "margin:0 0 8px;" }, "Excel (.xlsx) veya CSV dosyasıyla birden fazla tedarikçiyi aynı anda ekleyip bu talebe davet edin. Yüklenen firmalar bu talebin kategorisine de eklenir."));
-  const importBtn = h("button", { type: "button", style: "background:#0f766e;box-shadow:none;" }, "📥 Excel/CSV Yükle");
-  const templateBtn = h("button", { type: "button", style: "background:#e2e8f0;color:#0f172a;box-shadow:none;" }, "📄 Şablon İndir");
+  const importBtn = h("button", { type: "button", class: "tm-btn tm-btn-outline" }, "Excel/CSV Yükle");
+  const templateBtn = h("button", { type: "button", class: "tm-btn tm-btn-outline" }, "Şablon İndir");
   const fileInput = h("input", { type: "file", accept: ".csv,.xlsx", style: "display:none;" });
   importTools.appendChild(importBtn);
   importTools.appendChild(templateBtn);
@@ -4144,7 +4626,7 @@ async function openRfq(id) {
   } else {
     const cardsWrap = h("div", {});
     const compareDetails = h("details", { style: "margin-bottom:12px;border:1px solid #e2e8f0;border-radius:10px;padding:10px 12px;background:#fff;" });
-    compareDetails.appendChild(h("summary", { style: "cursor:pointer;font-weight:700;" }, "📊 Karşılaştırma tablosu"));
+    compareDetails.appendChild(h("summary", { style: "cursor:pointer;font-weight:700;" }, "Karşılaştırma tablosu"));
     const compareWrap = h("div", { class: "table-wrap" });
     const compareTable = h("table", {});
     const ctHead = h("thead", {});
@@ -4542,9 +5024,11 @@ async function loadRfqConversations(rfqId, listEl, threadEl) {
   listEl.innerHTML = "";
   try {
     const allConvs = await api(`/rfqs/${rfqId}/conversations`);
-    const convs = messageUnreadOnly ? allConvs.filter(c => c.unread > 0) : allConvs;
+    const convs = messageUnreadOnly
+      ? allConvs.filter(c => c.unread > 0)
+      : allConvs.filter(c => (c.last_message || c.unread > 0));
     if (!convs.length) {
-      listEl.appendChild(h("p", { class: "muted" }, allConvs.length ? "Okunmamış sohbet yok." : "Henüz davet edilmiş tedarikçi yok. Link ürettiğinizde burada sohbet başlatabilirsiniz."));
+      listEl.appendChild(h("p", { class: "muted" }, messageUnreadOnly ? "Okunmamış sohbet yok." : (allConvs.length ? "Henüz soru-cevap mesajı yok. Tedarikçiler sekmesinden davet gönderdiğiniz tedarikçilere buradan mesaj yazabilirsiniz." : "Henüz tedarikçi yok. Tedarikçiler sekmesinden davet gönderdiğinizde burada sohbet başlatabilirsiniz.")));
       return;
     }
     convs.forEach(c => {
@@ -5424,6 +5908,7 @@ main { max-width: 760px; }
 <main>
 <div class="card" id="loading">Yükleniyor…</div>
 <div class="card" id="error" hidden></div>
+<div id="status-card" class="tm-status-card" hidden></div>
 <div class="card" id="form-view" hidden>
 <div id="tm-trust-band" class="tm-trust-band" hidden></div>
 <h2 id="title"></h2>
@@ -5471,20 +5956,56 @@ main { max-width: 760px; }
 <script>
 const token=location.pathname.split("/").pop();
 async function api(path,opts={}){const res=await fetch("/api"+path,{...opts,headers:{"Content-Type":"application/json",...(opts.headers||{})}});const text=await res.text();let data;try{data=JSON.parse(text)}catch{data={detail:text}}if(!res.ok)throw new Error(Array.isArray(data.detail)?data.detail.map(x=>x.msg||JSON.stringify(x)).join("; "):(data.detail||"İstek başarısız"));return data}
+function tmStatusCard(info, existing){
+  const card=document.getElementById("status-card"); if(!card) return false;
+  const status=info.public_status||"open";
+  if(status==="open" || status==="rejected_open"){ card.hidden=true; return false; }
+  card.hidden=false; card.innerHTML="";
+  card.className="tm-status-card "+(status==="awarded_winner"?"winner":(status==="submitted_pending"?"pending":"closed"));
+  const icon=document.createElement("div"); icon.className="tm-status-icon"; icon.textContent=status==="awarded_winner"?"✓":"i";
+  card.appendChild(icon);
+  const h2=document.createElement("h2");
+  const p=document.createElement("p");
+  if(status==="awarded_winner"){
+    h2.textContent="Tebrikler, Teklifiniz Seçildi";
+    p.textContent=(info.buyer_name||"Alıcı firma")+" sizinle iletişime geçerek sonraki adımları paylaşacaktır.";
+  } else if(status==="submitted_pending"){
+    h2.textContent="Teklifiniz İletildi";
+    p.textContent="Teklifiniz alıcı firmaya iletildi. Sonucu bu bağlantıdan takip edebilirsiniz.";
+  } else {
+    h2.textContent="Bu Talep Sonuçlandı";
+    p.textContent="İlginiz ve teklifiniz için teşekkür ederiz.";
+  }
+  card.appendChild(h2); card.appendChild(p);
+  if(existing && (status==="submitted_pending" || status==="awarded_winner")){
+    const meta=document.createElement("div"); meta.className="tm-status-meta";
+    function addRow(label,value){
+      const row=document.createElement("div"); row.className="tm-status-row";
+      const a=document.createElement("span"); a.textContent=label;
+      const b=document.createElement("strong"); b.textContent=value;
+      row.appendChild(a); row.appendChild(b); meta.appendChild(row);
+    }
+    if(existing.total!=null) addRow("Toplam (KDV hariç)", Number(existing.total).toLocaleString("tr-TR",{minimumFractionDigits:2,maximumFractionDigits:2})+" TL");
+    if(existing.payment_terms_days!=null) addRow("Ödeme vadesi", existing.payment_terms_days+" gün");
+    if(existing.delivery_days!=null) addRow("Teslim süresi", existing.delivery_days+" gün");
+    if(existing.created_at){ const d=new Date(existing.created_at); if(!isNaN(d.getTime())) addRow("Gönderim tarihi", d.toLocaleString("tr-TR")); }
+    card.appendChild(meta);
+  }
+  if(status==="submitted_pending" && info.can_edit){
+    const actions=document.createElement("div"); actions.className="tm-status-actions";
+    const btn=document.createElement("button"); btn.type="button"; btn.textContent="Teklifi Güncelle";
+    btn.addEventListener("click",function(){ card.hidden=true; const f=document.getElementById("form-view"); if(f) f.hidden=false; });
+    actions.appendChild(btn); card.appendChild(actions);
+    const note=document.createElement("p"); note.className="tm-status-note"; note.textContent="Fiyat, vade veya teslim süresini değiştirmek isterseniz teklifinizi güncelleyebilirsiniz."; card.appendChild(note);
+  } else if(status==="awarded_winner"){
+    const note=document.createElement("p"); note.className="tm-status-note"; note.textContent="Gizlilik: Diğer tedarikçilerin teklifleri veya sonuçları size gösterilmez."; card.appendChild(note);
+  }
+  return true;
+}
 (async()=>{
   try{
     const info=await api(`/public/magic/${token}`);
     document.getElementById("loading").hidden=true;
-    if(!info.can_edit){
-      const err=document.getElementById("error");
-      err.hidden=false;
-      if(info.rejected){
-        err.innerHTML="<h2>Teklifiniz reddedildi</h2><p>Talep kapandığı veya süresi dolduğu için teklifiniz artık revize edilemiyor.</p>";
-      } else {
-        err.innerHTML="<h2>Bu teklif artık güncellenemiyor</h2><p>"+(info.used?"Talep kapandı veya süresi doldu.":"Bu link kullanılamıyor.")+"</p>";
-      }
-      return;
-    }
     const existing=info.existing_quote;
     document.getElementById("form-view").hidden=false;
     document.getElementById("title").textContent=info.rfq.title;
@@ -5559,6 +6080,12 @@ async function api(path,opts={}){const res=await fetch("/api"+path,{...opts,head
         if(h2) h2.textContent=res.updated?"✅ Teklifiniz güncellendi":"✅ Teklifiniz alındı";
       }catch(err){alert(err.message)}
     };
+    const hideForm=tmStatusCard(info, existing);
+    if(hideForm){
+      document.getElementById("form-view").hidden=true;
+      // Durum kartı gösteriliyorsa hata kutusunu gizli tut.
+      const errBox=document.getElementById("error"); if(errBox) errBox.hidden=true;
+    }
   }catch(err){
     document.getElementById("loading").hidden=true;
     const errEl=document.getElementById("error");
@@ -7671,7 +8198,7 @@ APP_JS = r"""(function () {
 
   var style = document.createElement("style");
   style.textContent = [
-    ".tm-install-wrap{position:fixed;right:18px;bottom:calc(18px + env(safe-area-inset-bottom));z-index:950;display:flex;align-items:stretch;}",
+    ".tm-install-wrap{position:fixed;left:8px;right:8px;top:calc(64px + env(safe-area-inset-top));z-index:1100;display:flex;align-items:stretch;border-radius:12px;overflow:hidden;box-shadow:0 10px 28px rgba(15,23,42,.22);}",
     ".tm-install-btn{border:0;border-radius:999px 0 0 999px;background:#0f172a;color:#fff;font:700 13.5px/1 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;padding:12px 14px 12px 16px;box-shadow:0 10px 28px rgba(15,23,42,.32);cursor:pointer;display:inline-flex;align-items:center;gap:8px;}",
     ".tm-install-btn:active{transform:scale(.98);}",
     ".tm-install-x{border:0;border-left:1px solid rgba(255,255,255,.18);border-radius:0 999px 999px 0;background:#0f172a;color:#cbd5e1;font:700 17px/1 Arial,sans-serif;padding:0 12px;cursor:pointer;box-shadow:0 10px 28px rgba(15,23,42,.32);}",
@@ -7682,7 +8209,8 @@ APP_JS = r"""(function () {
     ".tm-install-sheet p{margin:0 0 12px;color:#475569;font-size:14px;line-height:1.55;}",
     ".tm-install-sheet ol{margin:0 0 16px;padding-left:20px;color:#334155;font-size:14px;line-height:1.7;}",
     ".tm-install-sheet button{width:100%;border:0;border-radius:11px;background:#2563eb;color:#fff;font-weight:700;font-size:14px;padding:12px;cursor:pointer;}",
-    "@media (max-width:640px){.tm-install-wrap{right:12px;bottom:calc(16px + env(safe-area-inset-bottom));}.tm-install-btn{padding:11px 12px 11px 14px;font-size:13px;}.tm-install-x{padding:0 10px;}body:has(#app-view:not([hidden])) .tm-install-wrap,body:has(#panel-view:not([hidden])) .tm-install-wrap{bottom:calc(88px + env(safe-area-inset-bottom));}}"
+    "@media (max-width:1023px){.tm-install-btn{padding:11px 12px 11px 14px;font-size:13px;}.tm-install-x{padding:0 10px;}}",
+    "/* Yüzen PWA şeridi mobilde üstte; safe-area-inset-bottom alt gezinme çubuğunda kullanılmaya devam eder. */"
   ].join("");
   document.head.appendChild(style);
 
@@ -7719,6 +8247,10 @@ APP_JS = r"""(function () {
   }
   function mountButton() {
     if (shown || isStandalone()) return;
+    // Yalnızca giriş yapılmış KOBİ panelinde ve mobilde (<1024px) görünür.
+    // Public sayfalarda ve masaüstünde yüzen PWA çubuğu tamamen kapalıdır.
+    if (!(window.matchMedia && window.matchMedia("(max-width: 1023px)").matches)) return;
+    if (!(document.body && document.body.classList.contains("tm-v024") && document.body.classList.contains("tm-app-ready"))) return;
     try {
       var hiddenUntil = parseInt(localStorage.getItem("tm_install_hidden_until") || "0", 10);
       if (hiddenUntil > Date.now()) return;
@@ -7729,7 +8261,7 @@ APP_JS = r"""(function () {
     var btn = document.createElement("button");
     btn.type = "button";
     btn.className = "tm-install-btn";
-    btn.textContent = "📲 Uygulamayı Yükle";
+    btn.textContent = "Uygulamayı Yükle";
     btn.setAttribute("aria-label", "TeklifMotoru'nu uygulama olarak yükle");
     btn.addEventListener("click", async function () {
       if (deferredPrompt) {
@@ -7748,7 +8280,7 @@ APP_JS = r"""(function () {
     close.setAttribute("aria-label", "Uygulamayı yükle düğmesini 7 gün gizle");
     close.textContent = "×";
     close.addEventListener("click", function () {
-      try { localStorage.setItem("tm_install_hidden_until", String(Date.now() + 7 * 86400000)); } catch (e) {}
+      try { localStorage.setItem("tm_install_hidden_until", String(Date.now() + 14 * 86400000)); } catch (e) {}
       wrap.remove();
       shown = false;
     });
@@ -7762,15 +8294,26 @@ APP_JS = r"""(function () {
     deferredPrompt = e;
     mountButton();
   });
+  // Giriş sonrası (body'ye tm-app-ready eklenince) mobilde şeridi yeniden dene.
+  try {
+    var mo = new MutationObserver(function () { if (deferredPrompt) mountButton(); });
+    mo.observe(document.body, { attributes: true, attributeFilter: ["class"] });
+  } catch (e) {}
   window.addEventListener("appinstalled", function () {
     deferredPrompt = null;
     var b = document.querySelector(".tm-install-wrap");
     if (b) b.remove();
     shown = false;
   });
-  if (isIOS() && !isStandalone()) {
-    setTimeout(mountButton, 1200);
-  }
+  window.TMShowInstall = function () {
+    if (deferredPrompt) {
+      var ev = deferredPrompt; deferredPrompt = null;
+      ev.prompt();
+      try { ev.userChoice; } catch (e) {}
+    } else {
+      showHelp();
+    }
+  };
 })();"""
 
 OFFLINE_HTML = r"""<!DOCTYPE html>
@@ -7973,6 +8516,7 @@ input:focus{outline:2px solid #93c5fd;outline-offset:1px;border-color:var(--bran
 .rate-value{font-weight:800;color:var(--brand-dark)}
 input[type=range]{width:100%;accent-color:var(--brand);margin:8px 0 2px}
 .note{font-size:12px;color:var(--muted);margin:4px 0 0}
+.preset-note{font-size:12px;color:#475569;background:#f8fafc;border:1px solid var(--line);border-radius:9px;padding:8px 10px;margin:0 0 12px;line-height:1.45}
 .actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}
 button{cursor:pointer;border:none;border-radius:11px;padding:12px 16px;font-size:14px;font-weight:800;box-shadow:0 8px 20px rgba(15,23,42,.12);transition:transform .12s ease,opacity .12s ease}
 button:hover{transform:translateY(-1px)}
@@ -8000,7 +8544,7 @@ button:disabled{opacity:.6;cursor:not-allowed;transform:none}
 <body>
 <header class="topbar">
   <a class="brand" href="/"><span class="brand-mark">T</span><span>TeklifMotoru</span></a>
-  <div><a href="/kobi">KOBİ Paneli</a> &nbsp;·&nbsp; <a href="/">Ana Sayfa</a></div>
+  <nav class="tm-public-nav" aria-label="Üst menü"><a href="/hesapla">Vade Hesaplayıcı</a> <a href="/kobi">KOBİ Girişi</a></nav>
 </header>
 <main>
   <section class="hero">
@@ -8008,13 +8552,14 @@ button:disabled{opacity:.6;cursor:not-allowed;transform:none}
     <p>İki teklifi yalnızca fiyatına göre değil; vadesine, nakliyesine ve gecikmenin aylık maliyetine göre karşılaştırın. Hesap açmanız gerekmez.</p>
   </section>
   <section class="card" aria-label="Teklif karşılaştırma formu">
+    <p class="preset-note" id="preset-note">Örnek senaryo yüklü — kendi rakamlarınızı yazabilirsiniz.</p>
     <form id="calc-form" novalidate>
       <div class="offer-grid">
         <div>
           <div class="offer-head"><span class="offer-tag">A</span><strong>Teklif A</strong></div>
           <div class="field"><label for="a-label">Teklif adı</label><input id="a-label" type="text" maxlength="60" value="Teklif A" autocomplete="off"/></div>
           <div class="row2">
-            <div class="field"><label for="a-price">Fiyat (KDV hariç, TL)</label><input id="a-price" type="number" inputmode="decimal" min="0" step="0.01" placeholder="100000" required/></div>
+            <div class="field"><label for="a-price">Fiyat (KDV hariç, TL)</label><input id="a-price" type="number" inputmode="decimal" min="0" step="0.01" placeholder="100000" value="100000" required/></div>
             <div class="field"><label for="a-days">Vade (gün)</label><input id="a-days" type="number" inputmode="numeric" min="0" max="365" step="1" value="0" required/></div>
           </div>
           <label class="check"><input id="a-ship-inc" type="checkbox" checked/> Nakliye fiyata dahil</label>
@@ -8024,7 +8569,7 @@ button:disabled{opacity:.6;cursor:not-allowed;transform:none}
           <div class="offer-head"><span class="offer-tag">B</span><strong>Teklif B</strong></div>
           <div class="field"><label for="b-label">Teklif adı</label><input id="b-label" type="text" maxlength="60" value="Teklif B" autocomplete="off"/></div>
           <div class="row2">
-            <div class="field"><label for="b-price">Fiyat (KDV hariç, TL)</label><input id="b-price" type="number" inputmode="decimal" min="0" step="0.01" placeholder="106000" required/></div>
+            <div class="field"><label for="b-price">Fiyat (KDV hariç, TL)</label><input id="b-price" type="number" inputmode="decimal" min="0" step="0.01" placeholder="106000" value="106000" required/></div>
             <div class="field"><label for="b-days">Vade (gün)</label><input id="b-days" type="number" inputmode="numeric" min="0" max="365" step="1" value="60" required/></div>
           </div>
           <label class="check"><input id="b-ship-inc" type="checkbox" checked/> Nakliye fiyata dahil</label>
@@ -8038,7 +8583,7 @@ button:disabled{opacity:.6;cursor:not-allowed;transform:none}
       </div>
       <div class="actions">
         <button type="submit" class="btn-primary" id="calc-btn">Karşılaştır</button>
-        <button type="button" class="btn-ghost" id="reset-btn">Sıfırla</button>
+        <button type="button" class="btn-ghost" id="reset-btn">Temizle</button>
       </div>
     </form>
     <div id="error" class="error" role="alert" hidden></div>
@@ -8052,9 +8597,10 @@ button:disabled{opacity:.6;cursor:not-allowed;transform:none}
     </section>
   </section>
   <div class="cta">
-    <a id="tm-hesapla-cta" class="btn-primary" style="display:inline-block;padding:12px 16px;border-radius:11px;color:#fff;font-weight:800;box-shadow:0 8px 20px rgba(15,23,42,.12);" href="/kobi">Tüm Tedarikçilerinden Teklif Topla → Ücretsiz Başla</a>
+    <p class="preset-note" style="width:100%;text-align:center;margin:0 0 4px;">Bu kıyaslamayı tek tek elle değil, tedarikçilerinden 1 dakikada otomatik topla.</p>
+    <a id="tm-hesapla-cta" class="btn-primary" style="display:inline-block;padding:12px 16px;border-radius:11px;color:#fff;font-weight:800;box-shadow:0 8px 20px rgba(15,23,42,.12);" href="/kobi?from=hesapla&amp;monthly_cost_pct=4">Bu Hesaplamayla Gerçek Talep Oluştur</a>
   </div>
-  <footer class="foot"><a href="/kvkk">KVKK</a> · <a href="/gizlilik">Gizlilik</a> · <a href="/kullanim-sartlari">Kullanım Şartları</a></footer>
+  <footer class="tm-shared-footer"><span>&copy; 2026 TeklifMotoru</span><span><a href="/hesapla">Vade Hesaplayıcı</a> &middot; <a href="/kobi">KOBİ Girişi</a> &middot; <a href="/tedarikci">Tedarikçi Girişi</a></span><span><a href="/kvkk">KVKK</a> &middot; <a href="/gizlilik">Gizlilik</a> &middot; <a href="/kullanim-sartlari">Kullanım Şartları</a></span></footer>
 </main>
 <script>
 (function () {
@@ -8092,7 +8638,11 @@ button:disabled{opacity:.6;cursor:not-allowed;transform:none}
     if (inc) inc.addEventListener("change", function () { syncShip(which); });
     syncShip(which);
   });
-  function updateRate() { rateValue.textContent = "%" + fmtRate(rateInput.value); }
+  function updateRate() {
+    rateValue.textContent = "%" + fmtRate(rateInput.value);
+    var cta = document.getElementById("tm-hesapla-cta");
+    if (cta) cta.href = "/kobi?from=hesapla&monthly_cost_pct=" + encodeURIComponent(String(rateInput.value));
+  }
   rateInput.addEventListener("input", updateRate);
   updateRate();
   function readOffer(which) {
@@ -8248,6 +8798,10 @@ button:disabled{opacity:.6;cursor:not-allowed;transform:none}
     syncShip("a"); syncShip("b"); updateRate();
     results.hidden = true; errorBox.hidden = true; last = null;
   });
+  setTimeout(function () {
+    if (form.requestSubmit) form.requestSubmit();
+    else form.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+  }, 0);
   function copyText(text) {
     if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
     var ta = document.createElement("textarea");
@@ -8419,10 +8973,57 @@ def kobi_overview_stats(sme: Sme = Depends(get_current_sme), db: Session = Depen
     quote_pairs = {(q.rfq_id, q.supplier_id) for q in quotes}
     respondents = len(invited_pairs & quote_pairs)
     response_rate = round(100.0 * respondents / len(invited_pairs), 1) if invited_pairs else 0.0
-    awards = db.query(Award).join(Rfq, Award.rfq_id == Rfq.id).filter(Rfq.sme_id == sme.id).count()
-    notifications = db.query(Notification).filter(
-        Notification.audience == "sme", Notification.user_key == str(sme.id)
-    ).order_by(Notification.created_at.desc(), Notification.id.desc()).limit(8).all()
+    award_rows = db.query(Award).join(Rfq, Award.rfq_id == Rfq.id).filter(
+        Rfq.sme_id == sme.id).all()
+    awards = len(award_rows)
+    # Son Hareketler: gerçek iş olayları (talep, davet, hatırlatma, teklif,
+    # onay) — bildirim kaydı boş olsa bile akış dolu görünür.
+    rfq_by_id = {r.id: r for r in rfqs}
+    activities = []
+    for r in rfqs:
+        if r.created_at:
+            activities.append({"kind": "rfq", "title": "Yeni talep oluşturuldu",
+                               "body": r.title, "created_at": r.created_at})
+    for l in links:
+        rfq = rfq_by_id.get(l.rfq_id)
+        if not rfq or not l.supplier:
+            continue
+        if l.created_at:
+            activities.append({"kind": "invite", "title": "Tedarikçi davet edildi",
+                               "body": l.supplier.name + " · " + rfq.title,
+                               "created_at": l.created_at})
+        if l.last_reminded_at:
+            activities.append({"kind": "remind", "title": "WhatsApp hatırlatması gönderildi",
+                               "body": l.supplier.name + " · " + rfq.title,
+                               "created_at": l.last_reminded_at})
+    for q in quotes:
+        rfq = rfq_by_id.get(q.rfq_id)
+        if not rfq or not q.created_at:
+            continue
+        supplier_name = q.supplier.name if q.supplier else "Tedarikçi"
+        if bool(q.entered_by_sme):
+            title = "Manuel teklif girildi"
+        else:
+            title = "Teklif geldi"
+        activities.append({"kind": "quote", "title": title,
+                           "body": supplier_name + " · " + rfq.title,
+                           "created_at": q.created_at})
+    quote_by_id = {q.id: q for q in quotes}
+    for a in award_rows:
+        rfq = rfq_by_id.get(a.rfq_id)
+        q = quote_by_id.get(a.quote_id)
+        if rfq and a.awarded_at:
+            activities.append({"kind": "award", "title": "Talep onaylandı",
+                               "body": ((q.supplier.name if q and q.supplier else "Tedarikçi")
+                                        + " · " + rfq.title),
+                               "created_at": a.awarded_at})
+    activities.sort(key=lambda x: x["created_at"], reverse=True)
+    recent_activity = [
+        {"id": str(i + 1), "kind": a["kind"], "title": a["title"], "body": a["body"],
+         "link": "", "read": True,
+         "created_at": a["created_at"].isoformat() if a["created_at"] else None}
+        for i, a in enumerate(activities[:8])
+    ]
     return {
         "active_rfqs": sum(1 for r in rfqs if r.status == "open"),
         "decision_pending": sum(1 for r in rfqs if r.status == "open" and any(q.rfq_id == r.id for q in quotes)),
@@ -8432,12 +9033,25 @@ def kobi_overview_stats(sme: Sme = Depends(get_current_sme), db: Session = Depen
         "invitations": len(invited_pairs),
         "respondents": respondents,
         "response_rate": response_rate,
-        "recent_activity": [
-            {"id": n.id, "title": n.title, "body": n.body, "link": n.link or "",
-             "read": bool(n.read), "created_at": n.created_at.isoformat() if n.created_at else None}
-            for n in notifications
-        ],
+        "recent_activity": recent_activity,
     }
+
+
+@app.post("/api/kobi/events")
+def kobi_product_event(data: ProductEventIn,
+                       sme: Sme = Depends(get_current_sme),
+                       db: Session = Depends(get_db)):
+    """İstemciden sınırlı ürün olayı: yalnızca ai_draft_applied / invite_sent."""
+    name = (data.event_name or data.event or "").strip()
+    if name not in ("ai_draft_applied", "invite_sent"):
+        raise HTTPException(status_code=400, detail="Bu olay istemciden kaydedilemez")
+    meta = data.meta if isinstance(data.meta, dict) else {}
+    if name == "invite_sent" and meta.get("channel") != "whatsapp":
+        raise HTTPException(status_code=400, detail="Geçersiz davet kanalı")
+    ok = record_product_event(db, name, meta)
+    if not ok:
+        raise HTTPException(status_code=400, detail="Olay kaydedilemedi")
+    return {"ok": True}
 
 
 # ---------- v0.25.0 : çift taraflı AI (Hızlı RFQ + Hızlı Teklif) ----------
@@ -8973,6 +9587,10 @@ def _v023_eval_quote(db: Session, quote: Quote, rfq_item_ids: set,
         "quote_id": quote.id,
         "supplier_id": quote.supplier_id,
         "supplier_name": supplier_name,
+        "entered_by_sme": bool(getattr(quote, "entered_by_sme", False)),
+        "entry_channel": getattr(quote, "entry_channel", "magic_link") or "magic_link",
+        "entry_note": getattr(quote, "entry_note", "") or "",
+        "entry_label": _manual_entry_label(quote),
         "payment_terms_days": terms,
         "delivery_days": quote.delivery_days,
         "shipping_included": bool(quote.shipping_included),
@@ -9009,6 +9627,10 @@ def _v023_quote_short(e: dict) -> dict:
         "quote_id": e["quote_id"],
         "supplier_id": e["supplier_id"],
         "supplier_name": e["supplier_name"],
+        "entered_by_sme": bool(e.get("entered_by_sme", False)),
+        "entry_channel": e.get("entry_channel", "magic_link"),
+        "entry_note": e.get("entry_note", ""),
+        "entry_label": e.get("entry_label", ""),
         "payment_terms_days": e["payment_terms_days"],
         "delivery_days": e["delivery_days"],
         "shipping_included": e["shipping_included"],
@@ -9026,6 +9648,7 @@ def _v023_terms_text(days) -> str:
 
 @app.get("/api/rfqs/{rfq_id}/cash-comparison")
 def cash_comparison(rfq_id: int, monthly_cost_pct: str = "4.00",
+                    silent: int = 0,
                     sme: Sme = Depends(get_current_sme), db: Session = Depends(get_db)):
     rate = _v023_rate(monthly_cost_pct)
     rfq = _v023_require_rfq(db, rfq_id, sme)
@@ -9047,6 +9670,9 @@ def cash_comparison(rfq_id: int, monthly_cost_pct: str = "4.00",
             "quote_id": e["quote_id"],
             "supplier_id": e["supplier_id"],
             "supplier_name": e["supplier_name"],
+            "entered_by_sme": bool(e.get("entered_by_sme", False)),
+            "entry_channel": e.get("entry_channel", "magic_link"),
+            "entry_label": e.get("entry_label", ""),
             "payment_terms_days": e["payment_terms_days"],
             "delivery_days": e["delivery_days"],
             "shipping_included": e["shipping_included"],
@@ -9061,6 +9687,9 @@ def cash_comparison(rfq_id: int, monthly_cost_pct: str = "4.00",
             "is_awarded": (e["quote_id"] == award_quote_id),
         }
         excluded.append(row)
+    if not silent:
+        quote_count = db.query(Quote).filter(Quote.rfq_id == rfq.id).count()
+        record_product_event(db, "cash_view_opened", {"quote_count": quote_count})
     return {
         "rfq_id": rfq.id,
         "monthly_cost_pct": _v023_rate_str(rate),
@@ -9300,8 +9929,13 @@ for _tm_name in (
     "OFFLINE_HTML",
 ):
     globals()[_tm_name] = apply_theme(globals()[_tm_name])
+LANDING_HTML = apply_public_polish(LANDING_HTML)
+HESAPLA_HTML = apply_public_polish(HESAPLA_HTML)
+SUPPLIER_HTML = apply_supplier_v2(SUPPLIER_HTML)
+SUPPLIER_PORTAL_HTML = apply_public_polish(SUPPLIER_PORTAL_HTML)
 INDEX_HTML = apply_kobi_ui(INDEX_HTML)
 INDEX_HTML = apply_kobi_ai(INDEX_HTML)
+INDEX_HTML = apply_kobi_v2(INDEX_HTML)
 SUPPLIER_HTML = apply_supplier_ai(SUPPLIER_HTML)
 
 if __name__ == "__main__":
