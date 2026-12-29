@@ -262,7 +262,7 @@ KOBI_JS = r"""<script id="tm-v024-script">
   function txt(id, value){ var n=document.getElementById(id); if(n) n.textContent=value; }
   function fmtInt(v){ var n=Number(v)||0; return n.toLocaleString("tr-TR"); }
   function fmtMoney(v){ var s=String(v==null?"0":v), neg=s.charAt(0)==="-"; if(neg)s=s.slice(1); var p=s.split("."); var w=(p[0]||"0").replace(/\B(?=(\d{3})+(?!\d))/g,"."); var f=((p[1]||"")+"00").slice(0,2); return (neg?"-":"")+w+","+f; }
-  function fmtDate(v){ if(!v) return ""; var d=new Date(v); if(isNaN(d.getTime())) return ""; return d.toLocaleString("tr-TR",{day:"2-digit",month:"2-digit",year:"numeric",hour:"2-digit",minute:"2-digit"}); }
+  function fmtDate(v){ if(!v) return ""; var s=String(v); if(s.indexOf("T")>0 && !/[zZ]$|[+-]\d{2}:?\d{2}$/.test(s)) s+="Z"; var d=new Date(s); if(isNaN(d.getTime())) return ""; return d.toLocaleString("tr-TR",{day:"2-digit",month:"2-digit",year:"numeric",hour:"2-digit",minute:"2-digit"}); }
   function daysLeft(deadline){
     if(!deadline) return "-";
     var d=new Date(deadline); if(isNaN(d.getTime())) return "-";
@@ -279,12 +279,12 @@ KOBI_JS = r"""<script id="tm-v024-script">
     var side = mk("aside","tm-sidebar");
     side.id = "tm-sidebar"; side.hidden = true; side.setAttribute("aria-label","Ana menü");
     side.innerHTML =
-      '<a class="tm-sidebar-brand" href="/"><img src="/icon-512.png" alt=""/><span>TeklifMotoru</span></a>'+
+      '<a class="tm-sidebar-brand" href="/"><svg class="tm-brand-icon" width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#FFFFFF"/><path d="M8 16.5l5 5L24 10.5" fill="none" stroke="#1E3A8A" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/></svg><span>TeklifMotoru</span></a>'+
       '<nav class="tm-side-nav">'+
         '<button type="button" class="tm-nav-item active" data-tm-nav="overview"><span class="tm-nav-ico">▦</span>Genel Bakış</button>'+
         '<button type="button" class="tm-nav-item" data-tm-nav="rfqs"><span class="tm-nav-ico">▤</span>Taleplerim (RFQ)<span class="tm-nav-badge" id="tm-nav-rfq-badge" hidden>0</span></button>'+
         '<button type="button" class="tm-nav-item" data-tm-nav="suppliers"><span class="tm-nav-ico">▥</span>Tedarikçilerim</button>'+
-        '<a class="tm-nav-item" href="/hesapla" target="_blank" rel="noopener"><span class="tm-nav-ico">▣</span>Vade Hesaplayıcı</a>'+
+        '<a class="tm-nav-item" href="/hesapla" target="_blank" rel="noopener"><span class="tm-nav-ico"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 7h8M8 11h.01M12 11h.01M16 11h.01M8 15h.01M12 15h.01M16 15h.01"/></svg></span>Vade Hesaplayıcı</a>'+
         '<button type="button" class="tm-nav-item" data-tm-nav="settings"><span class="tm-nav-ico">⚙</span>Hesap &amp; Ayarlar</button>'+
       '</nav>'+
       '<div class="tm-sidebar-foot">Küçük KOBİ için sade, hızlı ve tedarikçi dostu satın alma.</div>';
@@ -302,14 +302,10 @@ KOBI_JS = r"""<script id="tm-v024-script">
     var header = q("header.topbar");
     if(header && !document.getElementById("tm-page-title")){
       var title = mk("div","tm-topbar-title tm-shell-only","Genel Bakış"); title.id="tm-page-title";
-      var searchWrap = mk("div","tm-topbar-search tm-shell-only");
-      var search = mk("input"); search.type="search"; search.id="tm-global-search"; search.placeholder="Talep ara..."; search.setAttribute("aria-label","Taleplerde ara");
-      searchWrap.appendChild(search);
       var newBtn = mk("button","tm-new-btn tm-shell-only"); newBtn.type="button"; newBtn.id="tm-new-rfq-btn";
       newBtn.innerHTML='<span class="tm-new-long">+ Yeni Talep</span><span class="tm-new-short">+ Yeni</span>';
       var ub = document.getElementById("userbar");
       header.insertBefore(title, ub || null);
-      header.insertBefore(searchWrap, ub || null);
       header.insertBefore(newBtn, ub || null);
     }
 
@@ -420,7 +416,7 @@ KOBI_JS = r"""<script id="tm-v024-script">
       var d=await api("/kobi/overview-stats");
       txt("tm-kpi-active", fmtInt(d.active_rfqs));
       txt("tm-kpi-quotes", fmtInt(d.quotes_total));
-      txt("tm-kpi-quotes-sub", "son 30 gün: "+fmtInt(d.quotes_last_30_days)+" · toplam");
+      txt("tm-kpi-quotes-sub", "son 30 gün: "+fmtInt(d.quotes_last_30_days)+" · toplam: "+fmtInt(d.quotes_total));
       txt("tm-kpi-awards", fmtInt(d.awards));
       txt("tm-kpi-response", "%"+(Number(d.response_rate)||0).toLocaleString("tr-TR"));
       txt("tm-kpi-response-sub", fmtInt(d.respondents)+" / "+fmtInt(d.invitations)+" davet");
@@ -501,6 +497,16 @@ KOBI_JS = r"""<script id="tm-v024-script">
   }
 
   function metricRow(label, value){ var row=mk("div","tm-metric-row"); row.appendChild(mk("span","",label)); row.appendChild(mk("strong","",value)); return row; }
+  function supplierCell(r, withWinner){
+    var wrap=mk("div","tm-supplier-cell");
+    wrap.appendChild(document.createTextNode((r.supplier_name||"Tedarikçi")+(withWinner && r.is_awarded ? " · Kazanan" : "")));
+    if(r.entered_by_sme){
+      var b=mk("span","tm-manual-badge", r.entry_label || "Manuel Girildi");
+      b.title="KOBİ tarafından telefon/WhatsApp/e-posta/PDF üzerinden girildi";
+      wrap.appendChild(b);
+    }
+    return wrap;
+  }
   function actionButtons(id, qobj, awardedId){
     var wrap=mk("div");
     if(currentRfq && currentRfq.award){
@@ -544,7 +550,7 @@ KOBI_JS = r"""<script id="tm-v024-script">
         });
         matrix.appendChild(row);
       }
-      mrow("Karşılaştırma", ranked.map(function(r){ return r.supplier_name+(r.is_awarded?" · Kazanan":""); }), true);
+      mrow("Karşılaştırma", ranked.map(function(r){ return supplierCell(r, true); }), true);
       (currentRfq && currentRfq.items ? currentRfq.items : []).forEach(function(it){
         var cells=[], vals=[];
         ranked.forEach(function(r){ var qo=quotes[r.quote_id]; var qi=qo?(qo.items||[]).find(function(x){return x.rfq_item_id===it.id;}):null; cells.push(qi?fmtMoney(qi.unit_price)+" TL":"—"); vals.push(qi?parseFloat(qi.unit_price):Infinity); });
@@ -573,6 +579,7 @@ KOBI_JS = r"""<script id="tm-v024-script">
         var card=mk("div","tm-mobile-card"+(r.is_awarded?" winner":""));
         var head=mk("div","tm-mobile-head"); var left=mk("div");
         left.appendChild(mk("strong","",r.supplier_name));
+        if(r.entered_by_sme) left.appendChild(mk("div","tm-manual-badge", r.entry_label || "Manuel Girildi"));
         if(r.is_awarded) left.appendChild(mk("div","tm-mobile-badge","Kazanan"));
         head.appendChild(left); head.appendChild(mk("div","tm-mobile-total",fmtMoney(r.effective_cost_try)+" TL"));
         card.appendChild(head);
@@ -592,7 +599,9 @@ KOBI_JS = r"""<script id="tm-v024-script">
       exWrap.appendChild(mk("h4","", "Sıralamaya Dahil Edilmeyen Teklifler ("+excluded.length+")"));
       excluded.forEach(function(x){
         var item=mk("div","tm-excluded-item");
-        item.appendChild(mk("strong","",x.supplier_name));
+        var exHead=mk("div"); exHead.appendChild(mk("strong","",x.supplier_name));
+        if(x.entered_by_sme) exHead.appendChild(mk("span","tm-manual-badge", x.entry_label || "Manuel Girildi"));
+        item.appendChild(exHead);
         item.appendChild(mk("div","tm-excluded-label",x.exclusion_label||"Uygun değil"));
         if(currentRfq && currentRfq.award && !x.rejected){ var fb=actionButtons(id,x,awardedId); fb.style.marginTop="8px"; item.appendChild(fb); }
         exWrap.appendChild(item);
@@ -615,7 +624,7 @@ KOBI_JS = r"""<script id="tm-v024-script">
   function tmLoadBand(id){
     var section=document.getElementById("offer-section"); if(!section) return;
     var rate=currentRate();
-    api("/rfqs/"+id+"/cash-comparison?monthly_cost_pct="+encodeURIComponent(rate.toFixed(2))).then(function(cash){ renderBand(id,section,cash); }).catch(function(){});
+    api("/rfqs/"+id+"/cash-comparison?monthly_cost_pct="+encodeURIComponent(rate.toFixed(2))+"&silent=1").then(function(cash){ renderBand(id,section,cash); }).catch(function(){});
   }
   function initOfferBindings(id){
     var section=document.getElementById("offer-section"); if(!section) return;
