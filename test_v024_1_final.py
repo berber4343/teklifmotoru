@@ -262,6 +262,7 @@ check("cash manuel etiket", qrow["entry_label"] == "Manuel Girildi · WhatsApp" 
 r = get(f"/api/rfqs/{rid}/patron-summary?monthly_cost_pct=4.00", tok_a)
 check("patron summary manuel", r.status_code == 200 and r.json()["best_cash_quote"]["entered_by_sme"] is True
       and r.json()["best_cash_quote"]["quote_id"] == manual["quote_id"], r.text[-400:])
+check("patron ozeti manuel etiket", "Manuel Girildi · WhatsApp" in (r.json().get("summary_text") or ""), r.json().get("summary_text"))
 
 # ---------------------------------------------------------------------------
 # 7. Magic link durum ekranlari
