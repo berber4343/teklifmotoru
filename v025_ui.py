@@ -44,6 +44,7 @@ AI_QUOTE_HTML = r"""<div class="tm-ai-card" id="ai-quote-card" hidden>
 KOBI_AI_JS = r"""<script id="tm-v025-kobi-ai">
 (function(){
   "use strict";
+  var tok=localStorage.getItem("token")||"";
   var card=document.getElementById("ai-rfq-card");
   if(!card) return;
   var btn=document.getElementById("ai-rfq-btn");
@@ -115,6 +116,9 @@ KOBI_AI_JS = r"""<script id="tm-v025-kobi-ai">
     var msgs=(data.warnings||[]).slice();
     if(data.remaining_daily_quota!==undefined && data.remaining_daily_quota!==null) msgs.push("Bugün kalan AI hakkınız: "+data.remaining_daily_quota+".");
     status(msgs.join(" ") || "Taslak forma dolduruldu. Lütfen rakamları kontrol edip onaylayın.");
+    try{
+      fetch("/api/kobi/events",{method:"POST",headers:{"Content-Type":"application/json",...(tok?{"Authorization":"Bearer "+tok}:{})},body:JSON.stringify({event_name:"ai_draft_applied",meta:{source:"rfq_ai",item_count:(data.items||[]).length}})}).catch(function(){});
+    }catch(e){}
     if(title){ try{ title.scrollIntoView({behavior:"smooth",block:"center"}); title.focus(); }catch(e){} }
   }
 })();
