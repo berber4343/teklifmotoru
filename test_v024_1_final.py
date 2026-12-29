@@ -79,7 +79,7 @@ def counts_by_event(db):
 # 1. Sürüm ve sağlık
 # ---------------------------------------------------------------------------
 h = c.get("/health").json()
-check("health version 0.25.2", h["version"] == main.APP_VERSION == "0.25.2" and h["ok"], h)
+check("health version 0.25.3", h["version"] == main.APP_VERSION == "0.25.3" and h["ok"], h)
 check("AI bayrağı varsayılan kapalı", h.get("ai_enabled") is False, h)
 check("AI model varsayılanı main", main.AI_MODEL == "gemini-3.1-flash-lite", main.AI_MODEL)
 check("AI model varsayılanı Gemini provider",
