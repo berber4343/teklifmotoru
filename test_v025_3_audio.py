@@ -1,4 +1,4 @@
-"""TeklifMotoru v0.25.3 — Çift taraflı AI sesli not / ses dosyası kabul testleri.
+"""TeklifMotoru v0.25.4 — Çift taraflı AI sesli not / ses dosyası kabul testleri.
 
 Çevrimdışı, MockExtractorProvider ile çalışır.
 Çalıştırma:
@@ -77,7 +77,7 @@ MAGIC_CASES = [
 ]
 
 h = c.get("/health").json()
-check("health version + ai_enabled", h["version"] == main.APP_VERSION == "0.25.3" and h.get("ai_enabled") is True, h)
+check("health version + ai_enabled", h["version"] == main.APP_VERSION == "0.25.4" and h.get("ai_enabled") is True, h)
 check("ai status true", c.get("/api/ai/status").json() == {"ai_enabled": True})
 check("AI model varsayılanı", main.AI_MODEL == "gemini-3.1-flash-lite", main.AI_MODEL)
 check("AI ses limiti 5MB", main.AI_MAX_AUDIO_BYTES == 5 * 1024 * 1024, main.AI_MAX_AUDIO_BYTES)
@@ -107,6 +107,17 @@ check("MediaRecorder mime sırası", "audio/webm;codecs=opus" in kobi and "audio
 check("60 saniye otomatik durdurma", "MAX_MS=60000" in kobi and "state.elapsed>=MAX_MS" in kobi)
 check("mikrofon izni uyarısı", "Mikrofon başlatılamadı" in kobi and "getUserMedia" in kobi)
 check("Kaldır butonu JS", 'rm.textContent="Kaldır ×"' in kobi)
+perm_kobi = {k.lower(): v for k, v in c.get("/kobi").headers.items()}.get("permissions-policy", "")
+check("kobi Permissions-Policy microphone self", "microphone=(self)" in perm_kobi and "microphone=()" not in perm_kobi, perm_kobi)
+check("mikrofon doğrudan tıklama içinde", "function requestMic()" in kobi
+      and 'mic.addEventListener("click",requestMic)' in kobi
+      and "async function startRecording" not in kobi
+      and "pending=navigator.mediaDevices.getUserMedia({audio:true})" in kobi)
+check("mikrofon hata ayrıştırma", all(x in kobi for x in ["NotAllowedError", "SecurityError", "NotFoundError", "NotReadableError"])
+      and "Mikrofon izni verilmedi veya engellendi" in kobi
+      and "Cihazda mikrofon bulunamadı" in kobi
+      and "Mikrofon başka bir uygulama tarafından kullanılıyor" in kobi)
+check("mime yoksa parametresiz MediaRecorder", "?new MediaRecorder(stream,{mimeType:mime}):new MediaRecorder(stream)" in kobi)
 
 # --- API kurulum ---
 r = c.post("/api/auth/register", json={"email": "audio253@example.com", "password": "Audio253!Pass", "company_name": "Ses 253 Gıda"})
