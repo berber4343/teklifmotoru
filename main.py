@@ -4,7 +4,7 @@ from typing import Optional, List, Any
 from decimal import Decimal, ROUND_HALF_UP
 
 import jwt
-from fastapi import FastAPI, Depends, HTTPException, Request, UploadFile, File
+from fastapi import FastAPI, Depends, HTTPException, Request, UploadFile, File, Form
 from fastapi.responses import HTMLResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
@@ -16,6 +16,9 @@ from sqlalchemy.orm import declarative_base, sessionmaker, Session, relationship
 from effective_cost import (calculate_effective_cost, to_decimal,
                             MIN_RATE, MAX_RATE, MAX_AMOUNT)
 from v024_ui import apply_theme, apply_kobi_ui
+from v025_ui import apply_kobi_ai, apply_supplier_ai
+from ai_extractor import (AIExtractorError, AIProviderTimeout, AIInvalidJSON,
+                          AIInvalidOutput, make_provider)
 
 logger = logging.getLogger("teklifmotoru")
 
@@ -56,6 +59,40 @@ VAPID_PRIVATE_KEY_B64 = os.getenv("VAPID_PRIVATE_KEY_B64", "").strip()
 VAPID_SUBJECT = os.getenv("VAPID_SUBJECT", "mailto:dyttunahann@gmail.com").strip()
 PUSH_ENABLED = bool(VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY_B64 and webpush is not None)
 ADMIN_ALLOWED_IPS = [ip.strip() for ip in os.getenv("ADMIN_ALLOWED_IPS", "").split(",") if ip.strip()]
+
+
+def _env_bool(name, default=False):
+    raw = os.getenv(name, "true" if default else "false").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def _env_int(name, default):
+    try:
+        return int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+AI_ENABLED = _env_bool("AI_ENABLED", False)
+AI_PROVIDER = (os.getenv("AI_PROVIDER", "gemini").strip().lower() or "gemini")
+AI_API_KEY = os.getenv("AI_API_KEY", "").strip()
+AI_MODEL = os.getenv("AI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+AI_TIMEOUT_SECONDS = max(1, _env_int("AI_TIMEOUT_SECONDS", 20))
+AI_MAX_IMAGE_BYTES = max(1024, _env_int("AI_MAX_IMAGE_BYTES", 5 * 1024 * 1024))
+AI_MONTHLY_CALL_LIMIT = max(0, _env_int("AI_MONTHLY_CALL_LIMIT", 1000))
+AI_DAILY_LIMIT_PER_SME = max(0, _env_int("AI_DAILY_LIMIT_PER_SME", 20))
+AI_DAILY_LIMIT_PER_MAGIC_LINK = max(0, _env_int("AI_DAILY_LIMIT_PER_MAGIC_LINK", 5))
+
+
+def _ai_runtime_enabled():
+    """AI_ENABLED açık ve sağlayıcı kullanılabilir mi? (Anahtar yoksa kapalı.)"""
+    if not AI_ENABLED:
+        return False
+    if AI_PROVIDER == "mock":
+        return True
+    if AI_PROVIDER == "gemini":
+        return bool(AI_API_KEY)
+    return False
 
 def utcnow():
     return datetime.now(timezone.utc).replace(tzinfo=None)
@@ -274,6 +311,24 @@ class PushSubscription(Base):
     p256dh = Column(String, nullable=False)
     auth = Column(String, nullable=False)
     created_at = Column(DateTime, default=utcnow)
+
+
+class AiUsageLog(Base):
+    """v0.25 AI kota/maliyet takibi. Ham metin, görsel veya fiyat SAKLANMAZ."""
+    __tablename__ = "ai_usage_log"
+    id = Column(Integer, primary_key=True)
+    scope = Column(String(24), nullable=False, index=True)
+    sme_id = Column(Integer, ForeignKey("sme.id"), nullable=True, index=True)
+    magic_link_id = Column(Integer, ForeignKey("magic_link.id"), nullable=True, index=True)
+    provider = Column(String(32), nullable=False)
+    model = Column(String(64), nullable=False)
+    input_type = Column(String(16), nullable=False)
+    input_tokens = Column(Integer, nullable=True)
+    output_tokens = Column(Integer, nullable=True)
+    status = Column(String(24), nullable=False)
+    latency_ms = Column(Integer, nullable=False)
+    created_at = Column(DateTime, default=utcnow, index=True)
+
 
 Base.metadata.create_all(bind=engine)
 
@@ -1155,7 +1210,7 @@ def send_push_to(audience: str, user_key: str, title: str, body: str, link: str 
 
 
 # ---------- APP ----------
-APP_VERSION = "0.24.0"
+APP_VERSION = "0.25.0"
 CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", APP_BASE_URL).split(",") if o.strip()]
 app = FastAPI(title="TeklifMotoru API", version=APP_VERSION,
               docs_url=None, redoc_url=None, openapi_url=None)
@@ -1191,7 +1246,13 @@ async def security_headers(request: Request, call_next):
 def health():
     return {"ok": True, "version": APP_VERSION, "database": engine.name,
             "email_enabled": bool(RESEND_API_KEY), "push_enabled": PUSH_ENABLED,
-            "reminders_enabled": bool(REMINDER_WORKER_ENABLED and engine.name == "postgresql")}
+            "reminders_enabled": bool(REMINDER_WORKER_ENABLED and engine.name == "postgresql"),
+            "ai_enabled": bool(_ai_runtime_enabled())}
+
+
+@app.get("/api/ai/status")
+def ai_status():
+    return {"ai_enabled": bool(_ai_runtime_enabled())}
 
 
 @app.get("/api/push/config")
@@ -8379,6 +8440,432 @@ def kobi_overview_stats(sme: Sme = Depends(get_current_sme), db: Session = Depen
     }
 
 
+# ---------- v0.25.0 : çift taraflı AI (Hızlı RFQ + Hızlı Teklif) ----------
+AI_USAGE_STATUSES = ("ok", "error", "invalid_output")
+
+
+class AiRfqItemOut(BaseModel):
+    product_name: str
+    quantity: Optional[str] = None
+    unit: Optional[str] = None
+    confidence: str = "low"
+    source_excerpt: Optional[str] = None
+
+
+class AiRfqDraftOut(BaseModel):
+    title_suggestion: Optional[str] = None
+    category_suggestion: Optional[str] = None
+    deadline_suggestion_iso: Optional[str] = None
+    items: List[AiRfqItemOut]
+    warnings: List[str]
+    remaining_daily_quota: int
+
+
+class AiQuoteItemOut(BaseModel):
+    rfq_item_id: int
+    unit_price: Optional[str] = None
+    confidence: str
+    matched_excerpt: Optional[str] = None
+
+
+class AiQuoteDraftOut(BaseModel):
+    items: List[AiQuoteItemOut]
+    payment_terms_days: Optional[int] = None
+    delivery_days: Optional[int] = None
+    shipping_included: Optional[bool] = None
+    notes_suggestion: Optional[str] = None
+    unmatched_lines: List[str]
+    warnings: List[str]
+    remaining_daily_quota: int
+
+
+def _ai_detect_image(data: bytes):
+    if not data:
+        return None
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _ai_parse_form_input(raw_text, image):
+    text = (raw_text or "").strip()
+    if len(text) > 4000:
+        raise HTTPException(status_code=422, detail="Metin en fazla 4000 karakter olabilir.")
+    data = b""
+    mime = None
+    if image is not None:
+        try:
+            size = getattr(image, "size", None)
+            if size is not None and size > AI_MAX_IMAGE_BYTES:
+                raise HTTPException(status_code=413, detail="Görsel izin verilen boyuttan büyük.")
+            data = image.file.read(AI_MAX_IMAGE_BYTES + 1)
+        finally:
+            try:
+                image.file.seek(0)
+            except Exception:
+                pass
+        if len(data) > AI_MAX_IMAGE_BYTES:
+            raise HTTPException(status_code=413, detail="Görsel izin verilen boyuttan büyük.")
+        mime = _ai_detect_image(data)
+        if not mime:
+            raise HTTPException(status_code=400, detail="Yalnızca gerçek JPEG, PNG veya WebP görselleri kabul edilir.")
+    if not text and not data:
+        raise HTTPException(status_code=422, detail="Metin veya görselden en az biri gerekli.")
+    input_type = "text_and_image" if (text and data) else ("image" if data else "text")
+    return {"text": text, "image_bytes": data or None, "mime": mime, "input_type": input_type}
+
+
+def _ai_period_starts(now=None):
+    now = now or utcnow()
+    return (now.replace(day=1, hour=0, minute=0, second=0, microsecond=0),
+            now.replace(hour=0, minute=0, second=0, microsecond=0))
+
+
+def _ai_count(db, since, scope=None, sme_id=None, magic_link_id=None):
+    q = db.query(AiUsageLog).filter(AiUsageLog.created_at >= since,
+                                    AiUsageLog.status.in_(AI_USAGE_STATUSES))
+    if scope:
+        q = q.filter(AiUsageLog.scope == scope)
+    if sme_id is not None:
+        q = q.filter(AiUsageLog.sme_id == sme_id)
+    if magic_link_id is not None:
+        q = q.filter(AiUsageLog.magic_link_id == magic_link_id)
+    return q.count()
+
+
+def _ai_log(db, scope, provider, model, input_type, status, latency_ms,
+            sme_id=None, magic_link_id=None, input_tokens=None, output_tokens=None):
+    """Yalnızca kota/maliyet metadatası yazar; ham metin/görsel/fiyat yazmaz."""
+    try:
+        db.add(AiUsageLog(scope=scope, sme_id=sme_id, magic_link_id=magic_link_id,
+                          provider=provider, model=model, input_type=input_type,
+                          input_tokens=input_tokens, output_tokens=output_tokens,
+                          status=status, latency_ms=int(latency_ms)))
+        db.commit()
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
+
+def _ai_clean_str(value, max_len=300):
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        value = str(value)
+    s = value.strip()
+    return s[:max_len] if s else None
+
+
+def _ai_int_or_none(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        if isinstance(value, str):
+            d = to_decimal(value)
+            if d != d.to_integral_value():
+                return None
+            return int(d)
+        if isinstance(value, int):
+            return value
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+    except Exception:
+        return None
+    return None
+
+
+def _ai_confidence(value):
+    s = str(value or "").strip().lower()
+    return s if s in ("high", "medium", "low") else "low"
+
+
+def _ai_iso_or_none(value):
+    s = _ai_clean_str(value, 64)
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return dt.isoformat()
+    except Exception:
+        return None
+
+
+def _ai_normalize_rfq(data: dict) -> dict:
+    warnings = []
+    raw_warnings = data.get("warnings")
+    if isinstance(raw_warnings, list):
+        for w in raw_warnings:
+            s = _ai_clean_str(w, 300)
+            if s and s not in warnings:
+                warnings.append(s)
+    title = _ai_clean_str(data.get("title_suggestion"), 200)
+    raw_cat = _ai_clean_str(data.get("category_suggestion"), 100)
+    category = None
+    if raw_cat:
+        if raw_cat in CATEGORY_LABELS.values():
+            category = raw_cat
+        elif raw_cat in CATEGORY_LABELS:
+            category = CATEGORY_LABELS[raw_cat]
+        else:
+            warnings.append("Kategori önerisi tanınamadı; lütfen siz seçin.")
+    deadline = _ai_iso_or_none(data.get("deadline_suggestion_iso"))
+    if data.get("deadline_suggestion_iso") and not deadline:
+        warnings.append("Son teklif tarihi önerisi okunamadı; lütfen siz seçin.")
+    if not deadline and not any("Son teklif tarihi" in w for w in warnings):
+        warnings.append("Son teklif tarihi metinde belirtilmedi, lütfen seçin.")
+    items = []
+    raw_items = data.get("items")
+    if not isinstance(raw_items, list):
+        raw_items = []
+        warnings.append("Ürün listesi AI yanıtından okunamadı; lütfen elle ekleyin.")
+    for raw in raw_items[:100]:
+        if not isinstance(raw, dict):
+            warnings.append("Bir ürün satırı okunamadı ve atlandı.")
+            continue
+        name = _ai_clean_str(raw.get("product_name"), 200)
+        if not name:
+            warnings.append("Ürün adı bulunamayan satır atlandı.")
+            continue
+        qty_raw = raw.get("quantity")
+        qty = None
+        if qty_raw is not None and str(qty_raw).strip() != "":
+            try:
+                qd = to_decimal(qty_raw)
+                if qd <= 0 or qd > MAX_AMOUNT:
+                    raise ValueError("Miktar aralık dışı")
+                qty = format(qd.normalize(), "f")
+            except ValueError:
+                warnings.append(f"{name}: miktar okunamadı; lütfen kontrol edin.")
+        else:
+            warnings.append(f"{name}: miktar belirtilmedi; lütfen kontrol edin.")
+        unit = _ai_clean_str(raw.get("unit"), 32)
+        items.append({
+            "product_name": name,
+            "quantity": qty,
+            "unit": unit,
+            "confidence": _ai_confidence(raw.get("confidence")),
+            "source_excerpt": _ai_clean_str(raw.get("source_excerpt"), 240),
+        })
+    if len(raw_items) > 100:
+        warnings.append("AI yanıtındaki fazla ürün satırları kırpıldı; lütfen listeyi kontrol edin.")
+    return {"title_suggestion": title, "category_suggestion": category,
+            "deadline_suggestion_iso": deadline, "items": items, "warnings": warnings}
+
+
+def _ai_normalize_quote(data: dict, rfq_items: list) -> dict:
+    warnings = []
+    raw_warnings = data.get("warnings")
+    if isinstance(raw_warnings, list):
+        for w in raw_warnings:
+            s = _ai_clean_str(w, 300)
+            if s and s not in warnings:
+                warnings.append(s)
+    allowed = {it.id: it for it in rfq_items}
+    seen = set()
+    out_items = []
+    raw_items = data.get("items")
+    if not isinstance(raw_items, list):
+        raw_items = []
+        warnings.append("Fiyat listesi AI yanıtından okunamadı; lütfen elle girin.")
+    for raw in raw_items[:200]:
+        if not isinstance(raw, dict):
+            warnings.append("Bir fiyat satırı okunamadı ve atlandı.")
+            continue
+        rid = _ai_int_or_none(raw.get("rfq_item_id"))
+        if rid is None or rid not in allowed:
+            warnings.append("Bu talebe ait olmayan bir kalem AI çıktısından elendi.")
+            continue
+        if rid in seen:
+            warnings.append("Mükerrer kalem satırı çıkarıldı.")
+            continue
+        seen.add(rid)
+        price_raw = raw.get("unit_price")
+        price = None
+        if price_raw is not None and str(price_raw).strip() != "":
+            try:
+                pd = to_decimal(price_raw)
+                if pd <= 0 or pd > MAX_AMOUNT:
+                    raise ValueError("Fiyat aralık dışı")
+                price = f"{pd.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):.2f}"
+            except ValueError:
+                warnings.append(f"{allowed[rid].product_name}: birim fiyat okunamadı; lütfen kontrol edin.")
+        else:
+            warnings.append(f"{allowed[rid].product_name}: birim fiyat bulunamadı; lütfen girin.")
+        out_items.append({
+            "rfq_item_id": rid, "unit_price": price,
+            "confidence": _ai_confidence(raw.get("confidence")),
+            "matched_excerpt": _ai_clean_str(raw.get("matched_excerpt"), 240),
+        })
+    def _terms(value):
+        v = _ai_int_or_none(value)
+        if v is None:
+            return None, value is None
+        if 0 <= v <= 365:
+            return v, True
+        return None, False
+    pay, pay_ok = _terms(data.get("payment_terms_days"))
+    deliv, deliv_ok = _terms(data.get("delivery_days"))
+    if not pay_ok:
+        warnings.append("Ödeme vadesi 0-365 gün aralığında değil; boş bırakıldı.")
+    if not deliv_ok:
+        warnings.append("Teslim süresi 0-365 gün aralığında değil; boş bırakıldı.")
+    ship_raw = data.get("shipping_included")
+    ship = ship_raw if isinstance(ship_raw, bool) else None
+    if ship_raw is not None and not isinstance(ship_raw, bool):
+        warnings.append("Nakliye dahil bilgisi anlaşılamadı; boş bırakıldı.")
+    unmatched = []
+    if isinstance(data.get("unmatched_lines"), list):
+        for line in data["unmatched_lines"][:100]:
+            s = _ai_clean_str(line, 240)
+            if s:
+                unmatched.append(s)
+    if not any("kontrol" in w.lower() for w in warnings):
+        warnings.append("Lütfen tüm fiyatları göndermeden önce kontrol edin.")
+    if not out_items and allowed and not any("eşleştirilemedi" in w.lower() for w in warnings):
+        warnings.append("Hiçbir fiyat kalemle eşleştirilemedi; lütfen elle girin.")
+    return {"items": out_items, "payment_terms_days": pay, "delivery_days": deliv,
+            "shipping_included": ship, "notes_suggestion": _ai_clean_str(data.get("notes_suggestion"), 2000),
+            "unmatched_lines": unmatched, "warnings": warnings}
+
+
+def _ai_quota_exceeded(monthly_count, daily_count, monthly_limit, daily_limit):
+    return monthly_count >= monthly_limit or daily_count >= daily_limit
+
+
+@app.post("/api/ai/draft-rfq", response_model=AiRfqDraftOut)
+def ai_draft_rfq(raw_text: Optional[str] = Form(None), image: Optional[UploadFile] = File(None),
+                 sme: Sme = Depends(get_current_sme), db: Session = Depends(get_db)):
+    if not _ai_runtime_enabled():
+        raise HTTPException(status_code=503, detail="AI özelliği şu an aktif değil")
+    parsed = _ai_parse_form_input(raw_text, image)
+    try:
+        provider = make_provider(AI_PROVIDER, AI_API_KEY, AI_MODEL, AI_TIMEOUT_SECONDS)
+    except Exception:
+        raise HTTPException(status_code=503, detail="AI özelliği şu an aktif değil")
+    now = utcnow()
+    month_start, day_start = _ai_period_starts(now)
+    monthly = _ai_count(db, month_start)
+    daily = _ai_count(db, day_start, scope="rfq_draft", sme_id=sme.id)
+    if _ai_quota_exceeded(monthly, daily, AI_MONTHLY_CALL_LIMIT, AI_DAILY_LIMIT_PER_SME):
+        _ai_log(db, "rfq_draft", provider.name, provider.model, parsed["input_type"],
+                "quota_exceeded", 0, sme_id=sme.id)
+        raise HTTPException(status_code=429, detail="AI kullanım limitine ulaşıldı. Lütfen daha sonra tekrar deneyin.")
+    started = time.monotonic()
+    try:
+        data = provider.extract_rfq_draft(parsed["text"], parsed["image_bytes"], parsed["mime"], CATEGORY_OPTIONS)
+    except AIProviderTimeout:
+        latency = int((time.monotonic() - started) * 1000)
+        _ai_log(db, "rfq_draft", provider.name, provider.model, parsed["input_type"], "error", latency, sme_id=sme.id)
+        raise HTTPException(status_code=502, detail="AI şu anda yanıt vermiyor, lütfen biraz sonra tekrar deneyin.")
+    except AIInvalidJSON:
+        latency = int((time.monotonic() - started) * 1000)
+        _ai_log(db, "rfq_draft", provider.name, provider.model, parsed["input_type"], "error", latency, sme_id=sme.id)
+        raise HTTPException(status_code=502, detail="AI yanıtı geçerli değil, lütfen tekrar deneyin.")
+    except AIInvalidOutput:
+        latency = int((time.monotonic() - started) * 1000)
+        _ai_log(db, "rfq_draft", provider.name, provider.model, parsed["input_type"], "invalid_output", latency, sme_id=sme.id)
+        raise HTTPException(status_code=502, detail="AI yanıtı işlenemedi, lütfen tekrar deneyin.")
+    except AIExtractorError:
+        latency = int((time.monotonic() - started) * 1000)
+        _ai_log(db, "rfq_draft", provider.name, provider.model, parsed["input_type"], "error", latency, sme_id=sme.id)
+        raise HTTPException(status_code=502, detail="AI yanıtı alınamadı, lütfen tekrar deneyin.")
+    except Exception:
+        latency = int((time.monotonic() - started) * 1000)
+        _ai_log(db, "rfq_draft", provider.name, provider.model, parsed["input_type"], "error", latency, sme_id=sme.id)
+        raise HTTPException(status_code=502, detail="AI yanıtı alınamadı, lütfen tekrar deneyin.")
+    latency = int((time.monotonic() - started) * 1000)
+    if not isinstance(data, dict):
+        _ai_log(db, "rfq_draft", provider.name, provider.model, parsed["input_type"], "invalid_output", latency, sme_id=sme.id)
+        raise HTTPException(status_code=502, detail="AI yanıtı işlenemedi, lütfen tekrar deneyin.")
+    norm = _ai_normalize_rfq(data)
+    usage = getattr(provider, "last_usage", None) or {}
+    remaining = max(0, AI_DAILY_LIMIT_PER_SME - (daily + 1))
+    _ai_log(db, "rfq_draft", provider.name, provider.model, parsed["input_type"], "ok", latency,
+            sme_id=sme.id, input_tokens=usage.get("input_tokens"), output_tokens=usage.get("output_tokens"))
+    return AiRfqDraftOut(remaining_daily_quota=remaining, **norm)
+
+
+@app.post("/api/public/magic/{token}/ai-draft-quote", response_model=AiQuoteDraftOut)
+def ai_draft_quote(token: str, raw_text: Optional[str] = Form(None), image: Optional[UploadFile] = File(None),
+                   db: Session = Depends(get_db)):
+    if not _ai_runtime_enabled():
+        raise HTTPException(status_code=503, detail="AI özelliği şu an aktif değil")
+    link = db.query(MagicLink).filter(MagicLink.token == token).first()
+    if not link:
+        raise HTTPException(status_code=404, detail="Geçersiz link")
+    if link.expires_at < utcnow():
+        raise HTTPException(status_code=403, detail="Bu bağlantının süresi dolmuş.")
+    if link.supplier is not None and link.supplier.is_active is False:
+        raise HTTPException(status_code=403, detail="Bu tedarikçi hesabı geçici olarak pasife alındı.")
+    rfq = db.query(Rfq).filter(Rfq.id == link.rfq_id).first()
+    if not rfq:
+        raise HTTPException(status_code=404, detail="RFQ bulunamadı")
+    if rfq.status != "open" or (rfq.deadline and rfq.deadline < utcnow()):
+        raise HTTPException(status_code=409, detail="Bu talep kapandığı için AI taslağı oluşturulamaz.")
+    parsed = _ai_parse_form_input(raw_text, image)
+    try:
+        provider = make_provider(AI_PROVIDER, AI_API_KEY, AI_MODEL, AI_TIMEOUT_SECONDS)
+    except Exception:
+        raise HTTPException(status_code=503, detail="AI özelliği şu an aktif değil")
+    now = utcnow()
+    month_start, day_start = _ai_period_starts(now)
+    monthly = _ai_count(db, month_start)
+    daily = _ai_count(db, day_start, scope="quote_draft", magic_link_id=link.id)
+    if _ai_quota_exceeded(monthly, daily, AI_MONTHLY_CALL_LIMIT, AI_DAILY_LIMIT_PER_MAGIC_LINK):
+        _ai_log(db, "quote_draft", provider.name, provider.model, parsed["input_type"],
+                "quota_exceeded", 0, sme_id=rfq.sme_id, magic_link_id=link.id)
+        raise HTTPException(status_code=429, detail="AI kullanım limitine ulaşıldı. Lütfen daha sonra tekrar deneyin.")
+    rfq_items = db.query(RfqItem).filter(RfqItem.rfq_id == rfq.id).all()
+    safe_items = [{"id": it.id, "product_name": it.product_name, "quantity": it.quantity, "unit": it.unit}
+                  for it in rfq_items]
+    started = time.monotonic()
+    try:
+        data = provider.extract_quote_draft(parsed["text"], parsed["image_bytes"], parsed["mime"], safe_items)
+    except AIProviderTimeout:
+        latency = int((time.monotonic() - started) * 1000)
+        _ai_log(db, "quote_draft", provider.name, provider.model, parsed["input_type"], "error", latency,
+                sme_id=rfq.sme_id, magic_link_id=link.id)
+        raise HTTPException(status_code=502, detail="AI şu anda yanıt vermiyor, lütfen biraz sonra tekrar deneyin.")
+    except AIInvalidJSON:
+        latency = int((time.monotonic() - started) * 1000)
+        _ai_log(db, "quote_draft", provider.name, provider.model, parsed["input_type"], "error", latency,
+                sme_id=rfq.sme_id, magic_link_id=link.id)
+        raise HTTPException(status_code=502, detail="AI yanıtı geçerli değil, lütfen tekrar deneyin.")
+    except AIInvalidOutput:
+        latency = int((time.monotonic() - started) * 1000)
+        _ai_log(db, "quote_draft", provider.name, provider.model, parsed["input_type"], "invalid_output", latency,
+                sme_id=rfq.sme_id, magic_link_id=link.id)
+        raise HTTPException(status_code=502, detail="AI yanıtı işlenemedi, lütfen tekrar deneyin.")
+    except AIExtractorError:
+        latency = int((time.monotonic() - started) * 1000)
+        _ai_log(db, "quote_draft", provider.name, provider.model, parsed["input_type"], "error", latency,
+                sme_id=rfq.sme_id, magic_link_id=link.id)
+        raise HTTPException(status_code=502, detail="AI yanıtı alınamadı, lütfen tekrar deneyin.")
+    except Exception:
+        latency = int((time.monotonic() - started) * 1000)
+        _ai_log(db, "quote_draft", provider.name, provider.model, parsed["input_type"], "error", latency,
+                sme_id=rfq.sme_id, magic_link_id=link.id)
+        raise HTTPException(status_code=502, detail="AI yanıtı alınamadı, lütfen tekrar deneyin.")
+    latency = int((time.monotonic() - started) * 1000)
+    if not isinstance(data, dict):
+        _ai_log(db, "quote_draft", provider.name, provider.model, parsed["input_type"], "invalid_output", latency,
+                sme_id=rfq.sme_id, magic_link_id=link.id)
+        raise HTTPException(status_code=502, detail="AI yanıtı işlenemedi, lütfen tekrar deneyin.")
+    norm = _ai_normalize_quote(data, rfq_items)
+    usage = getattr(provider, "last_usage", None) or {}
+    remaining = max(0, AI_DAILY_LIMIT_PER_MAGIC_LINK - (daily + 1))
+    _ai_log(db, "quote_draft", provider.name, provider.model, parsed["input_type"], "ok", latency,
+            sme_id=rfq.sme_id, magic_link_id=link.id,
+            input_tokens=usage.get("input_tokens"), output_tokens=usage.get("output_tokens"))
+    return AiQuoteDraftOut(remaining_daily_quota=remaining, **norm)
+
+
 @app.get("/hesapla", response_class=HTMLResponse)
 def hesapla_page():
     logger.info("calc_event event=hesapla_view")
@@ -8814,6 +9301,8 @@ for _tm_name in (
 ):
     globals()[_tm_name] = apply_theme(globals()[_tm_name])
 INDEX_HTML = apply_kobi_ui(INDEX_HTML)
+INDEX_HTML = apply_kobi_ai(INDEX_HTML)
+SUPPLIER_HTML = apply_supplier_ai(SUPPLIER_HTML)
 
 if __name__ == "__main__":
     import uvicorn
