@@ -1,6 +1,7 @@
 import os, re, secrets, hashlib, base64, hmac, json, time, struct, threading, tempfile, csv, io, urllib.request, urllib.error, urllib.parse
 from datetime import datetime, timedelta, timezone
-from typing import Optional, List
+from typing import Optional, List, Any
+from decimal import Decimal, ROUND_HALF_UP
 
 import jwt
 from fastapi import FastAPI, Depends, HTTPException, Request, UploadFile, File
@@ -11,6 +12,9 @@ from pydantic import BaseModel, EmailStr
 from sqlalchemy import (create_engine, Column, Integer, String, Float,
                         DateTime, ForeignKey, Text, Boolean, func)
 from sqlalchemy.orm import declarative_base, sessionmaker, Session, relationship
+
+from effective_cost import (calculate_effective_cost, to_decimal,
+                            MIN_RATE, MAX_RATE, MAX_AMOUNT)
 
 try:
     from pywebpush import webpush, WebPushException
@@ -1148,7 +1152,7 @@ def send_push_to(audience: str, user_key: str, title: str, body: str, link: str 
 
 
 # ---------- APP ----------
-APP_VERSION = "0.22.0"
+APP_VERSION = "0.23.0"
 CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", APP_BASE_URL).split(",") if o.strip()]
 app = FastAPI(title="TeklifMotoru API", version=APP_VERSION,
               docs_url=None, redoc_url=None, openapi_url=None)
@@ -4042,6 +4046,7 @@ async function openRfq(id) {
       const q = quoteById[s.quote_id] || {};
       const isWinner = !!(currentRfq.award && currentRfq.award.quote_id === s.quote_id);
       const card = h("div", { style: `border:1px solid ${isWinner ? "#10b981" : s.recommended ? "#60a5fa" : "#e2e8f0"};border-radius:14px;padding:14px;margin-bottom:12px;background:${isWinner ? "#f0fdf4" : s.recommended ? "#eff6ff" : "#ffffff"};` });
+      card.dataset.quoteId = s.quote_id;
       card.dataset.final = s.final_score;
       card.dataset.total = s.total;
       card.dataset.delivery = s.delivery_days;
@@ -4231,6 +4236,7 @@ async function openRfq(id) {
     ratingBox.appendChild(ratingSave);
     offerSection.appendChild(ratingBox);
   }
+  if (window.TMV023EnhanceOffer) { try { window.TMV023EnhanceOffer(id); } catch (e) {} }
   loadRfqs();
 }
 document.getElementById("supplier-form").onsubmit=async(e)=>{e.preventDefault();const cats=[...document.querySelectorAll(".sup-cat:checked")].map(c=>c.value);if(!cats.length){alert("Tedarikçi için en az bir kategori seçin.");return}try{await api("/suppliers",{method:"POST",body:JSON.stringify({name:document.getElementById("sup_name").value,email:document.getElementById("sup_email").value||null,phone:document.getElementById("sup_phone").value||null,categories:cats.join(",")})});e.target.reset();loadSuppliers()}catch(err){alert(err.message)}};
@@ -4813,6 +4819,254 @@ async function exportRfqCsv(id) {
   a.remove();
   URL.revokeObjectURL(url);
 }
+/* ===== TeklifMotoru v0.23.0-R1+ : Vade Düzeltmeli Nakit Maliyeti / Patron Özeti / Sonuç Geri Bildirimi ===== */
+(function () {
+  "use strict";
+  var RATE_KEY = "tmCashRate";
+
+  function getRate() {
+    var v = parseFloat(localStorage.getItem(RATE_KEY) || "4");
+    if (!isFinite(v)) v = 4;
+    return Math.min(10, Math.max(1, v));
+  }
+  function saveRate(v) {
+    try { localStorage.setItem(RATE_KEY, String(v)); } catch (e) {}
+  }
+  function fmtRate(v) {
+    return Number(v).toLocaleString("tr-TR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+  function fmtMoney(value) {
+    var s = String(value == null ? "0" : value);
+    var neg = s.charAt(0) === "-";
+    if (neg) s = s.slice(1);
+    var parts = s.split(".");
+    var whole = (parts[0] || "0").replace(/\B(?=(\d{3})+(?!\d))/g, ".");
+    var frac = ((parts[1] || "") + "00").slice(0, 2);
+    return (neg ? "-" : "") + whole + "," + frac;
+  }
+  function money(value) { return fmtMoney(value) + " TL"; }
+  function el(tag, css, text) {
+    var node = document.createElement(tag);
+    if (css) node.style.cssText = css;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+  function btn(label, css, handler) {
+    var b = el("button", css || "", label);
+    b.type = "button";
+    if (handler) b.addEventListener("click", handler);
+    return b;
+  }
+  function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
+    var ta = document.createElement("textarea");
+    ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand("copy"); } catch (e) {}
+    ta.remove();
+    return Promise.resolve();
+  }
+
+  function openPreview(title, text, waUrl) {
+    var old = document.getElementById("tmv023-preview");
+    if (old) old.remove();
+    var overlay = el("div", "position:fixed;inset:0;background:rgba(15,23,42,.55);z-index:2000;display:flex;align-items:center;justify-content:center;padding:16px;");
+    overlay.id = "tmv023-preview";
+    var card = el("div", "background:#fff;border-radius:16px;max-width:580px;width:100%;padding:18px;box-shadow:0 24px 60px rgba(15,23,42,.3);max-height:90vh;overflow:auto;");
+    card.setAttribute("role", "dialog");
+    card.setAttribute("aria-modal", "true");
+    card.appendChild(el("h3", "margin:0 0 8px;font-size:17px;", title));
+    var ta = document.createElement("textarea");
+    ta.value = text || "";
+    ta.style.cssText = "width:100%;min-height:180px;padding:10px;border:1px solid #cbd5e1;border-radius:10px;font-size:14px;line-height:1.5;resize:vertical;";
+    card.appendChild(ta);
+    card.appendChild(el("p", "font-size:12px;color:#64748b;margin:8px 0 12px;", "Otomatik gönderim yapılmaz. Metni gözden geçirip kendi WhatsApp’ınızdan gönderin. Rakiplerin adı ve kesin tutarı bu metinde yer almaz."));
+    var actions = el("div", "display:flex;gap:8px;flex-wrap:wrap;align-items:center;");
+    if (waUrl) {
+      actions.appendChild(btn("WhatsApp’ta Aç", "background:#16a34a;color:#fff;box-shadow:none;padding:10px 14px;font-size:13px;", function () { window.open(waUrl, "_blank", "noopener"); }));
+    } else {
+      actions.appendChild(el("span", "font-size:12px;color:#64748b;", "Telefon numarası yok; metni kopyalayıp iletebilirsiniz."));
+    }
+    var copyBtn = btn("Metni Kopyala", "background:#e2e8f0;color:#0f172a;box-shadow:none;padding:10px 14px;font-size:13px;", async function () {
+      try {
+        await copyText(ta.value);
+        copyBtn.textContent = "Kopyalandı ✓";
+        setTimeout(function () { copyBtn.textContent = "Metni Kopyala"; }, 1600);
+      } catch (e) {}
+    });
+    actions.appendChild(copyBtn);
+    actions.appendChild(btn("Kapat", "background:#fff;color:#334155;border:1px solid #cbd5e1;box-shadow:none;padding:10px 14px;font-size:13px;", function () {
+      overlay.remove();
+    }));
+    card.appendChild(actions);
+    overlay.appendChild(card);
+    overlay.addEventListener("click", function (ev) { if (ev.target === overlay) overlay.remove(); });
+    overlay.addEventListener("keydown", function (ev) { if (ev.key === "Escape") overlay.remove(); });
+    document.body.appendChild(overlay);
+  }
+
+  async function openFeedback(id, quoteId) {
+    try {
+      var rate = getRate().toFixed(2);
+      var data = await api("/rfqs/" + id + "/quotes/" + quoteId + "/loss-feedback?monthly_cost_pct=" + encodeURIComponent(rate));
+      openPreview("Sonuç Geri Bildirimi (Rakip Bilgisi Gizli)", data.message_text, data.whatsapp_share_url);
+    } catch (err) { alert(err.message || "Geri bildirim alınamadı"); }
+  }
+  async function openPatronSummary(id) {
+    try {
+      var rate = getRate().toFixed(2);
+      var data = await api("/rfqs/" + id + "/patron-summary?monthly_cost_pct=" + encodeURIComponent(rate));
+      if (!data.summary_text) { alert(data.warning_text || "Özet üretilemedi"); return; }
+      openPreview("Patron Özeti", data.summary_text, data.whatsapp_share_url);
+    } catch (err) { alert(err.message || "Özet alınamadı"); }
+  }
+
+  function metricRow(label, value) {
+    var line = el("div", "display:flex;justify-content:space-between;gap:12px;padding:4px 0;border-bottom:1px dashed #e2e8f0;font-size:13px;");
+    line.appendChild(el("span", "color:#64748b;", label));
+    line.appendChild(el("strong", "white-space:nowrap;", value));
+    return line;
+  }
+  function badge(text, css) {
+    return el("span", "display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:800;background:" + css + ";", text);
+  }
+
+  window.TMV023EnhanceOffer = function (id) {
+    var section = document.getElementById("offer-section");
+    if (!section || !currentRfq || currentRfq.id !== id) return;
+    if (section.dataset.tmv023 === "1") return;
+    section.dataset.tmv023 = "1";
+
+    var originalNodes = Array.prototype.slice.call(section.childNodes);
+    var weightedPane = el("div", "");
+    originalNodes.forEach(function (node) { weightedPane.appendChild(node); });
+
+    var tabBar = el("div", "display:flex;gap:4px;flex-wrap:wrap;margin:2px 0 12px;");
+    tabBar.setAttribute("role", "tablist");
+    var weightedBtn = btn("Ağırlıklı Puan", "background:#2563eb;color:#fff;box-shadow:none;padding:9px 13px;font-size:13px;border-radius:10px;");
+    var cashBtn = btn("Vade Düzeltmeli Nakit Maliyeti", "background:#e2e8f0;color:#334155;box-shadow:none;padding:9px 13px;font-size:13px;border-radius:10px;");
+    tabBar.appendChild(weightedBtn);
+    tabBar.appendChild(cashBtn);
+    var cashPane = el("div", "");
+    cashPane.hidden = true;
+
+    var rateBox = el("div", "display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:10px 12px;margin:0 0 10px;");
+    rateBox.appendChild(el("span", "font-size:13px;color:#334155;font-weight:700;", "Aylık finansman maliyeti"));
+    var slider = document.createElement("input");
+    slider.type = "range"; slider.min = "1"; slider.max = "10"; slider.step = "0.1";
+    slider.value = String(getRate());
+    slider.setAttribute("aria-label", "Aylık finansman maliyeti yüzdesi");
+    slider.style.cssText = "width:170px;max-width:42%;accent-color:#2563eb;margin:0;";
+    rateBox.appendChild(slider);
+    var rateVal = el("strong", "color:#1e3a8a;", "%" + fmtRate(getRate()));
+    rateBox.appendChild(rateVal);
+    cashPane.appendChild(rateBox);
+    cashPane.appendChild(el("p", "font-size:12px;color:#64748b;margin:0 0 10px;", "KDV hariç TL. Sıralama yalnızca tam, güncel, reddedilmemiş ve nakliyesi dahil teklifler üzerinden yapılır. Ağırlıklı puanlama görünümü değiştirilmedi."));
+    var cashTop = el("div", "display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:0 0 10px;");
+    var patronBtn = btn("Patron Özeti Paylaş (WhatsApp)", "background:#7c3aed;color:#fff;box-shadow:none;padding:9px 13px;font-size:13px;", function () { openPatronSummary(id); });
+    cashTop.appendChild(patronBtn);
+    cashPane.appendChild(cashTop);
+    var cashResults = el("div", "");
+    cashPane.appendChild(cashResults);
+
+    weightedBtn.addEventListener("click", function () {
+      weightedPane.hidden = false; cashPane.hidden = true;
+      weightedBtn.style.background = "#2563eb"; weightedBtn.style.color = "#fff";
+      cashBtn.style.background = "#e2e8f0"; cashBtn.style.color = "#334155";
+    });
+    cashBtn.addEventListener("click", function () {
+      weightedPane.hidden = true; cashPane.hidden = false;
+      cashBtn.style.background = "#2563eb"; cashBtn.style.color = "#fff";
+      weightedBtn.style.background = "#e2e8f0"; weightedBtn.style.color = "#334155";
+      if (!cashLoaded) loadCash();
+    });
+
+    var cashLoaded = false;
+    slider.addEventListener("input", function () { rateVal.textContent = "%" + fmtRate(slider.value); });
+    slider.addEventListener("change", function () {
+      saveRate(slider.value);
+      cashLoaded = false;
+      if (!cashPane.hidden) loadCash();
+    });
+
+    async function loadCash() {
+      cashLoaded = true;
+      cashResults.innerHTML = "";
+      cashResults.appendChild(el("p", "color:#64748b;font-size:13px;", "Hesaplanıyor..."));
+      try {
+        var data = await api("/rfqs/" + id + "/cash-comparison?monthly_cost_pct=" + encodeURIComponent(getRate().toFixed(2)));
+        renderCash(data);
+      } catch (err) {
+        cashLoaded = false;
+        cashResults.innerHTML = "";
+        cashResults.appendChild(el("p", "color:#991b1b;font-size:13px;", err.message || "Hesaplama alınamadı"));
+      }
+    }
+
+    function feedbackButton(quoteId) {
+      return btn("Sonuç Geri Bildirimi (Rakip Bilgisi Gizli)", "background:#fff;color:#334155;border:1px solid #cbd5e1;box-shadow:none;padding:8px 11px;font-size:12px;margin-top:8px;", function () { openFeedback(id, quoteId); });
+    }
+
+    function renderCash(data) {
+      cashResults.innerHTML = "";
+      var ranked = data.ranked_quotes || [];
+      var excluded = data.excluded_quotes || [];
+      if (!ranked.length && !excluded.length) {
+        cashResults.appendChild(el("p", "color:#64748b;", "Bu talep için henüz teklif yok."));
+        return;
+      }
+      cashResults.appendChild(el("h4", "margin:8px 0 8px;font-size:14px;", "Uygun Teklifler (" + ranked.length + ")"));
+      if (!ranked.length) cashResults.appendChild(el("p", "color:#64748b;font-size:13px;", "Sıralamaya uygun (tam, güncel, nakliye dahil) teklif bulunamadı."));
+      ranked.forEach(function (q) {
+        var card = el("div", "border:1px solid " + (q.is_awarded ? "#16a34a" : "#e2e8f0") + ";border-radius:12px;padding:12px;margin-bottom:10px;background:" + (q.is_awarded ? "#f0fdf4" : "#fff") + ";");
+        var head = el("div", "display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;align-items:center;");
+        var left = el("div", "");
+        left.appendChild(el("strong", "font-size:14px;", "#" + q.rank + " · " + q.supplier_name));
+        var badges = el("div", "display:flex;gap:5px;flex-wrap:wrap;margin-top:3px;");
+        badges.appendChild(badge(q.is_awarded ? "Kazanan" : "Uygun", q.is_awarded ? "#dcfce7;color:#166534" : "#dbeafe;color:#1e40af"));
+        if (q.payment_terms_days === 0) badges.appendChild(badge("Peşin", "#e2e8f0;color:#334155"));
+        left.appendChild(badges);
+        head.appendChild(left);
+        head.appendChild(el("strong", "font-size:17px;color:#1d4ed8;white-space:nowrap;", money(q.effective_cost_try)));
+        card.appendChild(head);
+        card.appendChild(metricRow("Kağıt üstündeki fiyat", money(q.nominal_try)));
+        card.appendChild(metricRow("Vade", q.payment_terms_days + " gün"));
+        card.appendChild(metricRow("Teslim", q.delivery_days + " gün"));
+        card.appendChild(metricRow("Vade avantajı", money(q.cash_advantage_try)));
+        if (currentRfq.award && !q.is_awarded) card.appendChild(feedbackButton(q.quote_id));
+        cashResults.appendChild(card);
+      });
+      if (excluded.length) {
+        cashResults.appendChild(el("h4", "margin:14px 0 8px;font-size:14px;", "Sıralamaya Dahil Edilmeyen Teklifler (" + excluded.length + ")"));
+        excluded.forEach(function (q) {
+          var card = el("div", "border:1px dashed #cbd5e1;border-radius:12px;padding:11px;margin-bottom:8px;background:#f8fafc;");
+          card.appendChild(el("strong", "font-size:13px;", q.supplier_name));
+          card.appendChild(el("div", "font-size:12px;color:#92400e;margin-top:4px;", q.exclusion_label || "Uygun değil"));
+          if (q.nominal_try) card.appendChild(el("div", "font-size:12px;color:#64748b;margin-top:3px;", "Kağıt üstündeki fiyat: " + money(q.nominal_try)));
+          if (currentRfq.award && !q.rejected) card.appendChild(feedbackButton(q.quote_id));
+          cashResults.appendChild(card);
+        });
+      }
+    }
+
+    section.appendChild(tabBar);
+    section.appendChild(weightedPane);
+    section.appendChild(cashPane);
+
+    if (currentRfq.award) {
+      var awardId = String(currentRfq.award.quote_id);
+      Array.prototype.forEach.call(section.querySelectorAll("[data-quote-id]"), function (card) {
+        if (String(card.getAttribute("data-quote-id")) === awardId) return;
+        if (card.querySelector("[data-tmv023-feedback]")) return;
+        var wrap = el("div", "margin-top:10px;");
+        var b = btn("Sonuç Geri Bildirimi (Rakip Bilgisi Gizli)", "background:#fff;color:#334155;border:1px solid #cbd5e1;box-shadow:none;padding:8px 11px;font-size:12px;", function () { openFeedback(id, card.getAttribute("data-quote-id")); });
+        b.setAttribute("data-tmv023-feedback", "1");
+        wrap.appendChild(b);
+        card.appendChild(wrap);
+      });
+    }
+  };
+})();
 if(token){try{showApp()}catch{logout()}}
 </script>
 <script>
@@ -7517,6 +7771,772 @@ MANIFEST = {
          'icons': [{'src': '/icon-192.png', 'sizes': '192x192', 'type': 'image/png'}]},
     ],
 }
+
+# ---------- v0.23.0-R1+ : public "Peşin mi Vadeli mi?" aracı ----------
+HESAPLA_HTML = r"""<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"/>
+<meta name="theme-color" content="#1e3a8a"/>
+<meta name="description" content="KDV hariç iki teklifi vade, nakliye ve aylık finansman maliyetine göre karşılaştırın. Hesap açmadan bugünkü nakit maliyetini görün."/>
+<link rel="manifest" href="/manifest.json"/>
+<link rel="apple-touch-icon" href="/icon-192.png"/>
+<link rel="icon" type="image/png" href="/icon-192.png"/>
+<title>Peşin mi Vadeli mi? — TeklifMotoru</title>
+<style>
+:root{--bg:#f4f7fb;--ink:#0f172a;--muted:#64748b;--brand:#2563eb;--brand-dark:#1e3a8a;--accent:#0d9488;--card:#fff;--line:#e2e8f0;--soft:#f8fafc;--danger:#dc2626;--radius:16px;--shadow:0 12px 32px rgba(15,23,42,.08)}
+*{box-sizing:border-box}
+body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;background:radial-gradient(circle at top left,#e0ecff 0,transparent 40%),var(--bg);color:var(--ink);line-height:1.55}
+a{color:var(--brand);text-decoration:none}a:hover{text-decoration:underline}
+.topbar{background:linear-gradient(135deg,#0f172a 0%,#1e3a8a 100%);color:#fff;padding:14px 20px;display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:10px;color:#fff;font-weight:800;font-size:20px}
+.brand-mark{width:34px;height:34px;border-radius:10px;background:linear-gradient(135deg,#38bdf8,#2dd4bf);color:#082f49;display:grid;place-items:center;font-weight:900}
+.topbar a{color:#bfdbfe;font-weight:600}
+main{max-width:980px;margin:0 auto;padding:26px 16px 60px}
+.hero{text-align:center;margin-bottom:20px}
+.hero h1{font-size:clamp(26px,5vw,38px);line-height:1.15;margin:0 0 10px;letter-spacing:-.02em}
+.hero p{color:var(--muted);max-width:720px;margin:0 auto;font-size:15px}
+.card{background:var(--card);padding:20px;border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow)}
+.offer-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.offer-head{display:flex;align-items:center;gap:8px;margin-bottom:10px}
+.offer-tag{width:30px;height:30px;border-radius:9px;background:#dbeafe;color:#1e40af;display:grid;place-items:center;font-weight:800}
+.field{margin-bottom:11px}
+label{display:block;font-size:12px;font-weight:700;color:#334155;margin-bottom:4px}
+input[type=number],input[type=text]{width:100%;padding:10px 11px;border:1px solid #cbd5e1;border-radius:10px;font-size:15px;background:#fff;color:var(--ink)}
+input:focus{outline:2px solid #93c5fd;outline-offset:1px;border-color:var(--brand)}
+.row2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.check{display:flex;align-items:center;gap:8px;font-size:14px;font-weight:600;color:#334155;margin:8px 0}
+.check input{width:18px;height:18px;accent-color:var(--brand)}
+.rate-box{margin-top:14px;padding:14px;border:1px solid var(--line);border-radius:12px;background:var(--soft)}
+.rate-top{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+.rate-value{font-weight:800;color:var(--brand-dark)}
+input[type=range]{width:100%;accent-color:var(--brand);margin:8px 0 2px}
+.note{font-size:12px;color:var(--muted);margin:4px 0 0}
+.actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}
+button{cursor:pointer;border:none;border-radius:11px;padding:12px 16px;font-size:14px;font-weight:800;box-shadow:0 8px 20px rgba(15,23,42,.12);transition:transform .12s ease,opacity .12s ease}
+button:hover{transform:translateY(-1px)}
+button:disabled{opacity:.6;cursor:not-allowed;transform:none}
+.btn-primary{background:linear-gradient(135deg,#2563eb,#1e3a8a);color:#fff}
+.btn-share{background:#16a34a;color:#fff}
+.btn-soft{background:#e2e8f0;color:#0f172a;box-shadow:none}
+.btn-ghost{background:#fff;color:#334155;border:1px solid #cbd5e1;box-shadow:none}
+.results{margin-top:18px}
+.result-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.result-card{border:1px solid var(--line);border-radius:14px;padding:15px;background:#fff}
+.result-card.win{border-color:#16a34a;background:#f0fdf4}
+.result-label{font-weight:800;font-size:15px;margin-bottom:8px;display:flex;justify-content:space-between;gap:8px;align-items:center}
+.metric{display:flex;justify-content:space-between;gap:12px;font-size:14px;padding:5px 0;border-bottom:1px dashed #e2e8f0}
+.metric:last-child{border-bottom:0}
+.metric strong{white-space:nowrap}
+.win-badge{font-size:11px;font-weight:800;background:#dcfce7;color:#166534;border-radius:999px;padding:2px 8px;white-space:nowrap}
+.summary{margin-top:14px;padding:14px 16px;border-radius:12px;background:#eff6ff;border:1px solid #bfdbfe;font-weight:600;color:#1e3a8a}
+.error{margin-top:14px;padding:12px 14px;border-radius:11px;background:#fef2f2;border:1px solid #fecaca;color:#991b1b;font-weight:600}
+.cta{margin-top:18px;display:flex;gap:10px;justify-content:center;flex-wrap:wrap}
+.foot{text-align:center;color:var(--muted);font-size:12px;margin-top:26px;padding:12px}
+@media (max-width:760px){.offer-grid,.result-grid{grid-template-columns:1fr}main{padding:18px 12px 50px}.card{padding:16px}.row2{grid-template-columns:1fr 1fr}}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="/"><span class="brand-mark">T</span><span>TeklifMotoru</span></a>
+  <div><a href="/kobi">KOBİ Paneli</a> &nbsp;·&nbsp; <a href="/">Ana Sayfa</a></div>
+</header>
+<main>
+  <section class="hero">
+    <h1>Peşin mi Vadeli mi?</h1>
+    <p>İki teklifi yalnızca fiyatına göre değil; vadesine, nakliyesine ve gecikmenin aylık maliyetine göre karşılaştırın. Hesap açmanız gerekmez.</p>
+  </section>
+  <section class="card" aria-label="Teklif karşılaştırma formu">
+    <form id="calc-form" novalidate>
+      <div class="offer-grid">
+        <div>
+          <div class="offer-head"><span class="offer-tag">A</span><strong>Teklif A</strong></div>
+          <div class="field"><label for="a-label">Teklif adı</label><input id="a-label" type="text" maxlength="60" value="Teklif A" autocomplete="off"/></div>
+          <div class="row2">
+            <div class="field"><label for="a-price">Fiyat (KDV hariç, TL)</label><input id="a-price" type="number" inputmode="decimal" min="0" step="0.01" placeholder="100000" required/></div>
+            <div class="field"><label for="a-days">Vade (gün)</label><input id="a-days" type="number" inputmode="numeric" min="0" max="365" step="1" value="0" required/></div>
+          </div>
+          <label class="check"><input id="a-ship-inc" type="checkbox" checked/> Nakliye fiyata dahil</label>
+          <div class="field" id="a-ship-wrap" hidden><label for="a-ship-amount">Nakliye tutarı (TL)</label><input id="a-ship-amount" type="number" inputmode="decimal" min="0" step="0.01" value="0"/></div>
+        </div>
+        <div>
+          <div class="offer-head"><span class="offer-tag">B</span><strong>Teklif B</strong></div>
+          <div class="field"><label for="b-label">Teklif adı</label><input id="b-label" type="text" maxlength="60" value="Teklif B" autocomplete="off"/></div>
+          <div class="row2">
+            <div class="field"><label for="b-price">Fiyat (KDV hariç, TL)</label><input id="b-price" type="number" inputmode="decimal" min="0" step="0.01" placeholder="106000" required/></div>
+            <div class="field"><label for="b-days">Vade (gün)</label><input id="b-days" type="number" inputmode="numeric" min="0" max="365" step="1" value="60" required/></div>
+          </div>
+          <label class="check"><input id="b-ship-inc" type="checkbox" checked/> Nakliye fiyata dahil</label>
+          <div class="field" id="b-ship-wrap" hidden><label for="b-ship-amount">Nakliye tutarı (TL)</label><input id="b-ship-amount" type="number" inputmode="decimal" min="0" step="0.01" value="0"/></div>
+        </div>
+      </div>
+      <div class="rate-box">
+        <div class="rate-top"><label for="rate" style="margin:0;">Aylık finansman maliyeti</label><span class="rate-value" id="rate-value">%4,00</span></div>
+        <input id="rate" type="range" min="1" max="10" step="0.1" value="4" aria-label="Aylık finansman maliyeti yüzdesi"/>
+        <p class="note">Kendi aylık ticari kredi veya mevduat getirinize göre ayarlayın (KDV hariç TL).</p>
+      </div>
+      <div class="actions">
+        <button type="submit" class="btn-primary" id="calc-btn">Karşılaştır</button>
+        <button type="button" class="btn-ghost" id="reset-btn">Sıfırla</button>
+      </div>
+    </form>
+    <div id="error" class="error" role="alert" hidden></div>
+    <section class="results" id="results" aria-live="polite" hidden>
+      <div class="result-grid" id="result-grid"></div>
+      <div class="summary" id="summary"></div>
+      <div class="actions">
+        <button type="button" class="btn-share" id="share-btn">Sonucu WhatsApp’ta Paylaş</button>
+        <button type="button" class="btn-soft" id="copy-btn">Özeti Kopyala</button>
+      </div>
+    </section>
+  </section>
+  <div class="cta">
+    <a class="btn-primary" style="display:inline-block;padding:12px 16px;border-radius:11px;color:#fff;font-weight:800;box-shadow:0 8px 20px rgba(15,23,42,.12);" href="/kobi">Tüm Tedarikçilerinden Teklif Topla → Ücretsiz Başla</a>
+  </div>
+  <footer class="foot"><a href="/kvkk">KVKK</a> · <a href="/gizlilik">Gizlilik</a> · <a href="/kullanim-sartlari">Kullanım Şartları</a></footer>
+</main>
+<script>
+(function () {
+  var form = document.getElementById("calc-form");
+  var results = document.getElementById("results");
+  var errorBox = document.getElementById("error");
+  var grid = document.getElementById("result-grid");
+  var summary = document.getElementById("summary");
+  var rateInput = document.getElementById("rate");
+  var rateValue = document.getElementById("rate-value");
+  var calcBtn = document.getElementById("calc-btn");
+  var shareBtn = document.getElementById("share-btn");
+  var copyBtn = document.getElementById("copy-btn");
+  var last = null;
+
+  function fmtMoney(value) {
+    var s = String(value == null ? "0" : value);
+    var neg = s.charAt(0) === "-";
+    if (neg) s = s.slice(1);
+    var parts = s.split(".");
+    var whole = (parts[0] || "0").replace(/\B(?=(\d{3})+(?!\d))/g, ".");
+    var frac = ((parts[1] || "") + "00").slice(0, 2);
+    return (neg ? "-" : "") + whole + "," + frac;
+  }
+  function fmtRate(v) {
+    return Number(v).toLocaleString("tr-TR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+  function syncShip(which) {
+    var inc = document.getElementById(which + "-ship-inc");
+    var wrap = document.getElementById(which + "-ship-wrap");
+    if (wrap) wrap.hidden = inc.checked;
+  }
+  ["a", "b"].forEach(function (which) {
+    var inc = document.getElementById(which + "-ship-inc");
+    if (inc) inc.addEventListener("change", function () { syncShip(which); });
+    syncShip(which);
+  });
+  function updateRate() { rateValue.textContent = "%" + fmtRate(rateInput.value); }
+  rateInput.addEventListener("input", updateRate);
+  updateRate();
+  function readOffer(which) {
+    var price = document.getElementById(which + "-price").value;
+    var days = document.getElementById(which + "-days").value;
+    var included = document.getElementById(which + "-ship-inc").checked;
+    var shipping = included ? "0" : document.getElementById(which + "-ship-amount").value;
+    if (price === "" || days === "") throw new Error("Lütfen iki teklifin fiyatını ve vadesini girin.");
+    return {
+      label: document.getElementById(which + "-label").value || (which === "a" ? "Teklif A" : "Teklif B"),
+      price_try: String(price),
+      payment_terms_days: parseInt(days, 10),
+      shipping_included: included,
+      shipping_amount_try: String(shipping === "" ? "0" : shipping)
+    };
+  }
+  function errorMessage(err) {
+    return err && err.message ? err.message : "İstek başarısız";
+  }
+  function render(data) {
+    last = data;
+    grid.innerHTML = "";
+    [["A", data.offer_a], ["B", data.offer_b]].forEach(function (pair) {
+      var key = pair[0], offer = pair[1];
+      var card = document.createElement("div");
+      card.className = "result-card" + (data.winner === key ? " win" : "");
+      var head = document.createElement("div");
+      head.className = "result-label";
+      var name = document.createElement("span");
+      name.textContent = offer.label;
+      head.appendChild(name);
+      if (data.winner === key) {
+        var badge = document.createElement("span");
+        badge.className = "win-badge";
+        badge.textContent = "Bugünkü nakitte daha avantajlı";
+        head.appendChild(badge);
+      }
+      card.appendChild(head);
+      [["Kağıt üstündeki fiyat", fmtMoney(offer.nominal_try) + " TL"],
+       ["Bugünkü nakit maliyeti", fmtMoney(offer.effective_cost_try) + " TL"],
+       ["Vade avantajı", fmtMoney(offer.cash_advantage_try) + " TL"]].forEach(function (row) {
+        var line = document.createElement("div");
+        line.className = "metric";
+        var label = document.createElement("span");
+        label.textContent = row[0];
+        var val = document.createElement("strong");
+        val.textContent = row[1];
+        line.appendChild(label); line.appendChild(val); card.appendChild(line);
+      });
+      grid.appendChild(card);
+    });
+    summary.textContent = data.summary_text || "";
+    results.hidden = false;
+    errorBox.hidden = true;
+  }
+  form.addEventListener("submit", async function (ev) {
+    ev.preventDefault();
+    errorBox.hidden = true;
+    results.hidden = true;
+    calcBtn.disabled = true;
+    calcBtn.textContent = "Hesaplanıyor...";
+    try {
+      var payload = {
+        monthly_cost_pct: String(rateInput.value),
+        offer_a: readOffer("a"),
+        offer_b: readOffer("b")
+      };
+      var res = await fetch("/api/public/effective-cost-calc", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      var text = await res.text();
+      var data = {};
+      try { data = JSON.parse(text); } catch (e) { data = { detail: text }; }
+      if (!res.ok) {
+        var msg = Array.isArray(data.detail) ? data.detail.map(function (x) { return x.msg || ""; }).join("; ") : (data.detail || "İstek başarısız");
+        throw new Error(msg);
+      }
+      render(data);
+    } catch (err) {
+      errorBox.textContent = errorMessage(err);
+      errorBox.hidden = false;
+    } finally {
+      calcBtn.disabled = false;
+      calcBtn.textContent = "Karşılaştır";
+    }
+  });
+  document.getElementById("reset-btn").addEventListener("click", function () {
+    form.reset();
+    document.getElementById("a-label").value = "Teklif A";
+    document.getElementById("b-label").value = "Teklif B";
+    document.getElementById("a-price").value = "";
+    document.getElementById("b-price").value = "";
+    document.getElementById("a-days").value = "0";
+    document.getElementById("b-days").value = "60";
+    document.getElementById("rate").value = "4";
+    syncShip("a"); syncShip("b"); updateRate();
+    results.hidden = true; errorBox.hidden = true; last = null;
+  });
+  function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
+    var ta = document.createElement("textarea");
+    ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand("copy"); } catch (e) {}
+    ta.remove();
+    return Promise.resolve();
+  }
+  shareBtn.addEventListener("click", function () {
+    if (last && last.whatsapp_share_url) window.open(last.whatsapp_share_url, "_blank", "noopener");
+  });
+  copyBtn.addEventListener("click", async function () {
+    if (!last) return;
+    try {
+      await copyText(last.summary_text + "\n" + last.whatsapp_share_url.replace("https://wa.me/?text=", ""));
+      copyBtn.textContent = "Kopyalandı ✓";
+      setTimeout(function () { copyBtn.textContent = "Özeti Kopyala"; }, 1600);
+    } catch (e) {}
+  });
+})();
+</script>
+</body>
+</html>"""
+
+
+class EffectiveCostOfferIn(BaseModel):
+    label: Any = None
+    price_try: Any = None
+    payment_terms_days: Any = None
+    shipping_included: Any = None
+    shipping_amount_try: Any = "0"
+
+
+class EffectiveCostCalcIn(BaseModel):
+    monthly_cost_pct: Any = "4.00"
+    offer_a: EffectiveCostOfferIn
+    offer_b: EffectiveCostOfferIn
+
+
+def _v023_rate(raw) -> Decimal:
+    try:
+        rate = to_decimal(raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    if rate < MIN_RATE or rate > MAX_RATE:
+        raise HTTPException(status_code=422, detail="Aylık finansman oranı %1-%10 arasında olmalıdır")
+    return rate
+
+
+def _v023_rate_str(rate: Decimal) -> str:
+    return f"{rate.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):.2f}"
+
+
+def _v023_rate_tr(rate: Decimal) -> str:
+    return _v023_rate_str(rate).replace(".", ",")
+
+
+def _v023_fmt_money(value) -> str:
+    d = to_decimal(value).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    s = f"{d:,.2f}"
+    return s.replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def _v023_parse_public_offer(data: EffectiveCostOfferIn, fallback_label: str) -> dict:
+    raw_label = data.label
+    if raw_label is None or (isinstance(raw_label, str) and not raw_label.strip()):
+        label = fallback_label
+    elif isinstance(raw_label, str):
+        label = raw_label.strip()
+    else:
+        raise HTTPException(status_code=422, detail="Teklif adı metin olmalıdır")
+    if len(label) > 60:
+        raise HTTPException(status_code=422, detail="Teklif adı en fazla 60 karakter olabilir")
+    try:
+        price = to_decimal(data.price_try)
+        if price < 0 or price > MAX_AMOUNT:
+            raise ValueError("Fiyat geçerli aralık dışında")
+        days = data.payment_terms_days
+        if isinstance(days, bool) or not isinstance(days, int):
+            raise ValueError("Vade tam sayı olmalıdır")
+        if days < 0 or days > 365:
+            raise ValueError("Vade 0-365 gün arasında olmalıdır")
+        if not isinstance(data.shipping_included, bool):
+            raise ValueError("Nakliye dahil alanı true/false olmalıdır")
+        shipping_amount = Decimal("0")
+        if not data.shipping_included:
+            shipping_amount = to_decimal(data.shipping_amount_try)
+            if shipping_amount < 0 or shipping_amount > MAX_AMOUNT:
+                raise ValueError("Nakliye tutarı geçerli aralık dışında")
+        nominal = price + (Decimal("0") if data.shipping_included else shipping_amount)
+        if nominal > MAX_AMOUNT:
+            raise ValueError("Toplam tutar geçerli aralık dışında")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    return {"label": label, "nominal": nominal, "payment_terms_days": days,
+            "shipping_included": data.shipping_included, "shipping_amount": shipping_amount}
+
+
+@app.post("/api/public/effective-cost-calc")
+def public_effective_cost_calc(data: EffectiveCostCalcIn):
+    rate = _v023_rate(data.monthly_cost_pct)
+    offer_a = _v023_parse_public_offer(data.offer_a, "Teklif A")
+    offer_b = _v023_parse_public_offer(data.offer_b, "Teklif B")
+    try:
+        calc_a = calculate_effective_cost(offer_a["nominal"], offer_a["payment_terms_days"], rate)
+        calc_b = calculate_effective_cost(offer_b["nominal"], offer_b["payment_terms_days"], rate)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    eff_a = to_decimal(calc_a["effective_cost_try"])
+    eff_b = to_decimal(calc_b["effective_cost_try"])
+    nom_a = to_decimal(calc_a["nominal_try"])
+    nom_b = to_decimal(calc_b["nominal_try"])
+    if eff_a < eff_b:
+        winner = "A"
+    elif eff_b < eff_a:
+        winner = "B"
+    else:
+        winner = "EQUAL"
+    nominal_diff = (nom_a - nom_b).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    effective_diff = (eff_a - eff_b).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    winner_advantage = abs(effective_diff)
+    rate_tr = _v023_rate_tr(rate)
+    summary = f"Aylık %{rate_tr} finansman maliyeti varsayımıyla (KDV hariç): "
+    if winner == "EQUAL":
+        summary += "İki teklif bugünkü nakit maliyetinde eşit."
+    else:
+        winner_offer = offer_a if winner == "A" else offer_b
+        other_offer = offer_b if winner == "A" else offer_a
+        winner_label = winner_offer["label"]
+        other_label = other_offer["label"]
+        if nom_a != nom_b:
+            cheaper_nominal = offer_a if nom_a < nom_b else offer_b
+            if cheaper_nominal is not winner_offer:
+                diff_nom = (nom_a - nom_b).copy_abs().quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                summary += (f"Kağıt üstünde {cheaper_nominal['label']} {_v023_fmt_money(diff_nom)} TL ucuz; "
+                            f"ancak vade/nakliye hesaba katıldığında {winner_label} bugünkü nakitte "
+                            f"{_v023_fmt_money(winner_advantage)} TL daha avantajlı.")
+            else:
+                summary += (f"{winner_label} bugünkü nakit maliyetinde {_v023_fmt_money(winner_advantage)} TL daha avantajlı.")
+        else:
+            summary += (f"{winner_label} bugünkü nakit maliyetinde {_v023_fmt_money(winner_advantage)} TL daha avantajlı.")
+    share_text = summary + "\n" + APP_BASE_URL + "/hesapla"
+    return {
+        "monthly_cost_pct": _v023_rate_str(rate),
+        "basis": "TRY_EXCL_VAT",
+        "offer_a": {"label": offer_a["label"], **calc_a},
+        "offer_b": {"label": offer_b["label"], **calc_b},
+        "winner": winner,
+        "nominal_diff_try": f"{nominal_diff:.2f}",
+        "effective_diff_try": f"{effective_diff:.2f}",
+        "winner_advantage_try": f"{winner_advantage:.2f}",
+        "summary_text": summary,
+        "whatsapp_share_url": "https://wa.me/?text=" + urllib.parse.quote(share_text),
+    }
+
+
+@app.get("/hesapla", response_class=HTMLResponse)
+def hesapla_page():
+    return HESAPLA_HTML
+
+
+# ---------- v0.23.0-R1+ : Aşama 2 (salt okunur, sıfır migration) ----------
+V023_EXCLUSION_LABELS = {
+    "rejected": "Reddedildi",
+    "expired": "Süresi Doldu",
+    "incomplete": "Eksik Kalemli",
+    "duplicate_item": "Mükerrer Ürün Satırı",
+    "invalid_value": "Geçersiz Fiyat/Miktar",
+    "invalid_terms": "Geçersiz Vade",
+    "shipping_excluded": "Nakliye Hariç — Sıralamaya Dahil Edilmedi",
+}
+
+
+def _v023_require_rfq(db: Session, rfq_id: int, sme: Sme) -> Rfq:
+    rfq = db.query(Rfq).filter(Rfq.id == rfq_id, Rfq.sme_id == sme.id).first()
+    if not rfq:
+        raise HTTPException(status_code=404, detail="RFQ bulunamadı")
+    return rfq
+
+
+def _v023_eval_quote(db: Session, quote: Quote, rfq_item_ids: set,
+                     items_by_id: dict, rejected_ids: set, rate: Decimal) -> dict:
+    qis = db.query(QuoteItem).filter(QuoteItem.quote_id == quote.id).all()
+    priced_ids = [qi.rfq_item_id for qi in qis]
+    priced_set = set(priced_ids)
+    duplicate_item = len(priced_ids) != len(priced_set)
+    missing_item_ids = sorted(rfq_item_ids - priced_set)
+    extra_item_ids = sorted(priced_set - rfq_item_ids)
+    is_complete = priced_set == rfq_item_ids
+    rejected = quote.id in rejected_ids
+    expired = bool(quote.valid_until and quote.valid_until < utcnow())
+    reasons = []
+    if rejected:
+        reasons.append("rejected")
+    if expired:
+        reasons.append("expired")
+    if not is_complete:
+        reasons.append("incomplete")
+    if duplicate_item:
+        reasons.append("duplicate_item")
+
+    values_valid = True
+    total = Decimal("0")
+    for qi in qis:
+        item = items_by_id.get(qi.rfq_item_id)
+        try:
+            price = to_decimal(qi.unit_price)
+            if item is None:
+                raise ValueError("Ürün satırı bulunamadı")
+            quantity = to_decimal(item.quantity)
+            if price <= 0 or quantity <= 0:
+                raise ValueError("Fiyat veya miktar sıfır/negatif")
+        except ValueError:
+            values_valid = False
+            break
+        total += price * quantity
+    if total > MAX_AMOUNT:
+        values_valid = False
+    if not values_valid:
+        reasons.append("invalid_value")
+
+    terms = quote.payment_terms_days
+    terms_valid = (isinstance(terms, int) and not isinstance(terms, bool)
+                   and 0 <= terms <= 365)
+    if not terms_valid:
+        reasons.append("invalid_terms")
+    shipping_excluded = not bool(quote.shipping_included)
+    if shipping_excluded:
+        reasons.append("shipping_excluded")
+
+    nominal_try = effective_cost_try = cash_advantage_try = None
+    if values_valid and is_complete and not duplicate_item and terms_valid:
+        try:
+            calc = calculate_effective_cost(total, terms, rate)
+            nominal_try = calc["nominal_try"]
+            effective_cost_try = calc["effective_cost_try"]
+            cash_advantage_try = calc["cash_advantage_try"]
+        except ValueError:
+            values_valid = False
+            if "invalid_value" not in reasons:
+                reasons.append("invalid_value")
+
+    eligible = (not rejected and not expired and is_complete and not duplicate_item
+                and values_valid and terms_valid and not shipping_excluded)
+    supplier_name = quote.supplier.name if quote.supplier else "Tedarikçi"
+    return {
+        "quote_id": quote.id,
+        "supplier_id": quote.supplier_id,
+        "supplier_name": supplier_name,
+        "payment_terms_days": terms,
+        "delivery_days": quote.delivery_days,
+        "shipping_included": bool(quote.shipping_included),
+        "nominal_try": nominal_try,
+        "effective_cost_try": effective_cost_try,
+        "cash_advantage_try": cash_advantage_try,
+        "is_complete": is_complete,
+        "missing_item_ids": missing_item_ids,
+        "extra_item_ids": extra_item_ids,
+        "duplicate_item": duplicate_item,
+        "expired": expired,
+        "rejected": rejected,
+        "invalid_terms": not terms_valid,
+        "shipping_excluded": shipping_excluded,
+        "eligible": eligible,
+        "exclusion_reasons": reasons,
+        "exclusion_label": " · ".join(V023_EXCLUSION_LABELS.get(r, r) for r in reasons),
+    }
+
+
+def _v023_evaluate_rfq_quotes(db: Session, rfq: Rfq, rate: Decimal) -> list:
+    items = db.query(RfqItem).filter(RfqItem.rfq_id == rfq.id).all()
+    items_by_id = {it.id: it for it in items}
+    rfq_item_ids = set(items_by_id.keys())
+    rejected_ids = {row[0] for row in db.query(QuoteRejection.quote_id).filter(
+        QuoteRejection.rfq_id == rfq.id).all()}
+    quotes = db.query(Quote).filter(Quote.rfq_id == rfq.id).order_by(Quote.id.asc()).all()
+    return [_v023_eval_quote(db, q, rfq_item_ids, items_by_id, rejected_ids, rate)
+            for q in quotes]
+
+
+def _v023_quote_short(e: dict) -> dict:
+    return {
+        "quote_id": e["quote_id"],
+        "supplier_id": e["supplier_id"],
+        "supplier_name": e["supplier_name"],
+        "payment_terms_days": e["payment_terms_days"],
+        "delivery_days": e["delivery_days"],
+        "shipping_included": e["shipping_included"],
+        "nominal_try": e["nominal_try"],
+        "effective_cost_try": e["effective_cost_try"],
+        "cash_advantage_try": e["cash_advantage_try"],
+    }
+
+
+def _v023_terms_text(days) -> str:
+    if days == 0:
+        return "Peşin"
+    return f"{days} gün vade"
+
+
+@app.get("/api/rfqs/{rfq_id}/cash-comparison")
+def cash_comparison(rfq_id: int, monthly_cost_pct: str = "4.00",
+                    sme: Sme = Depends(get_current_sme), db: Session = Depends(get_db)):
+    rate = _v023_rate(monthly_cost_pct)
+    rfq = _v023_require_rfq(db, rfq_id, sme)
+    award = db.query(Award).filter(Award.rfq_id == rfq.id).first()
+    award_quote_id = award.quote_id if award else None
+    evals = _v023_evaluate_rfq_quotes(db, rfq, rate)
+    eligible = [e for e in evals if e["eligible"]]
+    eligible.sort(key=lambda e: (to_decimal(e["effective_cost_try"]),
+                                 to_decimal(e["nominal_try"]), e["quote_id"]))
+    ranked = []
+    for idx, e in enumerate(eligible, start=1):
+        row = _v023_quote_short(e)
+        row["rank"] = idx
+        row["is_awarded"] = (e["quote_id"] == award_quote_id)
+        ranked.append(row)
+    excluded = []
+    for e in sorted([x for x in evals if not x["eligible"]], key=lambda x: x["quote_id"]):
+        row = {
+            "quote_id": e["quote_id"],
+            "supplier_id": e["supplier_id"],
+            "supplier_name": e["supplier_name"],
+            "payment_terms_days": e["payment_terms_days"],
+            "delivery_days": e["delivery_days"],
+            "shipping_included": e["shipping_included"],
+            "is_complete": e["is_complete"],
+            "missing_item_ids": e["missing_item_ids"],
+            "expired": e["expired"],
+            "rejected": e["rejected"],
+            "nominal_try": e["nominal_try"],
+            "effective_cost_try": e["effective_cost_try"],
+            "exclusion_reasons": e["exclusion_reasons"],
+            "exclusion_label": e["exclusion_label"],
+            "is_awarded": (e["quote_id"] == award_quote_id),
+        }
+        excluded.append(row)
+    return {
+        "rfq_id": rfq.id,
+        "monthly_cost_pct": _v023_rate_str(rate),
+        "basis": "TRY_EXCL_VAT",
+        "eligible_count": len(eligible),
+        "ranked_quotes": ranked,
+        "excluded_quotes": excluded,
+    }
+
+
+@app.get("/api/rfqs/{rfq_id}/patron-summary")
+def patron_summary(rfq_id: int, monthly_cost_pct: str = "4.00",
+                   sme: Sme = Depends(get_current_sme), db: Session = Depends(get_db)):
+    rate = _v023_rate(monthly_cost_pct)
+    rfq = _v023_require_rfq(db, rfq_id, sme)
+    award = db.query(Award).filter(Award.rfq_id == rfq.id).first()
+    award_quote_id = award.quote_id if award else None
+    evals = _v023_evaluate_rfq_quotes(db, rfq, rate)
+    eligible = [e for e in evals if e["eligible"]]
+    mode = "post_award" if award else "pre_award"
+    awarded = next((e for e in evals if e["quote_id"] == award_quote_id), None) if award else None
+    comparable = bool(mode == "post_award" and awarded and awarded["eligible"])
+    best = min(eligible, key=lambda e: (to_decimal(e["effective_cost_try"]), e["quote_id"])) if eligible else None
+    max_nominal = max(eligible, key=lambda e: (to_decimal(e["nominal_try"]), -e["quote_id"])) if eligible else None
+    max_effective = max(eligible, key=lambda e: (to_decimal(e["effective_cost_try"]), -e["quote_id"])) if eligible else None
+    warning_text = None
+    if not eligible:
+        warning_text = "Karşılaştırmaya uygun (tam, güncel ve nakliye dahil) teklif bulunamadı."
+    elif mode == "post_award" and not comparable:
+        if awarded is None:
+            warning_text = "Kazanan teklif kaydı bulunamadığı için vade düzeltmeli nakit kıyası yapılamadı."
+        else:
+            detail = awarded["exclusion_label"] or "uygun değil"
+            warning_text = ("Kazanan teklif eksik kalemli/nakliye hariç olduğu için "
+                            f"vade düzeltmeli nakit kıyası yapılamadı ({detail}).")
+    nominal_savings = None
+    cash_savings = None
+    selected_differs = None
+    if comparable:
+        nominal_savings = max(Decimal("0"), to_decimal(max_nominal["nominal_try"]) - to_decimal(awarded["nominal_try"]))
+        cash_savings = max(Decimal("0"), to_decimal(max_effective["effective_cost_try"]) - to_decimal(awarded["effective_cost_try"]))
+        nominal_savings = f"{nominal_savings.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):.2f}"
+        cash_savings = f"{cash_savings.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):.2f}"
+        selected_differs = bool(best and awarded["quote_id"] != best["quote_id"])
+    summary_text = None
+    rate_tr = _v023_rate_tr(rate)
+    if eligible:
+        date_txt = (utcnow() + timedelta(hours=3)).strftime("%d.%m.%Y")
+        lines = [
+            f"{rfq.title} Satın Alma Özeti",
+            f"Tarih: {date_txt} · Aylık %{rate_tr} finansman maliyeti varsayımıyla (KDV hariç TL).",
+            f"{len(eligible)} uygun teklif incelendi.",
+            f"En düşük nakit maliyeti: {best['supplier_name']} — {_v023_fmt_money(best['effective_cost_try'])} TL ({_v023_terms_text(best['payment_terms_days'])}).",
+        ]
+        if mode == "post_award" and comparable:
+            lines.append(f"Seçilen: {awarded['supplier_name']} — {_v023_fmt_money(awarded['nominal_try'])} TL ({_v023_terms_text(awarded['payment_terms_days'])}).")
+            lines.append(f"Nominal avantaj (en yüksek nominal teklife göre): {_v023_fmt_money(nominal_savings)} TL.")
+            lines.append(f"Nakit avantaj (en yüksek efektif maliyetli teklife göre): {_v023_fmt_money(cash_savings)} TL.")
+        elif mode == "post_award":
+            lines.append(f"Seçilen teklif vade düzeltmeli kıyas dışı: {warning_text}")
+        else:
+            lines.append("Kazanan henüz seçilmedi.")
+        summary_text = "\n".join(lines)
+    share_url = None
+    if summary_text:
+        share_url = "https://wa.me/?text=" + urllib.parse.quote(summary_text + "\n" + APP_BASE_URL + "/kobi")
+    return {
+        "rfq_id": rfq.id,
+        "mode": mode,
+        "comparable": comparable,
+        "monthly_cost_pct": _v023_rate_str(rate),
+        "basis": "TRY_EXCL_VAT",
+        "evaluated_quote_count": len(eligible),
+        "best_cash_quote": _v023_quote_short(best) if best else None,
+        "max_nominal_quote": _v023_quote_short(max_nominal) if max_nominal else None,
+        "max_effective_quote": _v023_quote_short(max_effective) if max_effective else None,
+        "awarded_quote": _v023_quote_short(awarded) if awarded else None,
+        "selected_differs_from_cheapest": selected_differs,
+        "nominal_savings_vs_highest_try": nominal_savings,
+        "cash_savings_vs_highest_try": cash_savings,
+        "warning_text": warning_text,
+        "summary_text": summary_text,
+        "whatsapp_share_url": share_url,
+    }
+
+
+def _v023_whatsapp_phone(phone) -> Optional[str]:
+    digits = re.sub(r"\D", "", phone or "")
+    if len(digits) == 11 and digits.startswith("05"):
+        digits = "90" + digits[1:]
+    elif len(digits) == 10 and digits.startswith("5"):
+        digits = "90" + digits
+    elif len(digits) == 12 and digits.startswith("905"):
+        pass
+    else:
+        return None
+    return digits
+
+
+@app.get("/api/rfqs/{rfq_id}/quotes/{quote_id}/loss-feedback")
+def loss_feedback(rfq_id: int, quote_id: int, monthly_cost_pct: str = "4.00",
+                  sme: Sme = Depends(get_current_sme), db: Session = Depends(get_db)):
+    rate = _v023_rate(monthly_cost_pct)
+    rfq = _v023_require_rfq(db, rfq_id, sme)
+    award = db.query(Award).filter(Award.rfq_id == rfq.id).first()
+    if not award:
+        raise HTTPException(status_code=400, detail="Bu talep için henüz kazanan seçilmedi")
+    evals = _v023_evaluate_rfq_quotes(db, rfq, rate)
+    loser = next((e for e in evals if e["quote_id"] == quote_id), None)
+    if not loser:
+        raise HTTPException(status_code=404, detail="Teklif bulunamadı")
+    if quote_id == award.quote_id:
+        raise HTTPException(status_code=400, detail="Kazanan teklif için kayıp geri bildirimi üretilemez")
+    if loser["rejected"]:
+        raise HTTPException(status_code=400, detail="Reddedilen teklif için kayıp geri bildirimi üretilemez")
+    winner = next((e for e in evals if e["quote_id"] == award.quote_id), None)
+    if not winner:
+        raise HTTPException(status_code=400, detail="Kazanan teklif kaydı bulunamadı")
+    rate_tr = _v023_rate_tr(rate)
+    supplier_name = loser["supplier_name"]
+    title = rfq.title
+    reason_code = "neutral_other"
+    pct_delta_band = None
+    both_eligible = bool(winner["eligible"] and loser["eligible"])
+    generic = (f"Merhaba {supplier_name}, {title} talebimize teklifiniz için teşekkür ederiz. "
+               "Bu alımda başka bir teklif tercih edildi. Bir sonraki talebimizde tekrar çalışmak isteriz.")
+    message = generic
+    if both_eligible:
+        win_eff = to_decimal(winner["effective_cost_try"])
+        lose_eff = to_decimal(loser["effective_cost_try"])
+        if win_eff > 0 and lose_eff > win_eff:
+            delta_pct = ((lose_eff - win_eff) / win_eff) * Decimal("100")
+            if to_decimal(loser["nominal_try"]) <= to_decimal(winner["nominal_try"]):
+                reason_code = "term_disadvantage"
+                message = (f"Merhaba {supplier_name}, {title} talebimize teklifiniz için teşekkür ederiz. "
+                           f"Toplam teklifiniz rekabetçiydi ancak vade koşulları (aylık %{rate_tr} finansman maliyeti varsayımıyla) "
+                           "nedeniyle bu alımda başka bir teklif tercih edildi. Bir sonraki talebimizde tekrar çalışmak isteriz.")
+            else:
+                reason_code = "price_high"
+                if delta_pct <= Decimal("3"):
+                    pct_delta_band = "%1–%3"
+                elif delta_pct <= Decimal("5"):
+                    pct_delta_band = "%3–%5"
+                elif delta_pct <= Decimal("10"):
+                    pct_delta_band = "%5–%10"
+                else:
+                    pct_delta_band = "%10 üzeri"
+                message = (f"Merhaba {supplier_name}, {title} talebimize teklifiniz için teşekkür ederiz. "
+                           f"Bu alımda toplam teklifiniz (aylık %{rate_tr} finansman maliyeti varsayımıyla) "
+                           f"tercih edilen koşula göre yaklaşık {pct_delta_band} yüksek kaldığı için değerlendiremedik. "
+                           "Bir sonraki talebimizde tekrar görüşmek isteriz.")
+        elif win_eff > 0:
+            message = (f"Merhaba {supplier_name}, {title} talebimize teklifiniz için teşekkür ederiz. "
+                       "Bu alımda teslimat ve diğer değerlendirme kriterleri doğrultusunda başka bir teklif tercih edildi. "
+                       "Bir sonraki talebimizde tekrar çalışmak isteriz.")
+    q = db.query(Quote).filter(Quote.id == quote_id, Quote.rfq_id == rfq.id).first()
+    supplier = q.supplier if q else None
+    phone = _v023_whatsapp_phone(supplier.phone if supplier else None)
+    wa_url = ("https://wa.me/" + phone + "?text=" + urllib.parse.quote(message)) if phone else None
+    return {
+        "reason_code": reason_code,
+        "pct_delta_band": pct_delta_band,
+        "message_text": message,
+        "whatsapp_share_url": wa_url,
+    }
+
 
 @app.get("/", response_class=HTMLResponse)
 def landing():
