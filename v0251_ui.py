@@ -67,6 +67,7 @@ body.tm-app-ready .tm-public-nav{display:none !important;}
 .tm-preview-actions{display:flex;gap:10px;flex-wrap:wrap;}
 .tm-hero-preview .cta.primary{background:#1E3A8A;color:#fff;}
 .tm-hero-preview .cta.secondary{background:#fff;color:#1E3A8A;border:1px solid #CBD5E1;}
+.cta #tm-hesapla-cta{margin-left:auto !important;margin-right:auto !important;}
 .tm-preview-card{background:#F8FAFC;color:#0F172A;border-radius:14px;padding:16px;box-shadow:0 18px 44px rgba(2,6,23,.28);}
 .tm-preview-badges{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;}
 .tm-preview-badges span{font-size:11px;font-weight:800;border-radius:999px;padding:3px 9px;background:#E0F2FE;color:#075985;}
@@ -88,25 +89,28 @@ KOBI_V2_CSS = r"""<style id="tm-v0251-kobi">
 /* TeklifMotoru v0.25.1 — KOBİ panel cila katmanı */
 body.tm-v024 [hidden]{display:none !important;}
 body.tm-v024.tm-app-ready #rfq-new-card[hidden]{display:none !important;}
+body.tm-v024.tm-app-ready #tm-new-rfq-btn[hidden]{display:none !important;}
 #rfq-new-card .tm-form-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:6px;}
 #rfq-new-card .tm-form-head h2{margin:0 0 4px;}
 .tm-form-sub{color:var(--tm-text-muted);font-size:13px;margin:0 0 10px;}
 .tm-hesapla-band{border:1px solid #BFDBFE;background:#EFF6FF;color:#1E3A8A;border-radius:10px;padding:10px 12px;font-size:13px;font-weight:600;margin:0 0 12px;line-height:1.45;}
 .tm-hesapla-band[hidden]{display:none !important;}
 #app-view .tm-btn{box-shadow:none !important;}
-body.tm-v024.tm-app-ready #app-view button:not(.tab):not(.tm-filter-chip):not(.tm-segment):not(.tm-btn-wa):not([data-tm-filled="1"]):not(#rfq-form button[type=submit]){
+body.tm-v024.tm-app-ready #app-view button:not(.tab):not(.tm-filter-chip):not(.tm-segment):not(.tm-btn-wa):not([data-tm-filled="1"]):not(#rfq-form button[type=submit]):not(#supplier-form button[type=submit]){
   background:#FFFFFF !important;color:var(--tm-text) !important;border:1px solid var(--tm-border) !important;
   box-shadow:none !important;transform:none !important;
 }
-body.tm-v024.tm-app-ready #app-view button:not(.tab):not(.tm-filter-chip):not(.tm-segment):not(.tm-btn-wa):not([data-tm-filled="1"]):not(#rfq-form button[type=submit]):hover{
+body.tm-v024.tm-app-ready #app-view button:not(.tab):not(.tm-filter-chip):not(.tm-segment):not(.tm-btn-wa):not([data-tm-filled="1"]):not(#rfq-form button[type=submit]):not(#supplier-form button[type=submit]):hover{
   background:var(--tm-bg) !important;border-color:#CBD5E1 !important;
 }
 body.tm-v024.tm-app-ready #app-view button[data-tm-filled="1"],
-body.tm-v024.tm-app-ready #app-view #rfq-form button[type=submit]{
+body.tm-v024.tm-app-ready #app-view #rfq-form button[type=submit],
+body.tm-v024.tm-app-ready #app-view #supplier-form button[type=submit]{
   background:var(--tm-primary) !important;color:#fff !important;border:0 !important;box-shadow:none !important;
 }
 body.tm-v024.tm-app-ready #app-view button[data-tm-filled="1"]:hover,
-body.tm-v024.tm-app-ready #app-view #rfq-form button[type=submit]:hover{background:var(--tm-primary-hover) !important;}
+body.tm-v024.tm-app-ready #app-view #rfq-form button[type=submit]:hover,
+body.tm-v024.tm-app-ready #app-view #supplier-form button[type=submit]:hover{background:var(--tm-primary-hover) !important;}
 body.tm-v024.tm-app-ready #app-view button.tm-btn-wa{background:var(--tm-whatsapp) !important;color:#fff !important;border:0 !important;}
 body.tm-v024.tm-app-ready #app-view button.tm-btn-wa:hover{background:var(--tm-whatsapp-hover) !important;}
 body.tm-v024.tm-app-ready #app-view .tm-btn-primary{background:#FFFFFF !important;color:var(--tm-text) !important;border:1px solid var(--tm-border) !important;}
@@ -128,10 +132,11 @@ body.tm-v024.tm-app-ready #app-view .tm-btn-primary{background:#FFFFFF !importan
 .tm-v024 .tm-empty-onboarding .tm-btn{background:#FFFFFF !important;color:var(--tm-text) !important;border:1px solid var(--tm-border) !important;}
 /* Tedarikçi tablosu */
 .tm-sup-table{display:grid;gap:0;border:1px solid var(--tm-border);border-radius:12px;overflow:hidden;background:var(--tm-surface);}
-.tm-sup-row{display:grid;grid-template-columns:minmax(180px,2fr) minmax(140px,1.3fr) minmax(150px,1.2fr) minmax(150px,1fr);gap:0;border-bottom:1px solid var(--tm-border);align-items:center;}
+.tm-sup-row{display:grid;grid-template-columns:minmax(180px,1.8fr) minmax(140px,1.2fr) minmax(220px,1.6fr) minmax(170px,1fr);gap:0;border-bottom:1px solid var(--tm-border);align-items:center;}
 .tm-sup-row:last-child{border-bottom:0;}
-.tm-sup-cell{padding:11px 12px;font-size:13px;min-width:0;overflow-wrap:anywhere;}
+.tm-sup-cell{padding:11px 12px;font-size:13px;min-width:0;word-break:normal;overflow-wrap:break-word;white-space:normal;}
 .tm-sup-head{background:#F1F5F9;font-weight:700;color:var(--tm-text-muted);font-size:12px;}
+.tm-sup-head .tm-sup-cell:last-child{text-align:right;}
 .tm-sup-cell strong{font-weight:700;color:var(--tm-text);}
 .tm-sup-actions{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;}
 .tm-sup-table .tm-del{padding:6px 8px !important;}
@@ -140,12 +145,12 @@ body.tm-v024.tm-app-ready #app-view .tm-btn-primary{background:#FFFFFF !importan
 .tm-invitations-card{border:1px solid var(--tm-border);border-radius:12px;background:var(--tm-surface);padding:12px;margin:10px 0 14px;}
 .tm-invitations-card h4{margin:0 0 8px;font-size:14px;}
 .tm-inv-table{display:grid;border:1px solid var(--tm-border);border-radius:10px;overflow:hidden;}
-.tm-inv-row{display:grid;grid-template-columns:minmax(150px,1.5fr) minmax(110px,1fr) minmax(160px,1.2fr) minmax(210px,1.6fr);align-items:center;border-bottom:1px solid var(--tm-border);}
+.tm-inv-row{display:grid;grid-template-columns:minmax(150px,1.2fr) minmax(100px,.8fr) minmax(150px,1fr) minmax(360px,2.3fr);align-items:center;border-bottom:1px solid var(--tm-border);}
 .tm-inv-row:last-child{border-bottom:0;}
 .tm-inv-head{background:#F1F5F9;font-size:11px;font-weight:700;color:var(--tm-text-muted);}
 .tm-inv-cell{padding:9px 10px;font-size:12px;min-width:0;overflow-wrap:anywhere;}
-.tm-inv-actions{display:flex;gap:6px;flex-wrap:wrap;}
-.tm-inv-actions .tm-btn{padding:7px 9px;min-height:34px;font-size:12px;}
+.tm-inv-actions{display:flex;gap:6px;flex-wrap:wrap;align-items:center;justify-content:flex-start;}
+.tm-inv-actions .tm-btn{padding:6px 8px;min-height:34px;font-size:12px;white-space:nowrap;}
 .tm-inv-status{display:inline-block;border-radius:999px;padding:2px 8px;font-size:11px;font-weight:700;background:#F1F5F9;color:#475569;}
 .tm-inv-status.quoted{background:var(--tm-primary-soft);color:var(--tm-primary);}
 .tm-inv-status.won{background:var(--tm-success-bg);color:#166534;}
@@ -192,8 +197,10 @@ body.tm-v024.tm-app-ready #app-view .tm-btn-primary{background:#FFFFFF !importan
 .tm-settings-row:last-child{border-bottom:0;}
 .tm-settings-row span:first-child{color:var(--tm-text-muted);}
 .tm-settings-rate{display:flex;gap:8px;align-items:end;flex-wrap:wrap;margin-top:10px;}
-.tm-settings-rate label{margin:0;font-size:12px;font-weight:700;color:#334155;}
-.tm-settings-rate input{width:110px;margin-top:4px;}
+.tm-settings-rate label{margin:0;font-size:12px;font-weight:700;color:#334155;display:flex;flex-direction:column;gap:12px;}
+.tm-settings-rate input{width:110px;margin-top:0;}
+.tm-card-head{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:8px;}
+.tm-card-head h2{margin:0;}
 .tm-settings-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;}
 #settings-view #account-card{box-shadow:none;border:0;padding:0;margin:0;background:transparent;}
 #settings-view #account-card summary{font-size:13px;color:var(--tm-text-muted);}
@@ -225,12 +232,13 @@ KOBI_V2_JS = r"""<script id="tm-v0251-script">
     rfqs: '<path d="M8 6h13M8 12h13M8 18h13"/><path d="M3 6h.01M3 12h.01M3 18h.01"/>',
     suppliers: '<path d="M3 7h11v9H3zM14 10h4l3 3v3h-7z"/><circle cx="7" cy="18" r="2"/><circle cx="17" cy="18" r="2"/>',
     calc: '<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 7h8M8 11h.01M12 11h.01M16 11h.01M8 15h.01M12 15h.01M16 15h.01"/>',
-    settings: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1"/>',
+    settings: '<path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7z"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.65 1.65 0 0 0 15 19.4a1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.6 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.6a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
     plus: '<path d="M12 5v14M5 12h14"/>',
     wa: '<path d="M21 11.5a8.5 8.5 0 0 1-12.4 7.6L3 21l1.9-5.6A8.5 8.5 0 1 1 21 11.5z"/><path d="M9 9.5c.4 2.6 2 4.2 4.6 4.6l1.1-1.1 1.8.6-.3 1.4c-3.4.6-6.6-2.6-7.2-6l1.4-.3.6 1.8-1.1 1.1"/>',
     trash: '<path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6"/>',
     copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
     edit: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>',
+    eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
     clipboard: '<rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 4V3h6v1M9 10h6M9 14h6"/>',
     check: '<path d="M20 6 9 17l-5-5"/>',
     clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
@@ -327,6 +335,23 @@ KOBI_V2_JS = r"""<script id="tm-v0251-script">
       var opt=document.createElement("option"); opt.value="expired"; opt.textContent="Süresi Doldu"; sf.appendChild(opt);
     }
     buildChips();
+    alignDirectoryButton();
+  }
+  function alignDirectoryButton(){
+    var btn=document.getElementById("tm-open-directory");
+    if(!btn || btn.dataset.tmAligned) return;
+    var sv=document.getElementById("suppliers-view"); if(!sv) return;
+    var target=null;
+    qa("#suppliers-view > .card").forEach(function(c){
+      var h2=c.querySelector("h2");
+      if(h2 && /Tedarikçilerim ve Dizin/.test(h2.textContent||"")) target=c;
+    });
+    if(!target) return;
+    var h2=target.querySelector("h2"); if(!h2 || !h2.parentNode) return;
+    var head=mk("div","tm-card-head");
+    h2.parentNode.insertBefore(head,h2);
+    head.appendChild(h2); btn.style.margin="0"; head.appendChild(btn);
+    btn.dataset.tmAligned="1";
   }
   function buildChips(){
     var chips=document.getElementById("tm-filter-chips"); if(!chips) return;
@@ -402,6 +427,8 @@ KOBI_V2_JS = r"""<script id="tm-v0251-script">
     var formCard=ensureNewCard();
     var listCard=document.getElementById("rfq-list-card");
     var detail=document.getElementById("rfq-detail");
+    var newBtn=document.getElementById("tm-new-rfq-btn");
+    if(newBtn) newBtn.hidden = (route.view==="rfqs" && route.mode==="new");
     buildChips();
     if(route.view==="overview"){
       showOnly("overview-view"); setTopbarTitle("Genel Bakış"); setActiveNav("overview");
@@ -507,10 +534,16 @@ KOBI_V2_JS = r"""<script id="tm-v0251-script">
       left.appendChild(prog); row.appendChild(left);
       var right=mk("div","tm-rfq-right");
       var st=primaryStatus(r); right.appendChild(mk("span","tm-rfq-status "+st.cls, st.text));
-      var deadlineText="-";
-      if(r.deadline){ var t=parseDateUTC(r.deadline); if(t){ if(isExpired(r)) deadlineText="Süresi doldu"; else { var dl=Math.ceil((t.getTime()-Date.now())/86400000); deadlineText=dl<=0?"Bugün son gün":dl+" gün kaldı"; } } }
-      right.appendChild(mk("span","tm-rfq-deadline",deadlineText));
-      var inspect=iconBtn("tm-btn tm-btn-outline","edit","İncele",function(){ window.TMV0251OpenRfq(r.id); });
+      var deadlineText="";
+      if(r.deadline){
+        var t=parseDateUTC(r.deadline);
+        if(t && !isExpired(r)){
+          var dl=Math.ceil((t.getTime()-Date.now())/86400000);
+          deadlineText=dl<=0?"Bugün son gün":dl+" gün kaldı";
+        }
+      }
+      if(deadlineText) right.appendChild(mk("span","tm-rfq-deadline",deadlineText));
+      var inspect=iconBtn("tm-btn tm-btn-outline","eye","İncele",function(){ window.TMV0251OpenRfq(r.id); });
       inspect.setAttribute("aria-label","Talebin detayını aç: "+r.title);
       right.appendChild(inspect);
       row.appendChild(right); list.appendChild(row);
@@ -670,9 +703,9 @@ KOBI_V2_JS = r"""<script id="tm-v0251-script">
     state.currentRfqId=id;
     var sec=document.getElementById("invite-section");
     if(sec){
-      // Genel "Adına Teklif Gir" kaçış kapısı
+      // Liste dışı tedarikçi için genel kaçış kapısı
       var oldTop=document.getElementById("tm-manual-top"); if(oldTop) oldTop.remove();
-      var top=iconBtn("tm-btn tm-btn-outline","edit","Adına Teklif Gir",function(){ openManualModal(id,null); });
+      var top=iconBtn("tm-btn tm-btn-outline","edit","Liste Dışı Tedarikçi Adına Gir",function(){ openManualModal(id,null); });
       top.id="tm-manual-top"; top.style.margin="0 0 10px";
       sec.insertBefore(top, sec.firstChild);
       loadInvitations(id);
@@ -774,7 +807,7 @@ KOBI_V2_JS = r"""<script id="tm-v0251-script">
     h3.appendChild(document.createTextNode(" ")); h3.appendChild(pasteBtn);
     var box=mk("div","tm-paste-box"); box.id="tm-paste-box"; box.hidden=true;
     box.appendChild(mk("h4","","Excel, Google Sheets veya WhatsApp listesini yapıştırın"));
-    box.appendChild(mk("p","","Sekmeyle ayrılmış Excel satırları, noktalı virgül/virgül CSV veya serbest metin (ör. “Domates 50 kg”) desteklenir. Yapay zekâ kullanılmaz; verileriniz tarayıcıdan yalnızca ayrıştırma için gönderilir ve kaydedilmez."));
+    box.appendChild(mk("p","","Listeniz yalnızca satırları doldurmak için ayrıştırılır."));
     var txt=document.createElement("textarea"); txt.id="tm-paste-text"; txt.placeholder="Ürün\tMiktar\tBirim\nKoli 40x30x20\t500\tadet"; box.appendChild(txt);
     var actions=mk("div","tm-paste-actions");
     var parseBtn=iconBtn("tm-btn tm-btn-outline","clipboard","Satırları Ayrıştır",async function(){
@@ -787,9 +820,11 @@ KOBI_V2_JS = r"""<script id="tm-v0251-script">
       }catch(err){ toast(err.message||"Liste ayrıştırılamadı"); }
       finally{ parseBtn.disabled=false; }
     });
-    actions.appendChild(parseBtn); box.appendChild(actions);
+    var closeBtn=mk("button","tm-btn tm-btn-outline","Kapat (×)"); closeBtn.type="button";
+    closeBtn.addEventListener("click",function(){ box.hidden=true; pasteBtn.focus(); });
+    actions.appendChild(parseBtn); actions.appendChild(closeBtn); box.appendChild(actions);
     var preview=mk("div","tm-paste-preview"); preview.id="tm-paste-preview"; box.appendChild(preview);
-    form.parentNode.insertBefore(box, form); // formdan hemen önce
+    h3.parentNode.insertBefore(box, h3.nextSibling); // "Ürünler" başlığının hemen altında
     var pasteData=null;
     function renderPastePreview(res){
       preview.innerHTML=""; pasteData=res;
