@@ -233,9 +233,9 @@ class MockExtractorProvider(AIExtractorProvider):
 class GeminiExtractorProvider(AIExtractorProvider):
     name = "gemini"
 
-    def __init__(self, api_key, model="gemini-2.5-flash", timeout_seconds=20):
+    def __init__(self, api_key, model="gemini-3.1-flash-lite", timeout_seconds=20):
         self.api_key = (api_key or "").strip()
-        self.model = model or "gemini-2.5-flash"
+        self.model = model or "gemini-3.1-flash-lite"
         self.timeout_seconds = timeout_seconds
         self.last_usage = {"input_tokens": None, "output_tokens": None}
 
@@ -324,7 +324,7 @@ class GeminiExtractorProvider(AIExtractorProvider):
         return data
 
 
-def make_provider(provider_name, api_key="", model="gemini-2.5-flash", timeout_seconds=20):
+def make_provider(provider_name, api_key="", model="gemini-3.1-flash-lite", timeout_seconds=20):
     name = (provider_name or "gemini").strip().lower()
     if name == "mock":
         return MockExtractorProvider()
