@@ -9742,10 +9742,15 @@ def patron_summary(rfq_id: int, monthly_cost_pct: str = "4.00",
             f"{rfq.title} Satın Alma Özeti",
             f"Tarih: {date_txt} · Aylık %{rate_tr} finansman maliyeti varsayımıyla (KDV hariç TL).",
             f"{len(eligible)} uygun teklif incelendi.",
-            f"En düşük nakit maliyeti: {best['supplier_name']} — {_v023_fmt_money(best['effective_cost_try'])} TL ({_v023_terms_text(best['payment_terms_days'])}).",
+            (f"En düşük nakit maliyeti: {best['supplier_name']}"
+             + (f" ({best['entry_label']})" if best.get("entered_by_sme") and best.get("entry_label") else "")
+             + f" — {_v023_fmt_money(best['effective_cost_try'])} TL ({_v023_terms_text(best['payment_terms_days'])})."),
         ]
         if mode == "post_award" and comparable:
-            lines.append(f"Seçilen: {awarded['supplier_name']} — {_v023_fmt_money(awarded['nominal_try'])} TL ({_v023_terms_text(awarded['payment_terms_days'])}).")
+            lines.append(
+                f"Seçilen: {awarded['supplier_name']}"
+                + (f" ({awarded['entry_label']})" if awarded.get("entered_by_sme") and awarded.get("entry_label") else "")
+                + f" — {_v023_fmt_money(awarded['nominal_try'])} TL ({_v023_terms_text(awarded['payment_terms_days'])}).")
             lines.append(f"Nominal avantaj (en yüksek nominal teklife göre): {_v023_fmt_money(nominal_savings)} TL.")
             lines.append(f"Nakit avantaj (en yüksek efektif maliyetli teklife göre): {_v023_fmt_money(cash_savings)} TL.")
         elif mode == "post_award":
