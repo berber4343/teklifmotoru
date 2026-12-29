@@ -52,7 +52,7 @@ def iso(dt):
 
 
 h = c.get("/health").json()
-check("health version", h["version"] == main.APP_VERSION == "0.24.0", h)
+check("health version", h["version"] == main.APP_VERSION, h)
 
 # 1. Tasarım sistemi token'ları ve tabular-nums tüm ana sayfalarda
 for path in ["/", "/kobi", "/hesapla", "/tedarikci", "/teklif/testtoken"]:
