@@ -81,6 +81,20 @@ AI_AUDIO_JS = r"""<script id="tm-v0253-audio">
     return "";
   }
   function extFor(mime){ if((mime||"").indexOf("mp4")>=0) return "m4a"; if((mime||"").indexOf("ogg")>=0) return "ogg"; return "webm"; }
+  function micErrorText(err){
+    var name=(err && err.name) ? String(err.name) : "Error";
+    var msg;
+    if(name==="NotAllowedError" || name==="SecurityError"){
+      msg="Mikrofon izni verilmedi veya engellendi. Adres çubuğundaki mikrofon iznini açıp tekrar deneyin.";
+    } else if(name==="NotFoundError"){
+      msg="Cihazda mikrofon bulunamadı. Bir mikrofon bağlayıp tekrar deneyin.";
+    } else if(name==="NotReadableError"){
+      msg="Mikrofon başka bir uygulama tarafından kullanılıyor. Diğer uygulamayı kapatıp tekrar deneyin.";
+    } else {
+      msg="Mikrofon başlatılamadı. Tarayıcı izinlerini kontrol edin veya ses dosyası yükleyin.";
+    }
+    return msg + " (" + name + ")";
+  }
   window.TMAiAudio = {
     create: function(prefix, onStatus){
       var mic=document.getElementById(prefix+"-mic");
@@ -153,17 +167,8 @@ AI_AUDIO_JS = r"""<script id="tm-v0253-audio">
           stopRecording();
         }
       }
-      async function startRecording(){
-        if(isRecording()) return;
-        if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder==="undefined"){
-          setStatus("Bu tarayıcı mikrofon kaydını desteklemiyor. Ses dosyası yükleyebilirsiniz.",true);
-          return;
-        }
-        var mime=pickMime();
+      function startRecorder(stream, mime){
         try{
-          var stream=await navigator.mediaDevices.getUserMedia({audio:true});
-          clear();
-          state.stream=stream;
           var recorder;
           try{ recorder=mime?new MediaRecorder(stream,{mimeType:mime}):new MediaRecorder(stream); }
           catch(e){ recorder=new MediaRecorder(stream); }
@@ -173,7 +178,11 @@ AI_AUDIO_JS = r"""<script id="tm-v0253-audio">
           state.startedAt=Date.now(); state.elapsed=0;
           recorder.addEventListener("dataavailable",function(ev){ if(ev.data && ev.data.size>0) state.chunks.push(ev.data); });
           recorder.addEventListener("stop",finish);
-          recorder.addEventListener("error",function(){ setStatus("Ses kaydı sırasında hata oluştu.",true); });
+          recorder.addEventListener("error",function(ev){
+            var nm=(ev && ev.error && ev.error.name) ? String(ev.error.name) : "MediaRecorderError";
+            setStatus("Ses kaydı sırasında hata oluştu. ("+nm+")",true);
+            stopStream(); resetRecUI();
+          });
           recorder.start(250);
           if(recBox) recBox.hidden=false;
           if(recStop) recStop.hidden=false;
@@ -183,10 +192,37 @@ AI_AUDIO_JS = r"""<script id="tm-v0253-audio">
           setStatus("Kayıt sürüyor...");
         }catch(err){
           stopStream(); state.recorder=null; resetRecUI();
-          setStatus("Mikrofon başlatılamadı. Tarayıcı izinlerini kontrol edin veya ses dosyası yükleyin.",true);
+          setStatus(micErrorText(err),true);
         }
       }
-      if(mic) mic.addEventListener("click",startRecording);
+      function requestMic(){
+        if(isRecording()) return;
+        if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder==="undefined"){
+          setStatus("Bu tarayıcı mikrofon kaydını desteklemiyor. Ses dosyası yükleyebilirsiniz.",true);
+          return;
+        }
+        var mime=pickMime();
+        var pending;
+        try{
+          // Kullanıcı tıklaması içinde, araya await girmeden doğrudan çağrılır.
+          pending=navigator.mediaDevices.getUserMedia({audio:true});
+        }catch(err){
+          setStatus(micErrorText(err),true); return;
+        }
+        if(!pending || typeof pending.then!=="function"){
+          setStatus("Mikrofon başlatılamadı. Bu tarayıcı ses iznini desteklemiyor. (NotSupportedError)",true);
+          return;
+        }
+        pending.then(function(stream){
+          clear();
+          state.stream=stream;
+          startRecorder(stream,mime);
+        }).catch(function(err){
+          stopStream(); state.recorder=null; resetRecUI();
+          setStatus(micErrorText(err),true);
+        });
+      }
+      if(mic) mic.addEventListener("click",requestMic);
       if(recStop) recStop.addEventListener("click",stopRecording);
       if(audioBtn && audioInput) audioBtn.addEventListener("click",function(){ audioInput.click(); });
       if(audioInput) audioInput.addEventListener("change",function(){
