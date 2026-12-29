@@ -7,6 +7,7 @@ için bu paket aynı maddeleri v0.25.1 üzerinde, AI'ı kaldırmadan doğrular.
     .\\python312\\python.exe test_v024_1_final.py
 """
 import json
+import inspect as pyinspect
 import os
 import re
 import sys
@@ -32,6 +33,7 @@ import main  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from sqlalchemy import func, inspect  # noqa: E402
 from analytics_events import record_product_event, filter_meta  # noqa: E402
+from ai_extractor import GeminiExtractorProvider, make_provider  # noqa: E402
 from rfq_paste_parser import parse_rfq_paste  # noqa: E402
 
 c = TestClient(main.app)
@@ -77,8 +79,13 @@ def counts_by_event(db):
 # 1. Sürüm ve sağlık
 # ---------------------------------------------------------------------------
 h = c.get("/health").json()
-check("health version 0.25.1", h["version"] == main.APP_VERSION == "0.25.1" and h["ok"], h)
+check("health version 0.25.2", h["version"] == main.APP_VERSION == "0.25.2" and h["ok"], h)
 check("AI bayrağı varsayılan kapalı", h.get("ai_enabled") is False, h)
+check("AI model varsayılanı main", main.AI_MODEL == "gemini-3.1-flash-lite", main.AI_MODEL)
+check("AI model varsayılanı Gemini provider",
+      pyinspect.signature(GeminiExtractorProvider.__init__).parameters["model"].default == "gemini-3.1-flash-lite")
+check("AI model varsayılanı make_provider",
+      pyinspect.signature(make_provider).parameters["model"].default == "gemini-3.1-flash-lite")
 check("product_event tablosu", "product_event" in inspect(main.engine).get_table_names())
 cols_magic = {x["name"] for x in inspect(main.engine).get_columns("magic_link")}
 cols_quote = {x["name"] for x in inspect(main.engine).get_columns("quote")}
@@ -137,6 +144,22 @@ check("K10 inline SVG ikon seti", 'stroke-width="1.75"' in kobi and 'aria-hidden
       and "tm-nav-ico" in kobi)
 check("K11 ayarlar 3 kart", "Firma Özeti" in kobi and "Uygulama Tercihleri" in kobi
       and "tm-settings-logout" in kobi and "tm-default-rate" in kobi)
+check("K12 yapistirma metni + Kapat", "Listeniz yalnızca satırları doldurmak için ayrıştırılır." in kobi
+      and "Kapat (×)" in kobi and "h3.parentNode.insertBefore(box, h3.nextSibling)" in kobi)
+check("K12 yeni talep butonu gizleme", "#tm-new-rfq-btn[hidden]" in kobi
+      and 'newBtn.hidden = (route.view==="rfqs" && route.mode==="new")' in kobi)
+check("K13 aktif sayac expired", "isRfqExpired" in kobi and "r.status===\"open\" && !isRfqExpired(r)" in kobi)
+check("K14 bos bildirim kapsulu", 'id="tm-notif-bell"' in kobi and 'style="display:none"' in kobi
+      and 'bell.style.display=data.unread?"":"none"' in kobi)
+check("K15 davet aksiyonlari tek satir", "minmax(360px,2.3fr)" in kobi
+      and "Liste Dışı Tedarikçi Adına Gir" in kobi and "flex-wrap:wrap;align-items:center" in kobi)
+check("K16 tedarikci grid/primary", "word-break:normal;overflow-wrap:break-word" in kobi
+      and "#supplier-form button[type=submit]" in kobi and "tm-card-head" in kobi and "alignDirectoryButton" in kobi)
+check("K17 liste deadline + goz ikonu", "eye:" in kobi and "if(deadlineText) right.appendChild" in kobi)
+check("K18 gear ikonu + oran gap", "a3.5 3.5" in kobi and ".tm-settings-rate label" in kobi and "gap:12px" in kobi)
+check("K19 hesapla CTA ortalama", "#tm-hesapla-cta{margin-left:auto" in hesapla)
+check("K19 landing B metni", "Teklif B — 60 gün vadeli" in landing and "Teklif B — 106.000 TL / 60 gün" not in landing)
+check("K20 mesaj bos metni", "Tedarikçilerinizden gelen sorular burada görünür." in kobi)
 
 # ---------------------------------------------------------------------------
 # 4. Temel KOBİ verisi
@@ -173,6 +196,16 @@ check("create rfq A", r.status_code == 200, r.text[-300:])
 rfq_a = r.json()
 rid = rfq_a["id"]
 item1, item2 = rfq_a["items"][0]["id"], rfq_a["items"][1]["id"]
+
+active_before = get("/api/kobi/overview-stats", tok_a).json()["active_rfqs"]
+r = post("/api/rfqs", {
+    "title": "Süresi Dolmuş Talep", "category": "sebze_meyve",
+    "deadline": iso(datetime.now(timezone.utc) - timedelta(days=1)),
+    "items": [{"product_name": "Biber", "quantity": 5, "unit": "kg"}],
+}, tok_a)
+check("expired rfq create", r.status_code == 200, r.text[-300:])
+active_after = get("/api/kobi/overview-stats", tok_a).json()["active_rfqs"]
+check("aktif talep sayaci expired saymaz", active_before == active_after == 1, (active_before, active_after))
 
 r = post(f"/api/rfqs/{rid}/magic-links", {"supplier_ids": [sup_a, sup_b]}, tok_a)
 check("magic links A", r.status_code == 200 and len(r.json()["links"]) == 2, r.text[-300:])
@@ -224,6 +257,22 @@ check("manuel bayrak + kanal", manual["entered_by_sme"] is True
       and manual["entry_channel"] == "sme_manual_whatsapp" and manual["entry_label"] == "Manuel Girildi · WhatsApp", manual)
 check("manuel toplam Decimal", manual["total"] == "500.00", manual)
 check("manuel sonra remind 409", post(f"/api/rfqs/{rid}/magic-links/{inv_a['link_id']}/remind", {}, tok_a).status_code == 409)
+
+shipping_body = {
+    "supplier_name": "Kargo Hariç Firma", "supplier_phone": "05321112233",
+    "entry_channel": "sme_manual_phone", "entry_note": "Sadece mal bedeli",
+    "payment_term_days": 30, "shipping_included": False, "shipping_cost": "25.00",
+    "delivery_days": 2,
+    "items": [{"rfq_item_id": item1, "unit_price": "41.00"},
+              {"rfq_item_id": item2, "unit_price": "21.00"}],
+}
+r = post(f"/api/rfqs/{rid}/quotes/manual", shipping_body, tok_a)
+check("nakliye haric manuel teklif 200", r.status_code == 200, r.text[-300:])
+r = get(f"/api/rfqs/{rid}/quotes", tok_a)
+q_ship = next((q for q in r.json()["quotes"] if q["supplier"]["name"] == "Kargo Hariç Firma"), None)
+check("nakliye notu entry_note sonuna eklenir",
+      q_ship is not None and q_ship["entry_note"] == "Sadece mal bedeli (Nakliye hariç: 25,00 TL)"
+      and q_ship["shipping_included"] is False, q_ship)
 
 for bad_price in ["0", "-5", "NaN", "Infinity"]:
     bad = dict(manual_body)
