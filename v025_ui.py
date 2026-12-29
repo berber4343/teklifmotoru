@@ -15,31 +15,196 @@ AI_CSS = r"""<style id="tm-v025-ai">
 .tm-ai-status{font-size:12px;margin-top:8px;color:var(--tm-text-muted);line-height:1.45;}
 .tm-ai-status.tm-ai-error{color:#991B1B;}
 .tm-ai-note{font-size:11px;color:var(--tm-text-subtle);margin:6px 0 0;}
+.tm-ai-audio-btn{font-size:12px;padding:8px 10px;min-height:38px;gap:6px;}
+.tm-ai-audio-btn svg{width:16px;height:16px;flex:0 0 16px;}
+.tm-ai-row label.tm-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid var(--tm-border,#E2E8F0);border-radius:8px;background:#fff;color:var(--tm-text,#0F172A);cursor:pointer;font-weight:700;box-sizing:border-box;}
+.tm-ai-recorder{display:flex;align-items:center;gap:10px;flex-wrap:wrap;border:1px solid #FCA5A5;background:#FEF2F2;border-radius:10px;padding:9px 11px;margin:8px 0 0;}
+.tm-ai-recorder[hidden]{display:none !important;}
+.tm-rec-dot{width:10px;height:10px;border-radius:999px;background:#DC2626;box-shadow:0 0 0 3px rgba(220,38,38,.15);animation:tmRecPulse 1s infinite;}
+@keyframes tmRecPulse{0%,100%{opacity:1}50%{opacity:.35}}
+.tm-ai-rec-time{font-variant-numeric:tabular-nums;color:#991B1B;font-weight:800;font-size:15px;}
+.tm-ai-audio-preview{display:flex;align-items:center;gap:8px;flex-wrap:wrap;border:1px solid var(--tm-border);background:#fff;border-radius:10px;padding:8px 10px;margin:8px 0 0;font-size:12px;}
+.tm-ai-audio-preview[hidden]{display:none !important;}
+.tm-ai-audio-preview .tm-audio-name{flex:1 1 auto;min-width:120px;overflow-wrap:anywhere;}
+.tm-ai-audio-preview button{padding:6px 9px;min-height:32px;font-size:12px;}
 </style>"""
 
 AI_RFQ_HTML = r"""<div class="tm-ai-card" id="ai-rfq-card" hidden>
   <div class="tm-ai-head">✨ AI ile 5 Saniyede Doldur <span class="tm-ai-badge">Yeni</span></div>
-  <p>WhatsApp listenizi buraya yapıştırın veya listeyi fotoğrafla gönderin; ürünleri ve miktarları form satırlarına taslak olarak dolduralım.</p>
+  <p>WhatsApp listenizi yapıştırın, fotoğrafla gönderin veya mikrofonla söyleyin; ürünleri ve miktarları form satırlarına taslak olarak dolduralım.</p>
   <textarea id="ai-rfq-text" maxlength="4000" placeholder="WhatsApp listenizi buraya yapıştırın..."></textarea>
   <div class="tm-ai-row">
-    <input type="file" id="ai-rfq-image" accept="image/jpeg,image/png,image/webp"/>
+    <label class="tm-btn tm-ai-audio-btn" for="ai-rfq-image"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m3 17 5-4 4 3 3-2 6 4"/></svg><span>Fotoğraf Yükle</span></label>
+    <input type="file" id="ai-rfq-image" accept="image/jpeg,image/png,image/webp" hidden/>
+    <button type="button" id="ai-rfq-mic" class="tm-btn tm-ai-audio-btn" aria-label="Mikrofonla ses kaydet"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5M8 22h8"/></svg><span>Mikrofonla Söyle</span></button>
+    <button type="button" id="ai-rfq-audio-btn" class="tm-btn tm-ai-audio-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12M7 10l5 5 5-5M4 21h16"/></svg><span>Ses Dosyası Yükle</span></button>
+    <input type="file" id="ai-rfq-audio" accept=".ogg,.opus,.m4a,.mp3,.wav,.webm,audio/*" hidden/>
     <button type="button" id="ai-rfq-btn" class="tm-btn tm-btn-primary">Taslak Oluştur</button>
   </div>
+  <div class="tm-ai-recorder" id="ai-rfq-recorder" hidden><span class="tm-rec-dot"></span><strong class="tm-ai-rec-time" id="ai-rfq-rec-time">00:00</strong><button type="button" id="ai-rfq-rec-stop" class="tm-btn tm-btn-outline">Durdur</button></div>
+  <div class="tm-ai-audio-preview" id="ai-rfq-audio-preview" hidden></div>
   <div id="ai-rfq-status" class="tm-ai-status" role="status"></div>
-  <p class="tm-ai-note">Gönderdiğiniz metin/fotoğraf yalnızca formu doldurmak için işlenir, saklanmaz; onaylamadan önce rakamları kontrol edin.</p>
+  <p class="tm-ai-note">Gönderdiğiniz metin, fotoğraf veya ses yalnızca formu doldurmak için işlenir, saklanmaz; onaylamadan önce rakamları kontrol edin.</p>
 </div>"""
 
 AI_QUOTE_HTML = r"""<div class="tm-ai-card" id="ai-quote-card" hidden>
-  <div class="tm-ai-head">✨ Teklifinizi Yazın veya Fotoğrafını Atın — Form Otomatik Dolsun</div>
-  <p>Fiyat listenizi kısa bir yazıyla veya fotoğrafla iletin; kalem fiyatları, vade ve teslim alanları taslak olarak dolsun.</p>
+  <div class="tm-ai-head">✨ Teklifinizi Yazın, Fotoğrafını Atın veya Sesle Gönderin — Form Otomatik Dolsun</div>
+  <p>Fiyat listenizi kısa bir yazıyla, fotoğrafla veya ses kaydıyla iletin; kalem fiyatları, vade ve teslim alanları taslak olarak dolsun.</p>
   <textarea id="ai-quote-text" maxlength="4000" placeholder="Örn: domates 42 TL, un çuval 780 TL, vade 30 gün, teslim 2 gün"></textarea>
   <div class="tm-ai-row">
-    <input type="file" id="ai-quote-image" accept="image/jpeg,image/png,image/webp"/>
+    <label class="tm-btn tm-ai-audio-btn" for="ai-quote-image"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m3 17 5-4 4 3 3-2 6 4"/></svg><span>Fotoğraf Yükle</span></label>
+    <input type="file" id="ai-quote-image" accept="image/jpeg,image/png,image/webp" hidden/>
+    <button type="button" id="ai-quote-mic" class="tm-btn tm-ai-audio-btn" aria-label="Mikrofonla ses kaydet"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5M8 22h8"/></svg><span>Mikrofonla Söyle</span></button>
+    <button type="button" id="ai-quote-audio-btn" class="tm-btn tm-ai-audio-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12M7 10l5 5 5-5M4 21h16"/></svg><span>Ses Dosyası Yükle</span></button>
+    <input type="file" id="ai-quote-audio" accept=".ogg,.opus,.m4a,.mp3,.wav,.webm,audio/*" hidden/>
     <button type="button" id="ai-quote-btn" class="tm-btn tm-btn-primary">Taslak Oluştur</button>
   </div>
+  <div class="tm-ai-recorder" id="ai-quote-recorder" hidden><span class="tm-rec-dot"></span><strong class="tm-ai-rec-time" id="ai-quote-rec-time">00:00</strong><button type="button" id="ai-quote-rec-stop" class="tm-btn tm-btn-outline">Durdur</button></div>
+  <div class="tm-ai-audio-preview" id="ai-quote-audio-preview" hidden></div>
   <div id="ai-quote-status" class="tm-ai-status" role="status"></div>
-  <p class="tm-ai-note">Gönderdiğiniz metin/fotoğraf yalnızca formu doldurmak için işlenir, saklanmaz; onaylamadan önce rakamları kontrol edin.</p>
+  <p class="tm-ai-note">Gönderdiğiniz metin, fotoğraf veya ses yalnızca formu doldurmak için işlenir, saklanmaz; onaylamadan önce rakamları kontrol edin.</p>
 </div>"""
+
+AI_AUDIO_JS = r"""<script id="tm-v0253-audio">
+(function(){
+  "use strict";
+  if(window.TMAiAudio) return;
+  var MAX_MS=60000;
+  function pad(n){ return String(n).padStart(2,"0"); }
+  function fmtMs(ms){ var s=Math.max(0,Math.floor(ms/1000)); return pad(Math.floor(s/60))+":"+pad(s%60); }
+  function pickMime(){
+    if(typeof MediaRecorder==="undefined") return "";
+    var candidates=["audio/webm;codecs=opus","audio/webm","audio/mp4"];
+    for(var i=0;i<candidates.length;i++){
+      try{ if(MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(candidates[i])) return candidates[i]; }catch(e){}
+    }
+    return "";
+  }
+  function extFor(mime){ if((mime||"").indexOf("mp4")>=0) return "m4a"; if((mime||"").indexOf("ogg")>=0) return "ogg"; return "webm"; }
+  window.TMAiAudio = {
+    create: function(prefix, onStatus){
+      var mic=document.getElementById(prefix+"-mic");
+      var audioInput=document.getElementById(prefix+"-audio");
+      var audioBtn=document.getElementById(prefix+"-audio-btn");
+      var recBox=document.getElementById(prefix+"-recorder");
+      var recTime=document.getElementById(prefix+"-rec-time");
+      var recStop=document.getElementById(prefix+"-rec-stop");
+      var preview=document.getElementById(prefix+"-audio-preview");
+      var state={file:null, recorder:null, stream:null, chunks:[], timer:null, startedAt:0, elapsed:0, mime:""};
+      function setStatus(msg, error){ if(onStatus) onStatus(msg,error); }
+      function isRecording(){ return !!(state.recorder && state.recorder.state==="recording"); }
+      function clearTimer(){ if(state.timer){ clearInterval(state.timer); state.timer=null; } }
+      function stopStream(){ try{ if(state.stream){ state.stream.getTracks().forEach(function(t){ t.stop(); }); } }catch(e){} state.stream=null; }
+      function resetRecUI(){
+        if(recBox) recBox.hidden=true;
+        if(recStop) recStop.hidden=true;
+        if(mic){ mic.disabled=false; mic.setAttribute("aria-pressed","false"); }
+      }
+      function showPreview(name, label){
+        if(!preview) return;
+        preview.innerHTML="";
+        preview.hidden=false;
+        var span=document.createElement("span"); span.className="tm-audio-name"; span.textContent=label||name;
+        var rm=document.createElement("button"); rm.type="button"; rm.className="tm-btn tm-btn-outline"; rm.textContent="Kaldır ×";
+        rm.addEventListener("click", clear);
+        preview.appendChild(span); preview.appendChild(rm);
+      }
+      function clear(){
+        clearTimer();
+        try{ if(state.recorder && state.recorder.state!=="inactive"){ state.recorder.onstop=null; state.recorder.stop(); } }catch(e){}
+        stopStream();
+        state.recorder=null; state.chunks=[]; state.file=null; state.mime=""; state.elapsed=0; state.startedAt=0;
+        if(audioInput) audioInput.value="";
+        resetRecUI();
+        if(preview){ preview.hidden=true; preview.innerHTML=""; }
+      }
+      function finish(){
+        clearTimer();
+        var blob=null;
+        try{
+          var type=(state.recorder && state.recorder.mimeType) ? state.recorder.mimeType : (state.mime || "audio/webm");
+          blob=new Blob(state.chunks,{type:type});
+        }catch(e){}
+        var durationMs=state.elapsed || (state.startedAt ? Date.now()-state.startedAt : 0);
+        state.recorder=null; state.chunks=[]; state.startedAt=0;
+        stopStream(); resetRecUI();
+        if(blob && blob.size>0){
+          var mime=blob.type || state.mime || "audio/webm";
+          var name="ses-kaydi-"+extFor(mime);
+          try{ state.file=new File([blob],name,{type:mime}); }catch(e){ state.file=blob; try{ state.file.name=name; }catch(e2){} }
+          state.mime=mime;
+          showPreview(name,"Ses kaydı · "+fmtMs(durationMs));
+          setStatus("Ses kaydı hazır. Taslak oluşturabilirsiniz.");
+        } else {
+          setStatus("Ses kaydı alınamadı. Lütfen tekrar deneyin veya ses dosyası yükleyin.",true);
+        }
+      }
+      function stopRecording(){
+        if(!state.recorder || state.recorder.state==="inactive"){ resetRecUI(); return; }
+        try{ state.recorder.stop(); }catch(e){ resetRecUI(); }
+      }
+      function tick(){
+        if(!state.recorder) return;
+        state.elapsed=Date.now()-state.startedAt;
+        if(recTime) recTime.textContent=fmtMs(state.elapsed);
+        if(state.elapsed>=MAX_MS){
+          state.elapsed=MAX_MS;
+          if(recTime) recTime.textContent=fmtMs(MAX_MS);
+          stopRecording();
+        }
+      }
+      async function startRecording(){
+        if(isRecording()) return;
+        if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder==="undefined"){
+          setStatus("Bu tarayıcı mikrofon kaydını desteklemiyor. Ses dosyası yükleyebilirsiniz.",true);
+          return;
+        }
+        var mime=pickMime();
+        try{
+          var stream=await navigator.mediaDevices.getUserMedia({audio:true});
+          clear();
+          state.stream=stream;
+          var recorder;
+          try{ recorder=mime?new MediaRecorder(stream,{mimeType:mime}):new MediaRecorder(stream); }
+          catch(e){ recorder=new MediaRecorder(stream); }
+          state.recorder=recorder;
+          state.mime=recorder.mimeType || mime || "audio/webm";
+          state.chunks=[];
+          state.startedAt=Date.now(); state.elapsed=0;
+          recorder.addEventListener("dataavailable",function(ev){ if(ev.data && ev.data.size>0) state.chunks.push(ev.data); });
+          recorder.addEventListener("stop",finish);
+          recorder.addEventListener("error",function(){ setStatus("Ses kaydı sırasında hata oluştu.",true); });
+          recorder.start(250);
+          if(recBox) recBox.hidden=false;
+          if(recStop) recStop.hidden=false;
+          if(mic){ mic.disabled=true; mic.setAttribute("aria-pressed","true"); }
+          if(recTime) recTime.textContent="00:00";
+          clearTimer(); state.timer=setInterval(tick,200);
+          setStatus("Kayıt sürüyor...");
+        }catch(err){
+          stopStream(); state.recorder=null; resetRecUI();
+          setStatus("Mikrofon başlatılamadı. Tarayıcı izinlerini kontrol edin veya ses dosyası yükleyin.",true);
+        }
+      }
+      if(mic) mic.addEventListener("click",startRecording);
+      if(recStop) recStop.addEventListener("click",stopRecording);
+      if(audioBtn && audioInput) audioBtn.addEventListener("click",function(){ audioInput.click(); });
+      if(audioInput) audioInput.addEventListener("change",function(){
+        var f=audioInput.files && audioInput.files[0] ? audioInput.files[0] : null;
+        if(!f) return;
+        if(f.size>5*1024*1024){
+          setStatus("Ses dosyası 5 MB sınırını aşıyor. Lütfen daha kısa bir kayıt seçin.",true);
+          audioInput.value=""; return;
+        }
+        clear(); state.file=f; state.mime=f.type||"";
+        showPreview(f.name,"Ses dosyası · "+(f.name||"ses"));
+        setStatus("Ses dosyası hazır. Taslak oluşturabilirsiniz.");
+      });
+      return { getFile:function(){ return state.file; }, isRecording:isRecording, clear:clear };
+    }
+  };
+})();
+</script>"""
 
 KOBI_AI_JS = r"""<script id="tm-v025-kobi-ai">
 (function(){
@@ -56,16 +221,20 @@ KOBI_AI_JS = r"""<script id="tm-v025-kobi-ai">
     statusEl.textContent=msg||"";
     statusEl.className="tm-ai-status"+(error?" tm-ai-error":"");
   }
+  var audioApi=window.TMAiAudio?window.TMAiAudio.create("ai-rfq",status):null;
   fetch("/api/ai/status",{cache:"no-store"}).then(function(r){return r.json();}).then(function(d){
     if(d && d.ai_enabled){ card.hidden=false; } else { card.hidden=true; }
   }).catch(function(){ card.hidden=true; });
   btn.addEventListener("click", async function(){
     var text=(txt.value||"").trim();
     var f=file.files && file.files[0] ? file.files[0] : null;
-    if(!text && !f){ status("Lütfen kısa bir metin yazın veya bir fotoğraf seçin.",true); return; }
+    var af=audioApi?audioApi.getFile():null;
+    if(audioApi && audioApi.isRecording()){ status("Kayıt sürüyor, önce kaydı durdurun.",true); return; }
+    if(!text && !f && !af){ status("Lütfen kısa bir metin yazın, fotoğraf seçin veya ses kaydı ekleyin.",true); return; }
     var fd=new FormData();
     if(text) fd.append("raw_text",text);
     if(f) fd.append("image",f);
+    if(af) fd.append("audio",af,af.name||"ses-kaydi.webm");
     btn.disabled=true; status("Taslak hazırlanıyor...");
     try{
       var tok=localStorage.getItem("token")||"";
@@ -139,16 +308,20 @@ SUPPLIER_AI_JS = r"""<script id="tm-v025-supplier-ai">
     statusEl.textContent=msg||"";
     statusEl.className="tm-ai-status"+(error?" tm-ai-error":"");
   }
+  var audioApi=window.TMAiAudio?window.TMAiAudio.create("ai-quote",status):null;
   fetch("/api/ai/status",{cache:"no-store"}).then(function(r){return r.json();}).then(function(d){
     if(d && d.ai_enabled){ card.hidden=false; } else { card.hidden=true; }
   }).catch(function(){ card.hidden=true; });
   btn.addEventListener("click", async function(){
     var text=(txt.value||"").trim();
     var f=file.files && file.files[0] ? file.files[0] : null;
-    if(!text && !f){ status("Lütfen kısa bir açıklama yazın veya fiyat listenizin fotoğrafını seçin.",true); return; }
+    var af=audioApi?audioApi.getFile():null;
+    if(audioApi && audioApi.isRecording()){ status("Kayıt sürüyor, önce kaydı durdurun.",true); return; }
+    if(!text && !f && !af){ status("Lütfen kısa bir açıklama yazın, fotoğraf seçin veya ses kaydı ekleyin.",true); return; }
     var fd=new FormData();
     if(text) fd.append("raw_text",text);
     if(f) fd.append("image",f);
+    if(af) fd.append("audio",af,af.name||"ses-kaydi.webm");
     btn.disabled=true; status("Taslak hazırlanıyor...");
     try{
       var res=await fetch("/api/public/magic/"+encodeURIComponent(token)+"/ai-draft-quote",{method:"POST",body:fd});
@@ -193,6 +366,8 @@ def apply_kobi_ai(html: str) -> str:
         html = html.replace("</head>", AI_CSS + "\n</head>", 1)
     if 'id="ai-rfq-card"' not in html:
         html = html.replace('<form id="rfq-form">', '<form id="rfq-form">\n' + AI_RFQ_HTML, 1)
+    if "tm-v0253-audio" not in html:
+        html = _insert_before_last_body(html, AI_AUDIO_JS)
     if "tm-v025-kobi-ai" not in html:
         html = _insert_before_last_body(html, KOBI_AI_JS)
     return html
@@ -203,6 +378,8 @@ def apply_supplier_ai(html: str) -> str:
         html = html.replace("</head>", AI_CSS + "\n</head>", 1)
     if 'id="ai-quote-card"' not in html:
         html = html.replace('<div class="card" id="form-view" hidden>', '<div class="card" id="form-view" hidden>\n' + AI_QUOTE_HTML, 1)
+    if "tm-v0253-audio" not in html:
+        html = _insert_before_last_body(html, AI_AUDIO_JS)
     if "tm-v025-supplier-ai" not in html:
         html = _insert_before_last_body(html, SUPPLIER_AI_JS)
     return html
