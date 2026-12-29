@@ -263,6 +263,7 @@ KOBI_JS = r"""<script id="tm-v024-script">
   function fmtInt(v){ var n=Number(v)||0; return n.toLocaleString("tr-TR"); }
   function fmtMoney(v){ var s=String(v==null?"0":v), neg=s.charAt(0)==="-"; if(neg)s=s.slice(1); var p=s.split("."); var w=(p[0]||"0").replace(/\B(?=(\d{3})+(?!\d))/g,"."); var f=((p[1]||"")+"00").slice(0,2); return (neg?"-":"")+w+","+f; }
   function fmtDate(v){ if(!v) return ""; var s=String(v); if(s.indexOf("T")>0 && !/[zZ]$|[+-]\d{2}:?\d{2}$/.test(s)) s+="Z"; var d=new Date(s); if(isNaN(d.getTime())) return ""; return d.toLocaleString("tr-TR",{day:"2-digit",month:"2-digit",year:"numeric",hour:"2-digit",minute:"2-digit"}); }
+  function isRfqExpired(r){ if(!r || !r.deadline) return false; var s=String(r.deadline); if(s.indexOf("T")>0 && !/[zZ]$|[+-]\d{2}:?\d{2}$/.test(s)) s+="Z"; var d=new Date(s); return !isNaN(d.getTime()) && d.getTime() < Date.now(); }
   function daysLeft(deadline){
     if(!deadline) return "-";
     var d=new Date(deadline); if(isNaN(d.getTime())) return "-";
@@ -439,7 +440,7 @@ KOBI_JS = r"""<script id="tm-v024-script">
     var badge=document.getElementById("tm-nav-rfq-badge");
     try{
       var arr = (typeof allRfqs !== "undefined" && allRfqs) ? allRfqs : [];
-      var active=arr.filter(function(r){return r.status==="open";}).length;
+      var active=arr.filter(function(r){return r.status==="open" && !isRfqExpired(r);}).length;
       if(badge){ badge.textContent=String(active); badge.hidden=active===0; }
     }catch(e){}
   }
