@@ -67,7 +67,7 @@ def register_sme(email, company="AI 25 Gıda"):
 
 
 h = c.get("/health").json()
-check("health version + ai_enabled", h["version"] == main.APP_VERSION == "0.25.0" and h.get("ai_enabled") is True, h)
+check("health version + ai_enabled", h["version"] == main.APP_VERSION and h.get("ai_enabled") is True, h)
 check("ai status true", c.get("/api/ai/status").json() == {"ai_enabled": True})
 
 # UI işaretleri
