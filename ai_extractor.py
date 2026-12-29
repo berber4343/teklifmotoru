@@ -269,7 +269,7 @@ class GeminiExtractorProvider(AIExtractorProvider):
         req = urllib.request.Request(url, data=data, method="POST",
                                      headers={"Content-Type": "application/json",
                                               "x-goog-api-key": self.api_key,
-                                               "User-Agent": "TeklifMotoru/0.25.3"})
+                                               "User-Agent": "TeklifMotoru/0.25.4"})
         try:
             with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
                 raw = json.loads(resp.read().decode("utf-8", "replace"))
