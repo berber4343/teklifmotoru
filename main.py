@@ -506,6 +506,12 @@ class ProductEventIn(BaseModel):
     event: Optional[str] = None
     meta: dict = {}
 
+
+class QuickInviteIn(BaseModel):
+    supplier_name: str
+    phone: Optional[str] = None
+    email: Optional[str] = None
+
 class MagicLinkRequest(BaseModel):
     supplier_ids: List[int]
 
@@ -1333,7 +1339,7 @@ def send_push_to(audience: str, user_key: str, title: str, body: str, link: str 
 
 
 # ---------- APP ----------
-APP_VERSION = "0.25.4"
+APP_VERSION = "0.25.5"
 CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", APP_BASE_URL).split(",") if o.strip()]
 app = FastAPI(title="TeklifMotoru API", version=APP_VERSION,
               docs_url=None, redoc_url=None, openapi_url=None)
@@ -2910,6 +2916,90 @@ def create_manual_quote(rfq_id: int, data: ManualQuoteIn,
         "entry_channel": channel,
         "entry_label": _manual_entry_label(q),
         "total": f"{(total.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)):.2f}",
+    }
+
+
+@app.post("/api/rfqs/{rfq_id}/quick-invite")
+def quick_invite(rfq_id: int, data: QuickInviteIn,
+                 sme: Sme = Depends(get_current_sme),
+                 db: Session = Depends(get_db)):
+    """Rehber dışı tedarikçi için ad + opsiyonel telefondan hızlı magic link üretir."""
+    rfq = db.query(Rfq).filter(Rfq.id == rfq_id, Rfq.sme_id == sme.id).first()
+    if not rfq:
+        raise HTTPException(status_code=404, detail="RFQ bulunamadı")
+    if rfq.status != "open" or (rfq.deadline and rfq.deadline < utcnow()):
+        raise HTTPException(
+            status_code=400,
+            detail="Kapalı, onaylanmış veya süresi dolmuş talebe hızlı davet oluşturulamaz.",
+        )
+    name = " ".join((data.supplier_name or "").split())
+    if len(name) < 2 or len(name) > 120:
+        raise HTTPException(status_code=422, detail="Tedarikçi adı 2-120 karakter olmalıdır.")
+    phone_raw = " ".join((data.phone or "").split())[:50] or None
+    email = (data.email or "").strip().lower() or None
+    if email and (len(email) > 254 or not _EMAIL_RE.match(email)):
+        raise HTTPException(status_code=422, detail="Geçerli bir e-posta adresi girin.")
+
+    own_suppliers = db.query(Supplier).filter(
+        Supplier.sme_id == sme.id, Supplier.is_active.isnot(False)).all()
+    norm_name = lambda value: " ".join((value or "").split()).casefold()
+    supplier = next((s for s in own_suppliers if norm_name(s.name) == norm_name(name)), None)
+    incoming_phone_norm = _v023_whatsapp_phone(phone_raw) if phone_raw else None
+    if supplier is None and incoming_phone_norm:
+        supplier = next(
+            (s for s in own_suppliers
+             if _v023_whatsapp_phone(s.phone) == incoming_phone_norm),
+            None,
+        )
+    created_new_supplier = False
+    if supplier is None:
+        supplier = Supplier(sme_id=sme.id, name=name, phone=phone_raw, email=email,
+                            categories=rfq.category)
+        db.add(supplier)
+        db.flush()
+        created_new_supplier = True
+    else:
+        if not (supplier.phone or "").strip() and phone_raw:
+            supplier.phone = phone_raw
+        if not (supplier.email or "").strip() and email:
+            supplier.email = email
+
+    now = utcnow()
+    link = db.query(MagicLink).filter(
+        MagicLink.rfq_id == rfq.id,
+        MagicLink.supplier_id == supplier.id,
+        MagicLink.expires_at > now,
+    ).order_by(MagicLink.created_at.desc(), MagicLink.id.desc()).first()
+    already_invited = link is not None
+    if link is None:
+        link = MagicLink(rfq_id=rfq.id, supplier_id=supplier.id,
+                         token=secrets.token_urlsafe(24),
+                         expires_at=now + timedelta(days=MAGIC_LINK_DAYS))
+        db.add(link)
+    db.commit()
+    db.refresh(link)
+    db.refresh(supplier)
+    if not already_invited:
+        record_product_event(db, "invite_sent", {"channel": "link", "supplier_count": 1})
+
+    magic_url = absolute_url("/teklif/" + link.token)
+    message_text = (
+        f"Merhaba {supplier.name}, {sme.company_name} olarak '{rfq.title}' talebimiz için "
+        f"teklifinizi bekliyoruz. Üyelik gerekmeden 1 dakikada fiyat girebilirsiniz: {magic_url}"
+    )
+    wa_phone = _v023_whatsapp_phone(supplier.phone or phone_raw or "")
+    wa_url = None
+    if wa_phone:
+        wa_url = "https://wa.me/" + wa_phone + "?text=" + urllib.parse.quote(message_text)
+    return {
+        "supplier_id": supplier.id,
+        "supplier_name": supplier.name,
+        "link_id": link.id,
+        "magic_url": magic_url,
+        "whatsapp_share_url": wa_url,
+        "message_text": message_text,
+        "already_invited": already_invited,
+        "created_new_supplier": created_new_supplier,
     }
 
 # ---------- SUPPLIER PORTAL AUTH & PANEL ----------
