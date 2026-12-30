@@ -144,6 +144,18 @@ body.tm-v024.tm-app-ready #app-view .tm-btn-primary{background:#FFFFFF !importan
 /* Davet edilen tedarikçiler */
 .tm-invitations-card{border:1px solid var(--tm-border);border-radius:12px;background:var(--tm-surface);padding:12px;margin:10px 0 14px;}
 .tm-invitations-card h4{margin:0 0 8px;font-size:14px;}
+.tm-quick-invite-card{border:1px solid #BFDBFE;background:#EFF6FF;border-radius:12px;padding:11px 12px;margin:0 0 12px;}
+.tm-quick-invite-title{font-size:13px;font-weight:800;color:var(--tm-primary);margin:0 0 8px;}
+.tm-quick-invite-fields{display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;}
+.tm-quick-invite-fields label{display:flex;flex-direction:column;gap:4px;font-size:11px;font-weight:700;color:#334155;margin:0;min-width:180px;flex:1 1 210px;}
+.tm-quick-invite-fields input{width:100%;font-size:13px;padding:8px 10px;margin:0;background:#fff;border:1px solid #CBD5E1;border-radius:8px;color:var(--tm-text);}
+.tm-quick-invite-fields button{flex:0 0 auto;white-space:nowrap;min-height:38px;padding:8px 13px;}
+.tm-quick-invite-result{display:flex;gap:8px;align-items:center;flex-wrap:wrap;border:1px solid var(--tm-border);background:#fff;border-radius:9px;padding:8px 10px;margin:9px 0 0;font-size:12px;}
+.tm-quick-invite-result[hidden]{display:none !important;}
+.tm-quick-invite-result .tm-quick-msg{flex:1 1 auto;min-width:140px;overflow-wrap:anywhere;}
+.tm-quick-invite-result.tm-quick-error{border-color:#FECACA;background:#FEF2F2;color:#991B1B;}
+.tm-quick-invite-result button{padding:6px 9px;min-height:34px;font-size:12px;}
+.tm-settings-iphone{font-size:12px !important;color:var(--tm-text-muted);margin:8px 0 0 !important;line-height:1.45;}
 .tm-inv-table{display:grid;border:1px solid var(--tm-border);border-radius:10px;overflow:hidden;}
 .tm-inv-row{display:grid;grid-template-columns:minmax(150px,1.2fr) minmax(100px,.8fr) minmax(150px,1fr) minmax(360px,2.3fr);align-items:center;border-bottom:1px solid var(--tm-border);}
 .tm-inv-row:last-child{border-bottom:0;}
@@ -257,6 +269,69 @@ KOBI_V2_JS = r"""<script id="tm-v0251-script">
     b.querySelector("span").textContent = text;
     if(onClick) b.addEventListener("click", onClick);
     return b;
+  }
+
+  function ensureQuickInviteCard(id){
+    var sec=document.getElementById("invite-section"); if(!sec) return;
+    var old=document.getElementById("tm-quick-invite-card"); if(old) old.remove();
+    var card=mk("div","tm-quick-invite-card"); card.id="tm-quick-invite-card";
+    card.appendChild(mk("div","tm-quick-invite-title","Rehber Dışı Tedarikçiye Hızlı Link Üret"));
+    var fields=mk("div","tm-quick-invite-fields");
+    var nameLabel=mk("label","","Tedarikçi / Firma Adı *");
+    var nameInput=document.createElement("input");
+    nameInput.type="text"; nameInput.id="tm-quick-name"; nameInput.maxLength=120;
+    nameInput.placeholder="Örn. Ege Ambalaj Ltd"; nameInput.required=true;
+    nameLabel.appendChild(nameInput); fields.appendChild(nameLabel);
+    var phoneLabel=mk("label","","WhatsApp Telefonu (opsiyonel)");
+    var phoneInput=document.createElement("input");
+    phoneInput.type="tel"; phoneInput.id="tm-quick-phone"; phoneInput.maxLength=50;
+    phoneInput.placeholder="05xx xxx xx xx"; phoneInput.inputMode="tel";
+    phoneLabel.appendChild(phoneInput); fields.appendChild(phoneLabel);
+    var submit=iconBtn("tm-btn tm-btn-outline","link","Link Üret",null);
+    submit.id="tm-quick-submit"; submit.type="button"; submit.setAttribute("data-tm-filled","1");
+    fields.appendChild(submit); card.appendChild(fields);
+    var result=mk("div","tm-quick-invite-result"); result.id="tm-quick-result"; result.hidden=true;
+    card.appendChild(result);
+    var inv=document.getElementById("tm-invitations-card");
+    if(inv && inv.parentNode===sec) sec.insertBefore(card,inv); else sec.insertBefore(card,sec.firstChild);
+    submit.addEventListener("click", async function(){
+      var name=(nameInput.value||"").trim();
+      var phone=(phoneInput.value||"").trim();
+      result.hidden=false; result.className="tm-quick-invite-result"; result.innerHTML="";
+      if(name.length<2){
+        result.className="tm-quick-invite-result tm-quick-error";
+        result.appendChild(mk("span","tm-quick-msg","Tedarikçi / Firma Adı en az 2 karakter olmalıdır."));
+        return;
+      }
+      submit.disabled=true;
+      var label=submit.querySelector("span"); if(label) label.textContent="Link Üretiliyor...";
+      try{
+        var res=await api("/rfqs/"+id+"/quick-invite",{method:"POST",body:JSON.stringify({supplier_name:name,phone:phone||null,email:null})});
+        result.innerHTML="";
+        var msg=mk("span","tm-quick-msg","Link hazır: "+(res.supplier_name||"")+(res.already_invited?" (mevcut davet)":"")+(res.created_new_supplier?" · yeni tedarikçi":""));
+        result.appendChild(msg);
+        var copy=iconBtn("tm-btn tm-btn-outline","copy","Linki Kopyala",async function(){
+          await copyText(res.magic_url||""); toast("Link kopyalandı.");
+        });
+        result.appendChild(copy);
+        if(res.whatsapp_share_url){
+          var wa=iconBtn("tm-btn tm-btn-wa","wa","WhatsApp'tan Gönder",function(){
+            window.open(res.whatsapp_share_url,"_blank","noopener");
+          });
+          result.appendChild(wa);
+        }
+        nameInput.value=""; phoneInput.value="";
+        await loadInvitations(id);
+      }catch(err){
+        result.className="tm-quick-invite-result tm-quick-error"; result.innerHTML="";
+        result.appendChild(mk("span","tm-quick-msg",err.message||"Hızlı link oluşturulamadı."));
+      }finally{
+        submit.disabled=false;
+        var sp=submit.querySelector("span"); if(sp) sp.textContent="Link Üret";
+      }
+    });
+    nameInput.addEventListener("keydown",function(ev){ if(ev.key==="Enter"){ ev.preventDefault(); submit.click(); } });
+    phoneInput.addEventListener("keydown",function(ev){ if(ev.key==="Enter"){ ev.preventDefault(); submit.click(); } });
   }
   function toast(msg){ if(window.TMUI && TMUI.toast) TMUI.toast(msg); else alert(msg); }
   function pad2(n){ return String(n).padStart(2,"0"); }
@@ -632,7 +707,9 @@ KOBI_V2_JS = r"""<script id="tm-v0251-script">
     actions.appendChild(install);
     var logoutBtn=iconBtn("tm-btn tm-btn-outline","arrowLeft","Çıkış Yap",function(){ if(typeof logout==="function") logout(); });
     logoutBtn.id="tm-settings-logout"; actions.appendChild(logoutBtn);
-    prefs.appendChild(actions); prefs.appendChild(mk("p","","Çıkış yaptığınızda bu cihazdaki oturumunuz kapanır."));
+    prefs.appendChild(actions);
+    prefs.appendChild(mk("p","tm-settings-iphone","iPhone (Safari): Alt çubuktaki Paylaş simgesi → Ana Ekrana Ekle."));
+    prefs.appendChild(mk("p","","Çıkış yaptığınızda bu cihazdaki oturumunuz kapanır."));
     sv.appendChild(prefs);
   }
 
@@ -709,6 +786,7 @@ KOBI_V2_JS = r"""<script id="tm-v0251-script">
       top.id="tm-manual-top"; top.style.margin="0 0 10px";
       sec.insertBefore(top, sec.firstChild);
       loadInvitations(id);
+      ensureQuickInviteCard(id);
     }
     // Varsayılan finansman oranı localStorage senkronu
     var slider=document.getElementById("tmv023-rate-slider");
