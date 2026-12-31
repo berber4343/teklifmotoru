@@ -30,6 +30,8 @@ AI_CSS = r"""<style id="tm-v025-ai">
 .tm-ai-audio-preview[hidden]{display:none !important;}
 .tm-ai-audio-preview .tm-audio-name{flex:1 1 auto;min-width:120px;overflow-wrap:anywhere;}
 .tm-ai-audio-preview button{padding:6px 9px;min-height:32px;font-size:12px;}
+.tm-unparsed-note{margin:0 0 10px;padding:8px 10px;border:1px solid #FDE68A;background:#FFFBEB;color:#92400E;border-radius:8px;font-size:12px;line-height:1.45;}
+.tm-unparsed-note strong{font-weight:800;}
 </style>"""
 
 AI_RFQ_HTML = r"""<div class="tm-ai-card" id="ai-rfq-card" hidden>
@@ -77,6 +79,29 @@ AI_AUDIO_JS = r"""<script id="tm-v0253-audio">
 (function(){
   "use strict";
   if(window.TMAiAudio) return;
+  window.TMAiFriendlyError=function(err,status){
+    var msg=String((err && err.message) || "");
+    var low=msg.toLowerCase();
+    var technical=/json|timeout|traceback|exception|undefined|null|failed to fetch|networkerror|load failed|stack|syntax|err_|econn|fetch/.test(low);
+    if(status===429) return "Bugünkü yapay zekâ hakkınız doldu. Lütfen daha sonra tekrar deneyin.";
+    if(status===401||status===403) return "Bu işlem için oturumunuzun süresi dolmuş olabilir. Lütfen sayfayı yenileyip tekrar deneyin.";
+    if(status===413) return "Seçtiğiniz dosya çok büyük. Lütfen daha küçük bir dosya seçin.";
+    if(!status || technical){ return "İnternet bağlantınızda bir sorun var gibi görünüyor. Lütfen bağlantınızı kontrol edip tekrar deneyin."; }
+    if(status>=500 && technical) return "Yapay zekâ şu anda yanıt veremiyor. Lütfen biraz sonra tekrar deneyin.";
+    if(status>=400 && msg && !technical) return msg;
+    return "Yapay zekâdan anlaşılır bir yanıt alamadık. Lütfen tekrar deneyin.";
+  };
+  window.TMAiSetRowNote=function(row,note){
+    if(!row || !row.parentNode) return;
+    var old=row.nextElementSibling;
+    if(old && old.classList && old.classList.contains("tm-unparsed-note")) old.remove();
+    if(!note) return;
+    var div=document.createElement("div");
+    div.className="tm-unparsed-note";
+    div.setAttribute("role","note");
+    div.textContent="Şunu anlayamadım: "+String(note);
+    row.parentNode.insertBefore(div,row.nextSibling);
+  };
   var MAX_MS=60000;
   function pad(n){ return String(n).padStart(2,"0"); }
   function fmtMs(ms){ var s=Math.max(0,Math.floor(ms/1000)); return pad(Math.floor(s/60))+":"+pad(s%60); }
@@ -280,19 +305,39 @@ KOBI_AI_JS = r"""<script id="tm-v025-kobi-ai">
     if(f) fd.append("image",f);
     if(af) fd.append("audio",af,af.name||"ses-kaydi.webm");
     btn.disabled=true; status("Taslak hazırlanıyor...");
+    var failStatus=0;
     try{
       var tok=localStorage.getItem("token")||"";
       var res=await fetch("/api/ai/draft-rfq",{method:"POST",headers:tok?{"Authorization":"Bearer "+tok}:{},body:fd});
       var raw=await res.text(); var data={}; try{data=JSON.parse(raw);}catch(e){data={detail:raw};}
-      if(!res.ok){ var msg=Array.isArray(data.detail)?data.detail.map(function(x){return x.msg||"";}).join("; "):(data.detail||"AI isteği başarısız"); throw new Error(msg); }
-      apply(data);
-    }catch(err){ status(err.message||"AI isteği başarısız",true); }
+      failStatus=res.status;
+      if(!res.ok){ var msg=Array.isArray(data.detail)?data.detail.map(function(x){return x.msg||"";}).join("; "):(data.detail||"İstek tamamlanamadı"); throw new Error(msg); }
+      await apply(data);
+    }catch(err){ status(window.TMAiFriendlyError?window.TMAiFriendlyError(err,failStatus):"Yapay zekâ şu anda yanıt veremiyor. Lütfen biraz sonra tekrar deneyin.",true); }
     finally{ btn.disabled=false; }
   });
-  function apply(data){
+  function hasFormContent(){
+    var title=document.getElementById("rfq_title"), desc=document.getElementById("rfq_desc");
+    if((title && title.value.trim()) || (desc && desc.value.trim())) return true;
+    return Array.prototype.slice.call(document.querySelectorAll("#items .item-row")).some(function(row){
+      var name=row.querySelector(".i-name"), qty=row.querySelector(".i-qty");
+      return !!((name && name.value.trim()) || (qty && qty.value.trim()));
+    });
+  }
+  async function apply(data){
+    var mode="replace";
+    if(hasFormContent()){
+      if(window.uiChoice){
+        mode=await window.uiChoice("Formda zaten bilgi var. Yeni taslağı mevcut listeye eklemek mi, formu değiştirmek mi istersiniz?",{title:"Dolu form",actions:[{value:"add",label:"Listeye Ekle"},{value:"replace",label:"Değiştir",primary:true},{value:"cancel",label:"Vazgeç"}]});
+      } else {
+        mode=confirm("Formdaki bilgiler yeni taslakla değiştirilsin mi?")?"replace":"cancel";
+      }
+    }
+    if(!mode || mode==="cancel"){ status("Mevcut formunuz korundu."); return; }
+    var adding=mode==="add";
     var title=document.getElementById("rfq_title");
-    if(title && data.title_suggestion) title.value=data.title_suggestion;
-    if(data.category_suggestion){
+    if(title && data.title_suggestion && (!adding || !title.value.trim())) title.value=data.title_suggestion;
+    if(data.category_suggestion && !(adding && document.getElementById("rfq_category") && document.getElementById("rfq_category").value)){
       var sel=document.getElementById("rfq_category");
       if(sel){
         var opts=Array.prototype.slice.call(sel.options);
@@ -302,17 +347,14 @@ KOBI_AI_JS = r"""<script id="tm-v025-kobi-ai">
     }
     if(data.deadline_suggestion_iso){
       var dl=document.getElementById("rfq_deadline");
-      var dt=new Date(data.deadline_suggestion_iso);
-      if(dl && !isNaN(dt.getTime())){
-        var pad=function(n){return String(n).padStart(2,"0");};
-        dl.value=dt.getFullYear()+"-"+pad(dt.getMonth()+1)+"-"+pad(dt.getDate())+"T"+pad(dt.getHours())+":"+pad(dt.getMinutes());
-      }
+      var dtValue=window.TMTime?TMTime.toInputDateTime(data.deadline_suggestion_iso):"";
+      if(dl && dtValue && (!adding || !dl.value)) dl.value=dtValue;
     }
     if(Array.isArray(data.items)){
       var wrap=document.getElementById("items");
       if(wrap){
-        wrap.innerHTML="";
-        if(!data.items.length && typeof addItemRow==="function") addItemRow();
+        if(!adding) wrap.innerHTML="";
+        if(!data.items.length && !adding && typeof addItemRow==="function") addItemRow();
         data.items.forEach(function(it){
           if(typeof addItemRow==="function") addItemRow();
           var rows=document.querySelectorAll("#items .item-row");
@@ -323,6 +365,7 @@ KOBI_AI_JS = r"""<script id="tm-v025-kobi-ai">
           if(unitEl) unitEl.value=it.unit||"adet";
           if((it.confidence && it.confidence!=="high") || it.quantity==null) row.classList.add("tm-check");
           row.title=it.source_excerpt||"";
+          if(window.TMAiSetRowNote) window.TMAiSetRowNote(row,it.unparsed_note||"");
         });
       }
     }
@@ -332,7 +375,7 @@ KOBI_AI_JS = r"""<script id="tm-v025-kobi-ai">
     try{
       fetch("/api/kobi/events",{method:"POST",headers:{"Content-Type":"application/json",...(tok?{"Authorization":"Bearer "+tok}:{})},body:JSON.stringify({event_name:"ai_draft_applied",meta:{source:"rfq_ai",item_count:(data.items||[]).length}})}).catch(function(){});
     }catch(e){}
-    if(title){ try{ title.scrollIntoView({behavior:"smooth",block:"center"}); title.focus(); }catch(e){} }
+    if(title && !adding){ try{ title.scrollIntoView({behavior:"smooth",block:"center"}); title.focus(); }catch(e){} }
   }
 })();
 </script>"""
@@ -367,20 +410,46 @@ SUPPLIER_AI_JS = r"""<script id="tm-v025-supplier-ai">
     if(f) fd.append("image",f);
     if(af) fd.append("audio",af,af.name||"ses-kaydi.webm");
     btn.disabled=true; status("Taslak hazırlanıyor...");
+    var failStatus=0;
     try{
       var res=await fetch("/api/public/magic/"+encodeURIComponent(token)+"/ai-draft-quote",{method:"POST",body:fd});
       var raw=await res.text(); var data={}; try{data=JSON.parse(raw);}catch(e){data={detail:raw};}
-      if(!res.ok){ var msg=Array.isArray(data.detail)?data.detail.map(function(x){return x.msg||"";}).join("; "):(data.detail||"AI isteği başarısız"); throw new Error(msg); }
-      apply(data);
-    }catch(err){ status(err.message||"AI isteği başarısız",true); }
+      failStatus=res.status;
+      if(!res.ok){ var msg=Array.isArray(data.detail)?data.detail.map(function(x){return x.msg||"";}).join("; "):(data.detail||"İstek tamamlanamadı"); throw new Error(msg); }
+      await apply(data);
+    }catch(err){ status(window.TMAiFriendlyError?window.TMAiFriendlyError(err,failStatus):"Yapay zekâ şu anda yanıt veremiyor. Lütfen biraz sonra tekrar deneyin.",true); }
     finally{ btn.disabled=false; }
   });
-  function apply(data){
+  function hasQuoteFormContent(){
+    var rows=Array.prototype.slice.call(document.querySelectorAll("#item-rows .item-row"));
+    if(rows.some(function(row){
+      var inp=row.querySelector(".price-input"), un=row.querySelector(".unavailable-input");
+      return !!((inp && inp.value.trim()!=="") || (un && un.checked));
+    })) return true;
+    var ids=["payment_type","delivery_days","shipping_type","notes"];
+    return ids.some(function(id){ var el=document.getElementById(id); return !!(el && el.value && String(el.value).trim()!==""); });
+  }
+  async function apply(data){
+    var mode="replace";
+    if(hasQuoteFormContent()){
+      if(window.uiChoice){
+        mode=await window.uiChoice("Formda zaten bilgi var. Yeni taslaktaki bilgileri boş alanlara eklemek mi, formu değiştirmek mi istersiniz?",{title:"Dolu form",actions:[{value:"add",label:"Listeye Ekle"},{value:"replace",label:"Değiştir",primary:true},{value:"cancel",label:"Vazgeç"}]});
+      } else {
+        mode=confirm("Formdaki bilgiler yeni taslakla değiştirilsin mi?")?"replace":"cancel";
+      }
+    }
+    if(!mode || mode==="cancel"){ status("Mevcut formunuz korundu."); return; }
+    var adding=mode==="add";
     (data.items||[]).forEach(function(it){
       var row=document.querySelector('#item-rows .item-row[data-item-id="'+it.rfq_item_id+'"]');
       if(!row) return;
       var inp=row.querySelector(".price-input");
       var un=row.querySelector(".unavailable-input");
+      var alreadyFilled=!!((inp && inp.value.trim()!=="") || (un && un.checked));
+      if(adding && alreadyFilled){
+        if(window.TMAiSetRowNote) window.TMAiSetRowNote(row,it.unparsed_note||"");
+        return;
+      }
       if(un){
         un.checked=!!it.is_unavailable;
         un.dispatchEvent(new Event("change",{bubbles:true}));
@@ -395,13 +464,17 @@ SUPPLIER_AI_JS = r"""<script id="tm-v025-supplier-ai">
         if(it.confidence && it.confidence!=="high") row.classList.add("tm-check");
       }
       row.title=it.matched_excerpt||"";
+      if(window.TMAiSetRowNote) window.TMAiSetRowNote(row,it.unparsed_note||"");
     });
-    if(window.TM026ApplyPaymentDraft){ window.TM026ApplyPaymentDraft(data); }
-    else if(data.payment_terms_days!==null && data.payment_terms_days!==undefined){ var p=document.getElementById("payment_terms_days"); if(p) p.value=data.payment_terms_days; }
-    if(data.delivery_days!==null && data.delivery_days!==undefined){ var d=document.getElementById("delivery_days"); if(d) d.value=data.delivery_days; }
+    var paySel=document.getElementById("payment_type");
+    if(!adding || !paySel || !paySel.value){
+      if(window.TM026ApplyPaymentDraft){ window.TM026ApplyPaymentDraft(data); }
+      else if(data.payment_terms_days!==null && data.payment_terms_days!==undefined){ var p=document.getElementById("payment_terms_days"); if(p) p.value=data.payment_terms_days; }
+    }
+    if(data.delivery_days!==null && data.delivery_days!==undefined){ var d=document.getElementById("delivery_days"); if(d && (!adding || !d.value)) d.value=data.delivery_days; }
     if(typeof data.shipping_included==="boolean"){
       var st=document.getElementById("shipping_type");
-      if(st){
+      if(st && (!adding || !st.value)){
         st.value=data.shipping_included?"included":"buyer_pickup";
         st.dispatchEvent(new Event("change",{bubbles:true}));
       }
