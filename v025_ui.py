@@ -6,6 +6,9 @@ AI_ENABLED=false iken kartlar gizli kalır ve manuel akış değişmez.
 AI_CSS = r"""<style id="tm-v025-ai">
 .tm-ai-card{border:1px solid #BFDBFE;background:linear-gradient(180deg,#EFF6FF 0%,#FFFFFF 100%);border-radius:12px;padding:15px;margin:0 0 14px;}
 .tm-ai-card[hidden]{display:none !important;}
+.tm-ai-details{margin:0;}
+.tm-ai-summary{cursor:pointer;font-weight:800;color:var(--tm-primary);font-size:13px;line-height:1.45;padding:2px 0;}
+.tm-ai-body{margin-top:10px;}
 .tm-ai-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-weight:800;color:var(--tm-primary);margin-bottom:4px;}
 .tm-ai-badge{font-size:10px;font-weight:800;background:var(--tm-primary);color:#fff;border-radius:999px;padding:2px 8px;}
 .tm-ai-card p{margin:0 0 9px;color:var(--tm-text-muted);font-size:12px;}
@@ -48,21 +51,26 @@ AI_RFQ_HTML = r"""<div class="tm-ai-card" id="ai-rfq-card" hidden>
 </div>"""
 
 AI_QUOTE_HTML = r"""<div class="tm-ai-card" id="ai-quote-card" hidden>
-  <div class="tm-ai-head">✨ Teklifinizi Yazın, Fotoğrafını Atın veya Sesle Gönderin — Form Otomatik Dolsun</div>
-  <p>Fiyat listenizi kısa bir yazıyla, fotoğrafla veya ses kaydıyla iletin; kalem fiyatları, vade ve teslim alanları taslak olarak dolsun.</p>
-  <textarea id="ai-quote-text" maxlength="4000" placeholder="Örn: domates 42 TL, un çuval 780 TL, vade 30 gün, teslim 2 gün"></textarea>
-  <div class="tm-ai-row">
-    <label class="tm-btn tm-ai-audio-btn" for="ai-quote-image"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m3 17 5-4 4 3 3-2 6 4"/></svg><span>Fotoğraf Yükle</span></label>
-    <input type="file" id="ai-quote-image" accept="image/jpeg,image/png,image/webp" hidden/>
-    <button type="button" id="ai-quote-mic" class="tm-btn tm-ai-audio-btn" aria-label="Mikrofonla ses kaydet"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5M8 22h8"/></svg><span>Mikrofonla Söyle</span></button>
-    <button type="button" id="ai-quote-audio-btn" class="tm-btn tm-ai-audio-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12M7 10l5 5 5-5M4 21h16"/></svg><span>Ses Dosyası Yükle</span></button>
-    <input type="file" id="ai-quote-audio" accept=".ogg,.opus,.m4a,.mp3,.wav,.webm,audio/*" hidden/>
-    <button type="button" id="ai-quote-btn" class="tm-btn tm-btn-primary">Taslak Oluştur</button>
-  </div>
-  <div class="tm-ai-recorder" id="ai-quote-recorder" hidden><span class="tm-rec-dot"></span><strong class="tm-ai-rec-time" id="ai-quote-rec-time">00:00</strong><button type="button" id="ai-quote-rec-stop" class="tm-btn tm-btn-outline">Durdur</button></div>
-  <div class="tm-ai-audio-preview" id="ai-quote-audio-preview" hidden></div>
-  <div id="ai-quote-status" class="tm-ai-status" role="status"></div>
-  <p class="tm-ai-note">Gönderdiğiniz metin, fotoğraf veya ses yalnızca formu doldurmak için işlenir, saklanmaz; onaylamadan önce rakamları kontrol edin.</p>
+  <details class="tm-ai-details" id="ai-quote-details">
+    <summary class="tm-ai-summary">Yazarak, fotoğrafla ya da sesle doldurun</summary>
+    <div class="tm-ai-body">
+      <div class="tm-ai-head" hidden>✨ Teklifinizi Yazın, Fotoğrafını Atın veya Sesle Gönderin — Form Otomatik Dolsun</div>
+      <p>Fiyat listenizi kısa bir yazıyla, fotoğrafla veya ses kaydıyla iletin; kalem fiyatları, vade ve teslim alanları taslak olarak dolsun.</p>
+      <textarea id="ai-quote-text" maxlength="4000" placeholder="Örn: domates 42 TL, un çuval 780 TL, vade 30 gün, teslim 2 gün"></textarea>
+      <div class="tm-ai-row">
+        <label class="tm-btn tm-ai-audio-btn" for="ai-quote-image"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m3 17 5-4 4 3 3-2 6 4"/></svg><span>Fotoğraf Yükle</span></label>
+        <input type="file" id="ai-quote-image" accept="image/jpeg,image/png,image/webp" hidden/>
+        <button type="button" id="ai-quote-mic" class="tm-btn tm-ai-audio-btn" aria-label="Mikrofonla ses kaydet"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5M8 22h8"/></svg><span>Mikrofonla Söyle</span></button>
+        <button type="button" id="ai-quote-audio-btn" class="tm-btn tm-ai-audio-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12M7 10l5 5 5-5M4 21h16"/></svg><span>Ses Dosyası Yükle</span></button>
+        <input type="file" id="ai-quote-audio" accept=".ogg,.opus,.m4a,.mp3,.wav,.webm,audio/*" hidden/>
+        <button type="button" id="ai-quote-btn" class="tm-btn tm-btn-primary">Taslak Oluştur</button>
+      </div>
+      <div class="tm-ai-recorder" id="ai-quote-recorder" hidden><span class="tm-rec-dot"></span><strong class="tm-ai-rec-time" id="ai-quote-rec-time">00:00</strong><button type="button" id="ai-quote-rec-stop" class="tm-btn tm-btn-outline">Durdur</button></div>
+      <div class="tm-ai-audio-preview" id="ai-quote-audio-preview" hidden></div>
+      <div id="ai-quote-status" class="tm-ai-status" role="status"></div>
+      <p class="tm-ai-note">Gönderdiğiniz metin, fotoğraf veya ses yalnızca formu doldurmak için işlenir, saklanmaz; onaylamadan önce rakamları kontrol edin.</p>
+    </div>
+  </details>
 </div>"""
 
 AI_AUDIO_JS = r"""<script id="tm-v0253-audio">
@@ -372,17 +380,32 @@ SUPPLIER_AI_JS = r"""<script id="tm-v025-supplier-ai">
       var row=document.querySelector('#item-rows .item-row[data-item-id="'+it.rfq_item_id+'"]');
       if(!row) return;
       var inp=row.querySelector(".price-input");
-      if(inp){
+      var un=row.querySelector(".unavailable-input");
+      if(un){
+        un.checked=!!it.is_unavailable;
+        un.dispatchEvent(new Event("change",{bubbles:true}));
+      }
+      if(it.is_unavailable){
+        if(inp){ inp.value=""; inp.disabled=true; inp.required=false; }
+        row.classList.remove("tm-check");
+      } else if(inp){
+        inp.disabled=false; inp.required=true;
         if(it.unit_price!==null && it.unit_price!==undefined){ inp.value=String(it.unit_price); inp.dispatchEvent(new Event("input",{bubbles:true})); }
         else { row.classList.add("tm-check"); }
+        if(it.confidence && it.confidence!=="high") row.classList.add("tm-check");
       }
-      if(it.confidence && it.confidence!=="high") row.classList.add("tm-check");
       row.title=it.matched_excerpt||"";
     });
     if(window.TM026ApplyPaymentDraft){ window.TM026ApplyPaymentDraft(data); }
     else if(data.payment_terms_days!==null && data.payment_terms_days!==undefined){ var p=document.getElementById("payment_terms_days"); if(p) p.value=data.payment_terms_days; }
     if(data.delivery_days!==null && data.delivery_days!==undefined){ var d=document.getElementById("delivery_days"); if(d) d.value=data.delivery_days; }
-    if(typeof data.shipping_included==="boolean"){ var s=document.getElementById("shipping_included"); if(s) s.checked=data.shipping_included; }
+    if(typeof data.shipping_included==="boolean"){
+      var st=document.getElementById("shipping_type");
+      if(st){
+        st.value=data.shipping_included?"included":"buyer_pickup";
+        st.dispatchEvent(new Event("change",{bubbles:true}));
+      }
+    }
     if(data.notes_suggestion){ var n=document.getElementById("notes"); if(n && !n.value) n.value=data.notes_suggestion; }
     var msgs=(data.warnings||[]).slice();
     if(data.unmatched_lines && data.unmatched_lines.length) msgs.push("Eşleşmeyen satırlar: "+data.unmatched_lines.join(" | "));
@@ -414,7 +437,7 @@ def apply_supplier_ai(html: str) -> str:
     if "tm-v025-ai" not in html:
         html = html.replace("</head>", AI_CSS + "\n</head>", 1)
     if 'id="ai-quote-card"' not in html:
-        html = html.replace('<div class="card" id="form-view" hidden>', '<div class="card" id="form-view" hidden>\n' + AI_QUOTE_HTML, 1)
+        html = html.replace('<form id="quote-form">', AI_QUOTE_HTML + '\n<form id="quote-form">', 1)
     if "tm-v0253-audio" not in html:
         html = _insert_before_last_body(html, AI_AUDIO_JS)
     if "tm-v025-supplier-ai" not in html:
