@@ -504,6 +504,14 @@ KOBI_JS = r"""<script id="tm-v024-script">
     if(r.payment_type==="installment" && r.payment_schedule) return "Parçalı: "+r.payment_schedule.map(function(x){return x.days;}).join("/")+" gün";
     return (Number(r.payment_terms_days)||0)===0?"Peşin":(r.payment_terms_days+" gün");
   }
+  function shippingText(r){
+    if(!r) return "";
+    if(r.shipping_label) return r.shipping_label;
+    if(r.shipping_type==="excluded_priced") return "Nakliye hariç + "+fmtMoney(r.shipping_cost_try)+" TL (peşin sayıldı)";
+    if(r.shipping_type==="buyer_pickup") return "Alıcı teslim alır";
+    if(r.shipping_type==="included") return "Nakliye dahil";
+    return "Nakliye bilgisi eksik";
+  }
   function supplierCell(r, withWinner){
     var wrap=mk("div","tm-supplier-cell");
     wrap.appendChild(document.createTextNode((r.supplier_name||"Tedarikçi")+(withWinner && r.is_awarded ? " · Kazanan" : "")));
@@ -568,7 +576,7 @@ KOBI_JS = r"""<script id="tm-v024-script">
       mrow("Kağıt Üstü Toplam", ranked.map(function(r){return fmtMoney(r.nominal_try)+" TL";}), false, ranked.findIndex(function(r){return parseFloat(r.nominal_try)===bestNom;}));
       var bestPay=Math.max.apply(null, ranked.map(function(r){return Number(r.payment_terms_days)||0;}));
       mrow("Vade", ranked.map(function(r){return paymentText(r);}), false, ranked.findIndex(function(r){return (Number(r.payment_terms_days)||0)===bestPay;}));
-      mrow("Nakliye", ranked.map(function(){return "Dahil";}), false, -1);
+      mrow("Nakliye", ranked.map(function(r){return shippingText(r);}), false, -1);
       var bestDel=Math.min.apply(null, ranked.map(function(r){return Number(r.delivery_days)||0;}));
       mrow("Teslim Süresi", ranked.map(function(r){return r.delivery_days+" gün";}), false, ranked.findIndex(function(r){return (Number(r.delivery_days)||0)===bestDel;}));
       var bestEff=Math.min.apply(null, ranked.map(function(r){return parseFloat(r.effective_cost_try);}));
@@ -594,6 +602,7 @@ KOBI_JS = r"""<script id="tm-v024-script">
         card.appendChild(metricRow("Kağıt üstündeki fiyat",fmtMoney(r.nominal_try)+" TL"));
         card.appendChild(metricRow("Vade",paymentText(r)));
         card.appendChild(metricRow("Teslim",r.delivery_days+" gün"));
+        card.appendChild(metricRow("Nakliye",shippingText(r)));
         var acts=actionButtons(id,r,awardedId); acts.style.marginTop="8px"; card.appendChild(acts);
         cards.appendChild(card);
       });
