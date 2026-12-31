@@ -1,7 +1,7 @@
 import os, re, secrets, hashlib, base64, hmac, json, time, struct, threading, tempfile, csv, io, logging, urllib.request, urllib.error, urllib.parse
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Any
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, ROUND_HALF_UP, ROUND_DOWN
 
 import jwt
 from fastapi import FastAPI, Depends, HTTPException, Request, UploadFile, File, Form
@@ -100,6 +100,25 @@ def _ai_runtime_enabled():
 
 def utcnow():
     return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+try:
+    from zoneinfo import ZoneInfo
+    EUROPE_ISTANBUL = ZoneInfo("Europe/Istanbul")
+except Exception:  # Windows'ta IANA veritabanı yoksa: Türkiye 2016'dan beri sabit UTC+3
+    EUROPE_ISTANBUL = timezone(timedelta(hours=3), "Europe/Istanbul")
+
+
+def _istanbul_now():
+    """Europe/Istanbul saat diliminde timezone-aware güncel zaman."""
+    return datetime.now(EUROPE_ISTANBUL)
+
+
+def _istanbul_month_start_utc_naive():
+    """İçinde bulunulan ayın başlangıcını UTC'ye çevirip naive UTC döndürür."""
+    now_local = _istanbul_now()
+    start_local = now_local.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    return start_local.astimezone(timezone.utc).replace(tzinfo=None)
 
 
 def _iso_z(dt):
@@ -1339,7 +1358,7 @@ def send_push_to(audience: str, user_key: str, title: str, body: str, link: str 
 
 
 # ---------- APP ----------
-APP_VERSION = "0.25.5"
+APP_VERSION = "0.26.0"
 CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", APP_BASE_URL).split(",") if o.strip()]
 app = FastAPI(title="TeklifMotoru API", version=APP_VERSION,
               docs_url=None, redoc_url=None, openapi_url=None)
@@ -5746,6 +5765,18 @@ async function exportRfqCsv(id) {
         if (currentRfq.award && !q.is_awarded) card.appendChild(feedbackButton(q.quote_id));
         cashResults.appendChild(card);
       });
+      var hintBand = null;
+      for (var hi = 0; hi < ranked.length; hi++) {
+        var hint = ranked[hi] && ranked[hi].negotiation_hint;
+        if (hint && hint.text) { hintBand = hint; break; }
+      }
+      if (hintBand) {
+        var band = el("div", "margin:4px 0 12px;padding:9px 11px;border:1px solid #BFDBFE;border-radius:10px;background:#EFF6FF;color:#1E3A8A;font-size:12px;line-height:1.5;display:flex;gap:7px;align-items:flex-start;flex-wrap:wrap;");
+        band.id = "tmv023-negotiation-hint";
+        band.appendChild(el("strong", "white-space:nowrap;", "Pazarlık İpucu"));
+        band.appendChild(el("span", "flex:1 1 220px;", hintBand.text));
+        cashResults.appendChild(band);
+      }
       if (excluded.length) {
         cashResults.appendChild(el("h4", "margin:14px 0 8px;font-size:14px;", "Sıralamaya Dahil Edilmeyen Teklifler (" + excluded.length + ")"));
         excluded.forEach(function (q) {
@@ -9810,6 +9841,94 @@ def _v023_terms_text(days) -> str:
     return f"{days} gün vade"
 
 
+def _v0260_negotiation_hint(entry: dict, best: Optional[dict], rank: int, rate: Decimal):
+    """Uygun teklif için deterministik, kısa ve tedarikçi adı içermeyen pazarlık cümlesi."""
+    try:
+        terms = entry.get("payment_terms_days")
+        effective = to_decimal(entry.get("effective_cost_try"))
+        nominal = to_decimal(entry.get("nominal_try"))
+    except (ValueError, TypeError):
+        return None
+    if effective <= 0 or nominal <= 0:
+        return None
+
+    # Durum A: 1. sıra, vadeli (>=30 gün)
+    if rank == 1 and isinstance(terms, int) and terms >= 30:
+        raw = effective * Decimal("0.99")
+        target = (raw / Decimal("100")).to_integral_value(rounding=ROUND_DOWN) * Decimal("100")
+        if effective - target < Decimal("100"):
+            target = effective - Decimal("100")
+        if target <= 0:
+            return None
+        target = target.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        extra = effective - target
+        if extra <= 0:
+            return None
+        return {
+            "type": "cash_offer",
+            "target_cash_try": f"{target:.2f}",
+            "extra_saving_try": f"{extra:.2f}",
+            "text": (
+                f"Elinizde nakit varsa bu tedarikçiye {_v023_fmt_money(target)} TL peşin önerin; "
+                f"mevcut vadeli teklifinden {_v023_fmt_money(extra)} TL daha avantajlı olur."
+            ),
+        }
+
+    # Durum B: 1. sıra, peşin (0 gün)
+    if rank == 1 and isinstance(terms, int) and terms == 0:
+        r = rate / Decimal("100")
+        raw = nominal * (Decimal("1") + r * Decimal("1.25"))
+        target_60d = (raw / Decimal("100")).to_integral_value(
+            rounding=ROUND_HALF_UP) * Decimal("100")
+        if target_60d <= 0:
+            return None
+        try:
+            calc = calculate_effective_cost(target_60d, 60, rate)
+        except ValueError:
+            return None
+        target_60d_cash = to_decimal(calc["effective_cost_try"])
+        if target_60d_cash >= nominal:
+            return None
+        advantage = nominal - target_60d_cash
+        target_60d = target_60d.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        return {
+            "type": "term_offer",
+            "target_60d_try": f"{target_60d:.2f}",
+            "target_60d_cash_try": f"{target_60d_cash:.2f}",
+            "advantage_try": f"{advantage:.2f}",
+            "text": (
+                f"60 gün vade isterseniz {_v023_fmt_money(target_60d)} TL'ye kadar çıkabilirsiniz; "
+                f"bugünkü parayla {_v023_fmt_money(target_60d_cash)} TL'ye gelir "
+                f"({_v023_fmt_money(advantage)} TL avantaj)."
+            ),
+        }
+
+    # Durum C: 2. veya sonraki sıra; en iyi teklifin adı/tutarı metne girmez.
+    if rank > 1 and best is not None:
+        try:
+            best_effective = to_decimal(best.get("effective_cost_try"))
+        except (ValueError, TypeError):
+            return None
+        if best_effective <= 0:
+            return None
+        diff = effective - best_effective
+        if diff <= 0:
+            return None
+        pct = (diff / effective * Decimal("100")).quantize(
+            Decimal("0.1"), rounding=ROUND_HALF_UP)
+        pct_text = f"{pct:.1f}".replace(".", ",")
+        return {
+            "type": "discount_or_term",
+            "diff_try": f"{diff:.2f}",
+            "discount_pct": f"{pct:.1f}",
+            "text": (
+                f"Bu tedarikçiyle çalışmak isterseniz yaklaşık %{pct_text} indirim "
+                f"({_v023_fmt_money(diff)} TL) veya ek vade isterseniz en avantajlı teklifle başa başa gelir."
+            ),
+        }
+    return None
+
+
 @app.get("/api/rfqs/{rfq_id}/cash-comparison")
 def cash_comparison(rfq_id: int, monthly_cost_pct: str = "4.00",
                     silent: int = 0,
@@ -9823,10 +9942,12 @@ def cash_comparison(rfq_id: int, monthly_cost_pct: str = "4.00",
     eligible.sort(key=lambda e: (to_decimal(e["effective_cost_try"]),
                                  to_decimal(e["nominal_try"]), e["quote_id"]))
     ranked = []
+    best_eligible = eligible[0] if eligible else None
     for idx, e in enumerate(eligible, start=1):
         row = _v023_quote_short(e)
         row["rank"] = idx
         row["is_awarded"] = (e["quote_id"] == award_quote_id)
+        row["negotiation_hint"] = _v0260_negotiation_hint(e, best_eligible, idx, rate)
         ranked.append(row)
     excluded = []
     for e in sorted([x for x in evals if not x["eligible"]], key=lambda x: x["quote_id"]):
@@ -9849,6 +9970,7 @@ def cash_comparison(rfq_id: int, monthly_cost_pct: str = "4.00",
             "exclusion_reasons": e["exclusion_reasons"],
             "exclusion_label": e["exclusion_label"],
             "is_awarded": (e["quote_id"] == award_quote_id),
+            "negotiation_hint": None,
         }
         excluded.append(row)
     if not silent:
@@ -9862,6 +9984,115 @@ def cash_comparison(rfq_id: int, monthly_cost_pct: str = "4.00",
         "ranked_quotes": ranked,
         "excluded_quotes": excluded,
     }
+
+
+SAVINGS_PERIOD_LABELS = {"month": "bu ay", "3m": "son 3 ayda", "all": "toplamda"}
+
+
+def _v0260_savings_share_text(label: str, award_count: int, term: Decimal,
+                              vs_runner_up: Decimal, net: Decimal) -> str:
+    """WhatsApp'a kopyalanabilir, şişirme yapmayan 3 satırlık dönem özeti."""
+    def signed(value: Decimal) -> str:
+        if value > 0:
+            return "+" + _v023_fmt_money(value)
+        if value < 0:
+            return "-" + _v023_fmt_money(-value)
+        return "+0,00"
+
+    lines = ["TeklifMotoru — " + label]
+    if award_count == 0:
+        lines.append("Henüz onaylanmış alım yok.")
+    else:
+        label_net = "Net kazanç" if net > 0 else "Net fark"
+        lines.append(
+            f"{award_count} alım onayladınız · {label_net}: {_v023_fmt_money(net)} TL"
+        )
+    lines.append(
+        f"Vade avantajı: +{_v023_fmt_money(term)} TL · "
+        f"Alternatife göre net fark: {signed(vs_runner_up)} TL"
+    )
+    return "\n".join(lines)
+
+
+def _v0260_savings_summary(db: Session, sme: Sme, rate: Decimal, period: str) -> dict:
+    now = utcnow()
+    if period == "month":
+        cutoff = _istanbul_month_start_utc_naive()
+    elif period == "3m":
+        cutoff = now - timedelta(days=90)
+    else:
+        cutoff = None
+
+    awards = db.query(Award).join(Rfq, Award.rfq_id == Rfq.id).filter(
+        Rfq.sme_id == sme.id).all()
+    if cutoff is not None:
+        awards = [a for a in awards
+                  if a.awarded_at is not None and a.awarded_at >= cutoff]
+
+    rfq_ids = {a.rfq_id for a in awards}
+    rfqs = db.query(Rfq).filter(Rfq.id.in_(rfq_ids)).all() if rfq_ids else []
+    rfq_by_id = {r.id: r for r in rfqs}
+    term_total = Decimal("0")
+    vs_total = Decimal("0")
+    comparable_count = 0
+    excluded_count = 0
+
+    for award in awards:
+        rfq = rfq_by_id.get(award.rfq_id)
+        if not rfq:
+            excluded_count += 1
+            continue
+        evals = _v023_evaluate_rfq_quotes(db, rfq, rate)
+        awarded = next((e for e in evals if e["quote_id"] == award.quote_id), None)
+        if not awarded or not awarded["eligible"]:
+            excluded_count += 1
+            continue
+        comparable_count += 1
+        nominal = to_decimal(awarded["nominal_try"])
+        effective = to_decimal(awarded["effective_cost_try"])
+        term_total += max(Decimal("0"), nominal - effective)
+        alternatives = [e for e in evals
+                        if e["eligible"] and e["quote_id"] != awarded["quote_id"]]
+        if alternatives:
+            nearest = min(alternatives, key=lambda e: (
+                to_decimal(e["effective_cost_try"]), e["quote_id"]))
+            vs_total += to_decimal(nearest["effective_cost_try"]) - effective
+
+    term_q = term_total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    vs_q = vs_total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    net_q = (term_total + vs_total).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    label = SAVINGS_PERIOD_LABELS[period]
+    share_text = _v0260_savings_share_text(
+        label, len(awards), term_q, vs_q, net_q)
+    return {
+        "period": period,
+        "period_label": label,
+        "period_start": _iso_z(cutoff),
+        "period_end": _iso_z(now),
+        "monthly_cost_pct": _v023_rate_str(rate),
+        "basis": "TRY_EXCL_VAT",
+        "award_count": len(awards),
+        "comparable_award_count": comparable_count,
+        "excluded_non_comparable_count": excluded_count,
+        "term_advantage_try": f"{term_q:.2f}",
+        "vs_runner_up_try": f"{vs_q:.2f}",
+        "net_advantage_try": f"{net_q:.2f}",
+        "headline_total_try": f"{net_q:.2f}",
+        "share_text": share_text,
+        "whatsapp_share_url": "https://wa.me/?text=" + urllib.parse.quote(share_text),
+    }
+
+
+@app.get("/api/kobi/savings-summary")
+def kobi_savings_summary(period: str = "month", monthly_cost_pct: str = "4.00",
+                         sme: Sme = Depends(get_current_sme),
+                         db: Session = Depends(get_db)):
+    """Onaylı alımlardan dönem bazlı, şeffaf ve şişirilmemiş kazanç özeti."""
+    if period not in SAVINGS_PERIOD_LABELS:
+        raise HTTPException(status_code=422,
+                            detail="Dönem month, 3m veya all olmalıdır")
+    rate = _v023_rate(monthly_cost_pct)
+    return _v0260_savings_summary(db, sme, rate, period)
 
 
 @app.get("/api/rfqs/{rfq_id}/patron-summary")
