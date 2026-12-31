@@ -125,7 +125,7 @@ def cash(tok, rfq_id, rate="4.00"):
 
 # ---------- Sürüm ve arayüz işaretleri ----------
 h = c.get("/health").json()
-check("health version 0.26.4", h["version"] == main.APP_VERSION == "0.26.4" and h["ok"], h)
+check("health version 0.26.5", h["version"] == main.APP_VERSION == "0.26.5" and h["ok"], h)
 kobi = c.get("/kobi").text
 for marker in [
     "tm-savings-hero", "tm-savings-title", "tm-savings-term", "tm-savings-vs",

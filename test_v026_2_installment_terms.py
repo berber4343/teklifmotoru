@@ -142,7 +142,7 @@ def cash(tok, rfq_id, rate="4.00"):
 
 # ---------- Sürüm, şema ve arayüz işaretleri ----------
 h = c.get("/health").json()
-check("health version 0.26.4", h["version"] == main.APP_VERSION == "0.26.4" and h["ok"], h)
+check("health version 0.26.5", h["version"] == main.APP_VERSION == "0.26.5" and h["ok"], h)
 check("quote payment_type column", "payment_type" in {x.name for x in main.Quote.__table__.columns})
 check("quote payment_schedule_json column", "payment_schedule_json" in {x.name for x in main.Quote.__table__.columns})
 kobi = c.get("/kobi").text

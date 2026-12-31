@@ -1,4 +1,6 @@
 import os, re, secrets, hashlib, base64, hmac, json, time, struct, threading, tempfile, csv, io, logging, urllib.request, urllib.error, urllib.parse
+import html as html_lib
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone, date
 from typing import Optional, List, Any
 from decimal import Decimal, ROUND_HALF_UP, ROUND_DOWN
@@ -56,9 +58,107 @@ if DATABASE_URL.startswith("postgres://"):
 
 # Otomatik e-posta: RESEND_API_KEY tanımlıysa Resend üzerinden gönderilir.
 # Anahtar yoksa sistem içi bildirimler çalışmaya devam eder, e-posta gönderilmez.
-APP_BASE_URL = os.getenv("APP_BASE_URL", "https://teklifmotoru-production-a6a28ded.up.railway.app").rstrip("/")
+def _normalize_base_url(value: str) -> str:
+    """APP_BASE_URL/istek kaynaklı taban adresi güvenli hale getirir."""
+    raw = (value or "").strip().rstrip("/")
+    if not raw:
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return ""
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return ""
+    if parsed.query or parsed.fragment:
+        return ""
+    if not re.fullmatch(r"[A-Za-z0-9.\-]+(?::\d{1,5})?", parsed.netloc):
+        return ""
+    return parsed.scheme + "://" + parsed.netloc + parsed.path.rstrip("/")
+
+
+_ENV_APP_BASE_URL = _normalize_base_url(os.getenv("APP_BASE_URL", ""))
+# Geriye uyumluluk: istek bağlamı olmayan testler/araçlar APP_BASE_URL'ı okuyabilir.
+APP_BASE_URL = _ENV_APP_BASE_URL
+_REQUEST_BASE_URL: ContextVar[str] = ContextVar("tm_request_base_url", default="")
+
+
+def _request_base_url(request: Request) -> str:
+    """Mevcut isteğin host'undan güvenli taban adres üretir."""
+    try:
+        scheme = (request.url.scheme or "").lower()
+        host = request.url.netloc
+    except Exception:
+        return ""
+    if scheme not in ("http", "https") or not host or len(host) > 255:
+        return ""
+    if not re.fullmatch(r"[A-Za-z0-9.\-]+(?::\d{1,5})?", host):
+        return ""
+    return scheme + "://" + host
+
+
+def _base_url() -> str:
+    """Tüm mutlak magic link ve paylaşım URL'leri için tek kaynak."""
+    configured = _normalize_base_url(os.getenv("APP_BASE_URL", ""))
+    if configured:
+        return configured
+    request_base = _REQUEST_BASE_URL.get()
+    if request_base:
+        return request_base
+    # İstek bağlamı dışında (ör. arka plan görevi) son güvenli taban adres kullanılır.
+    return _normalize_base_url(APP_BASE_URL)
+
+
 RESEND_API_KEY = os.getenv("RESEND_API_KEY", "").strip()
 EMAIL_FROM = os.getenv("EMAIL_FROM", "TeklifMotoru <onboarding@resend.dev>")
+SUPPORT_CONTACT = (os.getenv("SUPPORT_CONTACT") or "").strip()
+SUPPORT_DEFAULT_MESSAGE = ("Otomatik e-posta şu an kapalı. Şifre sıfırlama için "
+                           "TeklifMotoru yöneticinizle iletişime geçin.")
+
+
+def _support_contact_value() -> str:
+    return (os.getenv("SUPPORT_CONTACT", SUPPORT_CONTACT) or "").strip()
+
+
+def support_contact_message() -> str:
+    contact = _support_contact_value()
+    if contact:
+        return ("Otomatik e-posta şu an kapalı. Şifre sıfırlama için destek ekibimizle "
+                f"iletişime geçin: {contact}")
+    return SUPPORT_DEFAULT_MESSAGE
+
+
+OG_IMAGE_FILENAME = "og-teklifmotoru.png"
+OG_IMAGE_PATH = "/og-teklifmotoru.png"
+OG_DESCRIPTION = "Üye olmadan 1 dakikada fiyat verin. Kapalı zarf garantisi."
+OG_DEFAULT_TITLE = "TeklifMotoru — Tedarikçi Teklif Formu"
+
+
+def _supplier_og_tags(buyer_name: str) -> str:
+    """Magic link <head> için gizlilik-güvenli Open Graph etiketleri üretir."""
+    company = " ".join((buyer_name or "").split())[:200]
+    title = (f"{company} sizden fiyat istiyor — TeklifMotoru"
+             if company else OG_DEFAULT_TITLE)
+    base = _base_url()
+    image_url = (base + OG_IMAGE_PATH) if base else OG_IMAGE_PATH
+    return "\n".join([
+        f'<meta property="og:title" content="{html_lib.escape(title, quote=True)}"/>',
+        f'<meta property="og:description" content="{html_lib.escape(OG_DESCRIPTION, quote=True)}"/>',
+        f'<meta property="og:image" content="{html_lib.escape(image_url, quote=True)}"/>',
+    ])
+
+
+def _render_forgot_support_ui(html_text: str, marker: str, fields_id: str,
+                              support_id: str) -> str:
+    """E-posta kapalıyken şifremi unuttum formu yerine destek bilgisini gösterir."""
+    if RESEND_API_KEY:
+        return html_text.replace(marker, "", 1)
+    support = (f'<div id="{support_id}" class="tm-forgot-support" role="status" '
+               'style="margin:6px 0 4px;padding:10px 12px;border-radius:10px;'
+               'background:#f1f5f9;color:#334155;">'
+               f'{html_lib.escape(support_contact_message())}</div>')
+    html_text = html_text.replace(marker, support, 1)
+    return html_text.replace(f'<div id="{fields_id}">',
+                             f'<div id="{fields_id}" hidden>', 1)
 
 # Cihaz bildirimleri (Web Push / VAPID)
 VAPID_PUBLIC_KEY = os.getenv("VAPID_PUBLIC_KEY", "").strip()
@@ -1335,11 +1435,12 @@ def _delete_push_subscription(db: Session, audience: str, user_key, endpoint: st
 
 
 def absolute_url(path: str) -> str:
+    base = _base_url()
     if not path:
-        return APP_BASE_URL + "/"
+        return (base + "/") if base else "/"
     if path.startswith("http://") or path.startswith("https://"):
         return path
-    return APP_BASE_URL + path
+    return (base + path) if base else path
 
 
 def send_email(to_email: Optional[str], subject: str, text: str) -> bool:
@@ -1560,8 +1661,8 @@ def send_push_to(audience: str, user_key: str, title: str, body: str, link: str 
 
 
 # ---------- APP ----------
-APP_VERSION = "0.26.4"
-CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", APP_BASE_URL).split(",") if o.strip()]
+APP_VERSION = "0.26.5"
+CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", _ENV_APP_BASE_URL).split(",") if o.strip()]
 app = FastAPI(title="TeklifMotoru API", version=APP_VERSION,
               docs_url=None, redoc_url=None, openapi_url=None)
 app.on_event("startup")(_start_reminder_worker)
@@ -1572,6 +1673,23 @@ app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS, allow_credentials
 SECURITY_CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
                 "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; manifest-src 'self'; "
                 "worker-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'")
+
+
+@app.middleware("http")
+async def app_base_url_fallback(request: Request, call_next):
+    """APP_BASE_URL yoksa isteğin kendi host'unu istek boyunca güvenli taban yapar."""
+    global APP_BASE_URL
+    token = None
+    if not _normalize_base_url(os.getenv("APP_BASE_URL", "")):
+        request_base = _request_base_url(request)
+        if request_base:
+            token = _REQUEST_BASE_URL.set(request_base)
+            APP_BASE_URL = request_base
+    try:
+        return await call_next(request)
+    finally:
+        if token is not None:
+            _REQUEST_BASE_URL.reset(token)
 
 
 @app.middleware("http")
@@ -1683,7 +1801,9 @@ def forgot_password_sme(data: ForgotPasswordRequest, db: Session = Depends(get_d
         sme = db.query(Sme).filter(Sme.email == email).first()
         if sme:
             _send_password_reset(db, "sme", email)
-    return {"ok": True, "email_enabled": bool(RESEND_API_KEY)}
+    return {"ok": True, "email_enabled": bool(RESEND_API_KEY),
+            "support_contact": _support_contact_value(),
+            "support_message": support_contact_message()}
 
 
 @app.post("/api/supplier/forgot-password")
@@ -1693,7 +1813,9 @@ def forgot_password_supplier(data: ForgotPasswordRequest, db: Session = Depends(
         exists = db.query(Supplier.id).filter(Supplier.email == email).first()
         if exists:
             _send_password_reset(db, "supplier", email)
-    return {"ok": True, "email_enabled": bool(RESEND_API_KEY)}
+    return {"ok": True, "email_enabled": bool(RESEND_API_KEY),
+            "support_contact": _support_contact_value(),
+            "support_message": support_contact_message()}
 
 
 @app.get("/api/password-reset/{raw_token}")
@@ -2488,6 +2610,7 @@ def _create_magic_links_for_suppliers(db: Session, rfq: Rfq, sme: Sme, suppliers
         created.append({"supplier_id": sup.id, "supplier_name": sup.name,
                         "supplier_email": sup.email, "supplier_phone": sup.phone,
                         "token": token, "url": f"/teklif/{token}",
+                        "magic_url": absolute_url(f"/teklif/{token}"),
                         "email_sent": False})
     return created
 
@@ -2686,7 +2809,7 @@ def remind_magic_link(rfq_id: int, link_id: int,
     db.commit()
     record_product_event(db, "invite_sent", {"channel": "remind", "supplier_count": 1})
     supplier_name = link.supplier.name if link.supplier else "Tedarikçi"
-    link_url = f"{APP_BASE_URL}/teklif/{link.token}"
+    link_url = absolute_url(f"/teklif/{link.token}")
     message_text = (f"Merhaba {supplier_name}, {sme.company_name} olarak "
                     f"'{rfq.title}' talebimiz için teklifinizi bekliyoruz. "
                     f"Üyelik gerekmeden 1 dakikada fiyat girebilirsiniz: {link_url}")
@@ -4546,9 +4669,12 @@ button.detail-back:hover { background: #f1f5f9; box-shadow: none; transform: non
 </form>
 <button type="button" id="show-forgot" class="btn-link">Şifremi unuttum</button>
 <form id="forgot-form" hidden>
+<!--TM_SME_FORGOT_SUPPORT-->
+<div id="forgot-fields">
 <label>E-posta <input type="email" id="forgot_email" required/></label>
 <p class="muted" style="margin-top:-4px;">Kayıtlı e-posta adresinize 30 dakika geçerli bir sıfırlama bağlantısı gönderilir.</p>
 <button type="submit">Sıfırlama Bağlantısı Gönder</button>
+</div>
 <button type="button" id="hide-forgot" style="background:#e2e8f0;color:#334155;box-shadow:none;">Geri</button>
 <p id="forgot-msg" class="muted"></p>
 </form>
@@ -4696,7 +4822,7 @@ document.getElementById("company-row").style.display="none";
 document.getElementById("auth-form").onsubmit=async(e)=>{e.preventDefault();const email=document.getElementById("email").value;const password=document.getElementById("password").value;if(currentView==="register"){const errs=passwordErrors(password);if(errs.length){alert("Şifre kuralları: "+errs.join(", ")+".");return;}}const btn=e.target.querySelector('button[type=submit]');TMUI.busy(btn,true);try{let data;if(currentView==="register"){const company_name=document.getElementById("company_name").value;data=await api("/auth/register",{method:"POST",body:JSON.stringify({email,password,company_name})})}else{data=await api("/auth/login",{method:"POST",body:JSON.stringify({email,password})})}token=data.token;localStorage.setItem("token",token);localStorage.setItem("sme",JSON.stringify(data.sme));TMUI.busy(btn,false);showApp()}catch(err){alert(err.message);TMUI.busy(btn,false)}};
 document.getElementById("show-forgot").onclick=()=>{document.getElementById("auth-form").hidden=true;document.getElementById("show-forgot").hidden=true;document.querySelector("#auth-view .tabs").hidden=true;document.getElementById("forgot-form").hidden=false;document.getElementById("forgot-msg").textContent="";};
 document.getElementById("hide-forgot").onclick=()=>{document.getElementById("auth-form").hidden=false;document.getElementById("show-forgot").hidden=false;document.querySelector("#auth-view .tabs").hidden=false;document.getElementById("forgot-form").hidden=true;};
-document.getElementById("forgot-form").onsubmit=async(e)=>{e.preventDefault();const email=document.getElementById("forgot_email").value;const msg=document.getElementById("forgot-msg");try{const data=await api("/auth/forgot-password",{method:"POST",body:JSON.stringify({email})});msg.textContent=data.email_enabled?"Eğer bu e-posta kayıtlıysa 30 dakika geçerli sıfırlama bağlantısı gönderildi. Gelen kutunuzu ve spam klasörünü kontrol edin.":"Otomatik e-posta şu an kapalı. Şifre sıfırlama için TeklifMotoru yöneticisiyle iletişime geçin.";}catch(err){msg.textContent=err.message;}};
+document.getElementById("forgot-form").onsubmit=async(e)=>{e.preventDefault();const email=document.getElementById("forgot_email").value;const msg=document.getElementById("forgot-msg");try{const data=await api("/auth/forgot-password",{method:"POST",body:JSON.stringify({email})});msg.textContent=data.email_enabled?"Eğer bu e-posta kayıtlıysa 30 dakika geçerli sıfırlama bağlantısı gönderildi. Gelen kutunuzu ve spam klasörünü kontrol edin.":(data.support_message||"Otomatik e-posta şu an kapalı. Şifre sıfırlama için TeklifMotoru yöneticinizle iletişime geçin.");}catch(err){msg.textContent=err.message;}};
 document.getElementById("password").addEventListener("input",function(){TMUI.renderPasswordRules(document.getElementById("kobi-pw-rules"),this.value);});
 TMUI.renderPasswordRules(document.getElementById("kobi-pw-rules"),"");
 async function logout(){try{if(token)await api("/auth/logout",{method:"POST"});}catch(e){}token=null;localStorage.clear();document.getElementById("auth-view").hidden=false;document.getElementById("app-view").hidden=true;document.getElementById("userbar").innerHTML="";const em=document.getElementById("email");if(em)em.value="";const pw=document.getElementById("password");if(pw)pw.value="";const af=document.getElementById("auth-form");if(af)af.hidden=false;const ff=document.getElementById("forgot-form");if(ff)ff.hidden=true;const sf=document.getElementById("show-forgot");if(sf)sf.hidden=false;const tabs=document.querySelector("#auth-view .tabs");if(tabs)tabs.hidden=false;}
@@ -5014,7 +5140,7 @@ async function openRfq(id) {
       return;
     }
     links.forEach(l => {
-      const fullUrl = location.origin + l.url;
+      const fullUrl = l.magic_url || l.url;
       const inp = h("input", { type: "text", value: fullUrl, readonly: "true", style: "width:55%;margin-right:6px;display:inline-block;" });
       const copyBtn = h("button", { type: "button", style: "margin:0 4px 0 0;" }, "Kopyala");
       copyBtn.addEventListener("click", () => {
@@ -5577,7 +5703,7 @@ async function openDirectoryInvite(s){
             body.innerHTML="";
             const ok=h("div",{style:"border:1px solid #BFDBFE;background:#EFF6FF;border-radius:12px;padding:12px;"});
             ok.appendChild(h("strong",{},"Davet linki hazır: "+r.title));
-            const url=location.origin+(link ? link.url : "");
+            const url=(link && (link.magic_url || link.url)) || "";
             ok.appendChild(h("div",{style:"word-break:break-all;margin:8px 0;font-size:12px;"},url));
             const copy=h("button",{type:"button"},"Linki Kopyala");
             copy.addEventListener("click",async function(){
@@ -6292,6 +6418,7 @@ SUPPLIER_HTML = r"""<!DOCTYPE html>
 <meta name="apple-mobile-web-app-status-bar-style" content="default"/>
 <meta name="apple-mobile-web-app-title" content="TeklifMotoru"/>
 <meta name="description" content="Tedarikçi teklif formu: üye olmadan fiyat teklifi gönderin."/>
+<!--TM_OG_TAGS-->
 <link rel="manifest" href="/manifest.json"/>
 <link rel="apple-touch-icon" href="/icon-192.png"/>
 <link rel="icon" type="image/png" href="/icon-192.png"/>
@@ -7135,9 +7262,12 @@ main { max-width: 960px; }
 </form>
 <button type="button" id="sup-show-forgot" style="background:#e2e8f0;color:#334155;box-shadow:none;width:100%;margin:8px 0 0;">Şifremi unuttum</button>
 <form id="sup-forgot-form" hidden>
+<!--TM_SUP_FORGOT_SUPPORT-->
+<div id="sup-forgot-fields">
 <label>E-posta <input type="email" id="sup_forgot_email" required/></label>
 <p class="muted" style="margin-top:-4px;">Kayıtlı e-posta adresinize 30 dakika geçerli bir sıfırlama bağlantısı gönderilir.</p>
 <button type="submit">Sıfırlama Bağlantısı Gönder</button>
+</div>
 <button type="button" id="sup-hide-forgot" style="background:#e2e8f0;color:#334155;box-shadow:none;">Geri</button>
 <p id="sup-forgot-msg" class="muted"></p>
 </form>
@@ -7239,7 +7369,7 @@ document.getElementById("auth-form").onsubmit=async(e)=>{
 };
 document.getElementById("sup-show-forgot").onclick=()=>{document.getElementById("auth-form").hidden=true;document.getElementById("sup-show-forgot").hidden=true;document.querySelector("#auth-view .tabs").hidden=true;document.getElementById("sup-forgot-form").hidden=false;document.getElementById("sup-forgot-msg").textContent="";};
 document.getElementById("sup-hide-forgot").onclick=()=>{document.getElementById("auth-form").hidden=false;document.getElementById("sup-show-forgot").hidden=false;document.querySelector("#auth-view .tabs").hidden=false;document.getElementById("sup-forgot-form").hidden=true;};
-document.getElementById("sup-forgot-form").onsubmit=async(e)=>{e.preventDefault();const email=document.getElementById("sup_forgot_email").value;const msg=document.getElementById("sup-forgot-msg");try{const data=await api("/supplier/forgot-password",{method:"POST",body:JSON.stringify({email})});msg.textContent=data.email_enabled?"Eğer bu e-posta kayıtlıysa 30 dakika geçerli sıfırlama bağlantısı gönderildi. Gelen kutunuzu ve spam klasörünü kontrol edin.":"Otomatik e-posta şu an kapalı. Şifre sıfırlama için TeklifMotoru yöneticisiyle iletişime geçin.";}catch(err){msg.textContent=err.message;}};
+document.getElementById("sup-forgot-form").onsubmit=async(e)=>{e.preventDefault();const email=document.getElementById("sup_forgot_email").value;const msg=document.getElementById("sup-forgot-msg");try{const data=await api("/supplier/forgot-password",{method:"POST",body:JSON.stringify({email})});msg.textContent=data.email_enabled?"Eğer bu e-posta kayıtlıysa 30 dakika geçerli sıfırlama bağlantısı gönderildi. Gelen kutunuzu ve spam klasörünü kontrol edin.":(data.support_message||"Otomatik e-posta şu an kapalı. Şifre sıfırlama için TeklifMotoru yöneticinizle iletişime geçin.");}catch(err){msg.textContent=err.message;}};
 async function logout(){try{if(token)await api("/supplier/logout",{method:"POST"});}catch(e){}token=null;localStorage.removeItem("sup_token");localStorage.removeItem("sup_name");location.reload()}
 function setSupTab(name){document.querySelectorAll("#sup-tabbar button").forEach(b=>b.classList.toggle("active",b.dataset.supTab===name));document.querySelectorAll("#panel-view [data-sup-section]").forEach(c=>c.classList.toggle("sup-active",c.dataset.supSection===name));}
 document.querySelectorAll("#sup-tabbar button").forEach(b=>b.addEventListener("click",()=>setSupTab(b.dataset.supTab)));
@@ -9768,7 +9898,7 @@ def public_effective_cost_calc(data: EffectiveCostCalcIn):
                 summary += (f"{winner_label} bugünkü nakit maliyetinde {_v023_fmt_money(winner_advantage)} TL daha avantajlı.")
         else:
             summary += (f"{winner_label} bugünkü nakit maliyetinde {_v023_fmt_money(winner_advantage)} TL daha avantajlı.")
-    share_text = summary + "\n" + APP_BASE_URL + "/hesapla"
+    share_text = summary + "\n" + _base_url() + "/hesapla"
     logger.info("calc_event event=hesapla_submit")
     return {
         "monthly_cost_pct": _v023_rate_str(rate),
@@ -11116,7 +11246,7 @@ def patron_summary(rfq_id: int, monthly_cost_pct: str = "4.00",
         summary_text = "\n".join(lines)
     share_url = None
     if summary_text:
-        share_url = "https://wa.me/?text=" + urllib.parse.quote(summary_text + "\n" + APP_BASE_URL + "/kobi")
+        share_url = "https://wa.me/?text=" + urllib.parse.quote(summary_text + "\n" + _base_url() + "/kobi")
     return {
         "rfq_id": rfq.id,
         "mode": mode,
@@ -11224,19 +11354,29 @@ def landing():
 
 @app.get("/kobi", response_class=HTMLResponse)
 def index():
-    return INDEX_HTML
+    return _render_forgot_support_ui(_INDEX_HTML_BASE, "<!--TM_SME_FORGOT_SUPPORT-->",
+                                     "forgot-fields", "forgot-support")
 
 @app.get("/sifre-sifirla", response_class=HTMLResponse)
 def reset_password_page():
     return RESET_HTML
 
 @app.get("/teklif/{token}", response_class=HTMLResponse)
-def supplier_form(token: str):
-    return SUPPLIER_HTML
+def supplier_form(token: str, db: Session = Depends(get_db)):
+    buyer_name = ""
+    link = db.query(MagicLink).filter(MagicLink.token == token).first()
+    if link is not None and link.rfq is not None and link.rfq.sme is not None:
+        buyer_name = link.rfq.sme.company_name or ""
+    og_tags = _supplier_og_tags(buyer_name)
+    if "<!--TM_OG_TAGS-->" in SUPPLIER_HTML:
+        return SUPPLIER_HTML.replace("<!--TM_OG_TAGS-->", og_tags, 1)
+    return SUPPLIER_HTML.replace("</head>", og_tags + "\n</head>", 1)
 
 @app.get("/tedarikci", response_class=HTMLResponse)
 def supplier_portal():
-    return SUPPLIER_PORTAL_HTML
+    return _render_forgot_support_ui(_SUPPLIER_PORTAL_HTML_BASE,
+                                     "<!--TM_SUP_FORGOT_SUPPORT-->",
+                                     "sup-forgot-fields", "sup-forgot-support")
 
 @app.get("/yonetim", response_class=HTMLResponse)
 def admin_panel():
@@ -11282,6 +11422,17 @@ def icon_192():
 def icon_512():
     return Response(content=base64.b64decode(ICON_512_B64), media_type="image/png")
 
+@app.get("/og-teklifmotoru.png")
+def og_preview_image():
+    asset_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), OG_IMAGE_FILENAME)
+    try:
+        with open(asset_path, "rb") as image_file:
+            data = image_file.read()
+    except OSError:
+        raise HTTPException(status_code=404, detail="Görsel bulunamadı")
+    return Response(content=data, media_type="image/png",
+                    headers={"Cache-Control": "public, max-age=86400"})
+
 
 # ---------- v0.24.0 : tasarım sistemi ve KOBİ arayüz katmanı ----------
 for _tm_name in (
@@ -11306,6 +11457,15 @@ for _tm_name in (
     "RESET_HTML", "OFFLINE_HTML",
 ):
     globals()[_tm_name] = apply_time_ui(globals()[_tm_name])
+
+# v0.26.5 — e-posta kapalıyken şifremi unuttum ekranı destek bilgisini gösterir.
+_INDEX_HTML_BASE = INDEX_HTML
+_SUPPLIER_PORTAL_HTML_BASE = SUPPLIER_PORTAL_HTML
+INDEX_HTML = _render_forgot_support_ui(_INDEX_HTML_BASE, "<!--TM_SME_FORGOT_SUPPORT-->",
+                                       "forgot-fields", "forgot-support")
+SUPPLIER_PORTAL_HTML = _render_forgot_support_ui(
+    _SUPPLIER_PORTAL_HTML_BASE, "<!--TM_SUP_FORGOT_SUPPORT-->",
+    "sup-forgot-fields", "sup-forgot-support")
 
 if __name__ == "__main__":
     import uvicorn
