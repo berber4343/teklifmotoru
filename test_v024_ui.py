@@ -139,7 +139,7 @@ check("calc-event invalid", r.status_code == 400)
 
 # 8. Eski regression işaretleri korunuyor
 check("eski RFQ listesi marker", "rfq-list-card" in kobi and "Talebin detayını aç" in kobi)
-check("eski onboarding hidden css", "#onboarding-card" in kobi and "display:none" in kobi)
+check("onboarding Genel Bakis icin gorunur", 'id="onboarding-card"' in kobi and ".tm-v024 #onboarding-card{display:none" not in kobi)
 
 print(f"\nALL {passed} CHECKS PASSED")
 try:
