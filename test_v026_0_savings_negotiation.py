@@ -1,4 +1,4 @@
-"""TeklifMotoru v0.26.0 — Manşet Kazanç Vitrini ve Akıllı Pazarlık Cümlesi kabul testleri.
+"""TeklifMotoru v0.26.0/0.26.1 — Manşet Kazanç Vitrini ve Akıllı Pazarlık Cümlesi kabul testleri.
 
 Çalıştırma:
     .\\python312\\python.exe test_v026_0_savings_negotiation.py
@@ -125,7 +125,7 @@ def cash(tok, rfq_id, rate="4.00"):
 
 # ---------- Sürüm ve arayüz işaretleri ----------
 h = c.get("/health").json()
-check("health version 0.26.0", h["version"] == main.APP_VERSION == "0.26.0" and h["ok"], h)
+check("health version 0.26.1", h["version"] == main.APP_VERSION == "0.26.1" and h["ok"], h)
 kobi = c.get("/kobi").text
 for marker in [
     "tm-savings-hero", "tm-savings-title", "tm-savings-term", "tm-savings-vs",
@@ -252,13 +252,15 @@ check("D savings 200", r.status_code == 200, r.text[-300:])
 sum_d = r.json()
 check("D vade avantajı", sum_d["term_advantage_try"] == "7997.04", sum_d)
 check("D en yakın alternatif kullanıldı", sum_d["vs_runner_up_try"] == "9997.04"
-      and sum_d["net_advantage_try"] == "17994.08", sum_d)
-check("D uçuk teklif sonucu şişirmedi", sum_d["headline_total_try"] == "17994.08"
+      and sum_d["net_advantage_try"] == "9997.04", sum_d)
+check("D uçuk teklif sonucu şişirmedi", sum_d["headline_total_try"] == "9997.04"
       and sum_d["headline_total_try"] != "109994.08", sum_d)
-check("D paylaşım metni", "Net kazanç: 17.994,08 TL" in sum_d["share_text"]
+check("D paylaşım metni", "Net kazanç: 9.997,04 TL" in sum_d["share_text"]
       and "Vade avantajı: +7.997,04 TL" in sum_d["share_text"]
       and "Alternatife göre net fark: +9.997,04 TL" in sum_d["share_text"]
       and len(sum_d["share_text"].splitlines()) == 3, sum_d["share_text"])
+check("D vade farkı nete ikinci kez eklenmedi", sum_d["term_advantage_try"] == "7997.04"
+      and sum_d["net_advantage_try"] == sum_d["vs_runner_up_try"], sum_d)
 
 # ---------- E: dönem filtreleri (bu ay / son 90 gün / tümü) ----------
 tok_e = register("v0260e@example.com", "Kazanç E")
