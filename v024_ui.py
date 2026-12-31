@@ -595,6 +595,21 @@ KOBI_JS = r"""<script id="tm-v024-script">
     } else {
       body.appendChild(mk("p","muted","Sıralamaya uygun (tam, güncel, nakliye dahil) teklif bulunamadı."));
     }
+    var hintBand = null;
+    for (var hi = 0; hi < ranked.length; hi++) {
+      var hint = ranked[hi] && ranked[hi].negotiation_hint;
+      if (hint && hint.text) { hintBand = hint; break; }
+    }
+    if (hintBand) {
+      var band = mk("div", "tm-negotiation-hint");
+      band.id = "tmv024-negotiation-hint";
+      band.style.cssText = "margin:10px 0 4px;padding:9px 11px;border:1px solid #BFDBFE;border-radius:10px;background:#EFF6FF;color:#1E3A8A;font-size:12px;line-height:1.5;display:flex;gap:7px;align-items:flex-start;flex-wrap:wrap;";
+      band.appendChild(mk("strong", "", "Pazarlık İpucu"));
+      var hintText = mk("span", "", hintBand.text);
+      hintText.style.cssText = "flex:1 1 220px;";
+      band.appendChild(hintText);
+      body.appendChild(band);
+    }
     if(excluded.length){
       var exWrap=mk("div","tm-excluded-section");
       exWrap.appendChild(mk("h4","", "Sıralamaya Dahil Edilmeyen Teklifler ("+excluded.length+")"));
