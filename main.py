@@ -240,6 +240,8 @@ class Quote(Base):
     payment_type = Column(String(24), default="single_term")
     payment_schedule_json = Column(Text, nullable=True)
     shipping_included = Column(Boolean, default=False)
+    shipping_type = Column(String(24), nullable=True)
+    shipping_cost_try = Column(Float, nullable=True)
     notes = Column(Text)
     valid_until = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=utcnow)
@@ -256,6 +258,7 @@ class QuoteItem(Base):
     quote_id = Column(Integer, ForeignKey("quote.id"), nullable=False)
     rfq_item_id = Column(Integer, ForeignKey("rfq_item.id"), nullable=False)
     unit_price = Column(Float, nullable=False)
+    is_unavailable = Column(Boolean, default=False)
     quote = relationship("Quote", back_populates="items")
     rfq_item = relationship("RfqItem")
 
@@ -426,6 +429,9 @@ def _ensure_expand_only_columns():
         ("supplier", "is_test", f"BOOLEAN DEFAULT {bool_default}"),
         ("quote", "payment_type", "VARCHAR(24) DEFAULT 'single_term'"),
         ("quote", "payment_schedule_json", "TEXT"),
+        ("quote", "shipping_type", "VARCHAR(24)"),
+        ("quote", "shipping_cost_try", "FLOAT"),
+        ("quote_item", "is_unavailable", f"BOOLEAN DEFAULT {bool_default}"),
     ]
     try:
         inspector = sa_inspect(engine)
@@ -492,7 +498,8 @@ class RfqCreate(BaseModel):
 
 class QuoteItemInput(BaseModel):
     rfq_item_id: int
-    unit_price: float
+    unit_price: Optional[float] = None
+    is_unavailable: bool = False
 
 class QuoteInput(BaseModel):
     delivery_days: int
@@ -500,6 +507,8 @@ class QuoteInput(BaseModel):
     payment_type: Optional[str] = None
     payment_schedule: Optional[List[dict]] = None
     shipping_included: bool = False
+    shipping_type: Optional[str] = None
+    shipping_cost_try: Any = None
     notes: Optional[str] = None
     valid_until: Optional[datetime] = None
     items: List[QuoteItemInput]
@@ -507,7 +516,8 @@ class QuoteInput(BaseModel):
 
 class ManualQuoteItemIn(BaseModel):
     rfq_item_id: int
-    unit_price: Any
+    unit_price: Any = None
+    is_unavailable: bool = False
 
 
 class ManualQuoteIn(BaseModel):
@@ -524,6 +534,8 @@ class ManualQuoteIn(BaseModel):
     payment_schedule: Optional[List[dict]] = None
     shipping_included: bool = True
     shipping_cost: Any = "0.00"
+    shipping_type: Optional[str] = None
+    shipping_cost_try: Any = None
     delivery_days: int = 3
     valid_until: Optional[datetime] = None
     items: List[ManualQuoteItemIn]
@@ -1174,6 +1186,45 @@ def _v0262_payment_label(payment_type, payment_terms_days, payment_schedule=None
     return f"{payment_terms_days} gün vade"
 
 
+def _v0263_prepare_shipping(shipping_type, shipping_included, cost_raw) -> dict:
+    """Yeni 3 seçenekli nakliye modelini ve eski istemci uyumunu çözer."""
+    stype = str(shipping_type or "").strip().lower()
+    if stype:
+        if stype not in ("included", "excluded_priced", "buyer_pickup"):
+            raise ValueError("Geçersiz nakliye seçeneği")
+        if stype == "included":
+            return {"shipping_type": "included", "shipping_cost_try": 0.0,
+                    "shipping_included": True}
+        if stype == "buyer_pickup":
+            return {"shipping_type": "buyer_pickup", "shipping_cost_try": 0.0,
+                    "shipping_included": False}
+        try:
+            cost = to_decimal(cost_raw if cost_raw is not None else "0")
+        except ValueError as exc:
+            raise ValueError("Geçersiz nakliye tutarı") from exc
+        if cost <= 0 or cost > MAX_AMOUNT:
+            raise ValueError("Nakliye hariç seçeneğinde nakliye tutarı sıfırdan büyük olmalıdır")
+        return {"shipping_type": "excluded_priced",
+                "shipping_cost_try": float(cost.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
+                "shipping_included": False}
+    # Eski istemciler: shipping_type yoksa shipping_included ve tutardan eşle.
+    if bool(shipping_included):
+        return {"shipping_type": "included", "shipping_cost_try": 0.0,
+                "shipping_included": True}
+    try:
+        cost = to_decimal(cost_raw if cost_raw is not None else "0")
+    except ValueError as exc:
+        raise ValueError("Geçersiz nakliye tutarı") from exc
+    if cost < 0 or cost > MAX_AMOUNT:
+        raise ValueError("Nakliye tutarı geçerli aralık dışında")
+    if cost > 0:
+        return {"shipping_type": "excluded_priced",
+                "shipping_cost_try": float(cost.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
+                "shipping_included": False}
+    return {"shipping_type": "buyer_pickup", "shipping_cost_try": 0.0,
+            "shipping_included": False}
+
+
 MANUAL_ENTRY_CHANNELS = {
     "sme_manual_phone": "Telefon",
     "sme_manual_whatsapp": "WhatsApp",
@@ -1481,7 +1532,7 @@ def send_push_to(audience: str, user_key: str, title: str, body: str, link: str 
 
 
 # ---------- APP ----------
-APP_VERSION = "0.26.2"
+APP_VERSION = "0.26.3"
 CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", APP_BASE_URL).split(",") if o.strip()]
 app = FastAPI(title="TeklifMotoru API", version=APP_VERSION,
               docs_url=None, redoc_url=None, openapi_url=None)
@@ -2640,6 +2691,8 @@ def list_quotes(rfq_id: int, sme: Sme = Depends(get_current_sme), db: Session = 
                     "payment_type": getattr(q, "payment_type", None) or "single_term",
                     "payment_schedule": _v0262_quote_schedule(q),
                     "shipping_included": q.shipping_included, "notes": q.notes,
+                    "shipping_type": getattr(q, "shipping_type", None),
+                    "shipping_cost_try": getattr(q, "shipping_cost_try", None),
                     "entered_by_sme": bool(q.entered_by_sme),
                     "entry_channel": q.entry_channel or "magic_link",
                     "entry_note": q.entry_note or "",
@@ -2647,7 +2700,10 @@ def list_quotes(rfq_id: int, sme: Sme = Depends(get_current_sme), db: Session = 
                     "valid_until": q.valid_until.isoformat() if q.valid_until else None,
                     "expired": bool(q.valid_until and q.valid_until < utcnow()),
                     "total": round(total, 2),
-                    "items": [{"rfq_item_id": qi.rfq_item_id, "unit_price": qi.unit_price} for qi in qis],
+                    "items": [{"rfq_item_id": qi.rfq_item_id,
+                               "unit_price": qi.unit_price,
+                               "is_unavailable": bool(getattr(qi, "is_unavailable", False))}
+                              for qi in qis],
                     "rejected": bool(rejection),
                     "rejection_reason": (rejection.reason or "") if rejection else "",
                     "created_at": q.created_at.isoformat()})
@@ -2676,6 +2732,8 @@ def score_rfq(rfq_id: int, sme: Sme = Depends(get_current_sme), db: Session = De
                       "payment_type": getattr(q, "payment_type", None) or "single_term",
                       "payment_schedule": _v0262_quote_schedule(q),
                       "shipping_included": q.shipping_included,
+                      "shipping_type": getattr(q, "shipping_type", None),
+                      "shipping_cost_try": getattr(q, "shipping_cost_try", None),
                       "valid_until": q.valid_until.isoformat() if q.valid_until else None,
                       "expired": bool(q.valid_until and q.valid_until < utcnow())})
     prices = [q["total"] for q in qdata]
@@ -2835,11 +2893,15 @@ def public_magic(token: str, db: Session = Depends(get_db)):
             "payment_type": getattr(existing, "payment_type", None) or "single_term",
             "payment_schedule": _existing_schedule,
             "shipping_included": existing.shipping_included,
+            "shipping_type": getattr(existing, "shipping_type", None),
+            "shipping_cost_try": getattr(existing, "shipping_cost_try", None),
             "notes": existing.notes or "",
             "created_at": _iso_z(existing.created_at),
             "total": existing_total,
             "valid_until": _iso_z(existing.valid_until),
-            "items": [{"rfq_item_id": qi.rfq_item_id, "unit_price": qi.unit_price} for qi in qitems],
+            "items": [{"rfq_item_id": qi.rfq_item_id, "unit_price": qi.unit_price,
+                       "is_unavailable": bool(getattr(qi, "is_unavailable", False))}
+                      for qi in qitems],
         }
     can_edit = (rfq.status == "open" and not link_expired
                 and (rfq.deadline is None or rfq.deadline > utcnow()))
@@ -2892,17 +2954,43 @@ def submit_quote(token: str, data: QuoteInput, db: Session = Depends(get_db)):
     if valid_until and valid_until <= utcnow():
         raise HTTPException(status_code=400, detail="Teklifin geçerlilik tarihi gelecekte olmalıdır.")
     validated = []
+    priced_count = 0
+    total = Decimal("0")
     for it in data.items:
         rfq_item = db.query(RfqItem).filter(RfqItem.id == it.rfq_item_id,
                                              RfqItem.rfq_id == link.rfq_id).first()
         if not rfq_item:
             raise HTTPException(status_code=400, detail="Geçersiz ürün satırı")
-        validated.append(it)
-    rfq_items = {i.id: i for i in db.query(RfqItem).filter(RfqItem.rfq_id == link.rfq_id).all()}
-    total = round(sum(it.unit_price * rfq_items[it.rfq_item_id].quantity for it in validated), 2)
+        if bool(getattr(it, "is_unavailable", False)):
+            validated.append({"rfq_item_id": it.rfq_item_id,
+                              "price": Decimal("0.00"), "is_unavailable": True})
+            continue
+        if it.unit_price is None:
+            raise HTTPException(status_code=422,
+                                detail="Fiyat girilmeyen kalem için 'Bu ürün bende yok' seçin.")
+        try:
+            price = to_decimal(it.unit_price)
+            if price < 0 or price > MAX_AMOUNT:
+                raise ValueError("Birim fiyat negatif olamaz")
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        price = price.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        total += price * to_decimal(rfq_item.quantity)
+        priced_count += 1
+        validated.append({"rfq_item_id": it.rfq_item_id,
+                          "price": price, "is_unavailable": False})
+    if priced_count == 0:
+        raise HTTPException(status_code=422,
+                            detail="En az bir ürün için fiyat girin.")
+    total = total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    if total > MAX_AMOUNT:
+        raise HTTPException(status_code=422,
+                            detail="Teklif toplamı geçerli aralık dışında")
     try:
         prep = _v0262_prepare_payment(total, data.payment_type,
                                       data.payment_terms_days, data.payment_schedule)
+        shipping = _v0263_prepare_shipping(
+            data.shipping_type, data.shipping_included, data.shipping_cost_try)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     existing = db.query(Quote).filter(Quote.rfq_id == link.rfq_id,
@@ -2913,7 +3001,9 @@ def submit_quote(token: str, data: QuoteInput, db: Session = Depends(get_db)):
         existing.payment_type = prep["payment_type"]
         existing.payment_terms_days = prep["payment_terms_days"]
         existing.payment_schedule_json = _v0262_schedule_to_json(prep["payment_schedule"])
-        existing.shipping_included = data.shipping_included
+        existing.shipping_included = shipping["shipping_included"]
+        existing.shipping_type = shipping["shipping_type"]
+        existing.shipping_cost_try = shipping["shipping_cost_try"]
         existing.notes = data.notes
         existing.valid_until = valid_until
         existing.entered_by_sme = False
@@ -2921,7 +3011,9 @@ def submit_quote(token: str, data: QuoteInput, db: Session = Depends(get_db)):
         existing.entry_note = None
         db.query(QuoteItem).filter(QuoteItem.quote_id == existing.id).delete()
         for it in validated:
-            db.add(QuoteItem(quote_id=existing.id, rfq_item_id=it.rfq_item_id, unit_price=it.unit_price))
+            db.add(QuoteItem(quote_id=existing.id, rfq_item_id=it["rfq_item_id"],
+                             unit_price=float(it["price"]),
+                             is_unavailable=it["is_unavailable"]))
         db.query(QuoteRejection).filter(QuoteRejection.quote_id == existing.id).delete()
         link.used = True
         if had_rejection:
@@ -2944,11 +3036,15 @@ def submit_quote(token: str, data: QuoteInput, db: Session = Depends(get_db)):
               delivery_days=data.delivery_days, payment_terms_days=prep["payment_terms_days"],
               payment_type=prep["payment_type"],
               payment_schedule_json=_v0262_schedule_to_json(prep["payment_schedule"]),
-              shipping_included=data.shipping_included, notes=data.notes,
+              shipping_included=shipping["shipping_included"],
+              shipping_type=shipping["shipping_type"],
+              shipping_cost_try=shipping["shipping_cost_try"], notes=data.notes,
               valid_until=valid_until, entered_by_sme=False, entry_channel="magic_link")
     db.add(q); db.flush()
     for it in validated:
-        db.add(QuoteItem(quote_id=q.id, rfq_item_id=it.rfq_item_id, unit_price=it.unit_price))
+        db.add(QuoteItem(quote_id=q.id, rfq_item_id=it["rfq_item_id"],
+                         unit_price=float(it["price"]),
+                         is_unavailable=it["is_unavailable"]))
     link.used = True
     title = "Yeni teklif alındı"
     body = (f"{link.supplier.name}, '{rfq.title}' talebine teklif verdi. "
@@ -2997,13 +3093,17 @@ def create_manual_quote(rfq_id: int, data: ManualQuoteIn,
     if isinstance(data.delivery_days, bool) or data.delivery_days < 0 or data.delivery_days > 365:
         raise HTTPException(status_code=422, detail="Teslim süresi 0-365 gün arasında olmalıdır")
     try:
-        shipping_cost = to_decimal(data.shipping_cost if data.shipping_cost is not None else "0.00")
+        legacy_shipping_cost = to_decimal(data.shipping_cost if data.shipping_cost is not None else "0.00")
+        if legacy_shipping_cost < 0 or legacy_shipping_cost > MAX_AMOUNT:
+            raise ValueError("Nakliye tutarı geçerli aralık dışında")
+        shipping_cost_raw = (data.shipping_cost_try if data.shipping_cost_try is not None
+                             else data.shipping_cost)
+        shipping = _v0263_prepare_shipping(
+            data.shipping_type, data.shipping_included, shipping_cost_raw)
     except ValueError as exc:
-        raise HTTPException(status_code=422, detail="Geçersiz nakliye tutarı")
-    if shipping_cost < 0 or shipping_cost > MAX_AMOUNT:
-        raise HTTPException(status_code=422, detail="Nakliye tutarı geçerli aralık dışında")
-    if (not data.shipping_included) and shipping_cost > 0:
-        shipping_suffix = " (Nakliye hariç: " + _v023_fmt_money(shipping_cost) + " TL)"
+        raise HTTPException(status_code=422, detail=str(exc) or "Geçersiz nakliye tutarı")
+    if shipping["shipping_type"] == "excluded_priced" and shipping["shipping_cost_try"] > 0:
+        shipping_suffix = " (Nakliye hariç: " + _v023_fmt_money(shipping["shipping_cost_try"]) + " TL)"
         if entry_note:
             base_limit = max(0, 300 - len(shipping_suffix))
             entry_note = entry_note[:base_limit].rstrip() + shipping_suffix
@@ -3050,6 +3150,12 @@ def create_manual_quote(rfq_id: int, data: ManualQuoteIn,
         item = rfq_items.get(it.rfq_item_id)
         if not item:
             raise HTTPException(status_code=422, detail="Geçersiz ürün satırı")
+        if bool(getattr(it, "is_unavailable", False)):
+            validated.append((it.rfq_item_id, Decimal("0.00"), True))
+            continue
+        if it.unit_price is None:
+            raise HTTPException(status_code=422,
+                                detail="Fiyat girilmeyen kalem için 'Bu ürün bende yok' seçin.")
         try:
             price = to_decimal(it.unit_price)
         except ValueError:
@@ -3058,7 +3164,9 @@ def create_manual_quote(rfq_id: int, data: ManualQuoteIn,
             raise HTTPException(status_code=422, detail="Birim fiyat sıfırdan büyük olmalıdır")
         price = price.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         total += price * to_decimal(item.quantity)
-        validated.append((it.rfq_item_id, price))
+        validated.append((it.rfq_item_id, price, False))
+    if not any(not unavailable for _, _, unavailable in validated):
+        raise HTTPException(status_code=422, detail="En az bir ürün için fiyat girin.")
     if total > MAX_AMOUNT:
         raise HTTPException(status_code=422, detail="Teklif toplamı geçerli aralık dışında")
     try:
@@ -3072,15 +3180,17 @@ def create_manual_quote(rfq_id: int, data: ManualQuoteIn,
               payment_terms_days=prep["payment_terms_days"],
               payment_type=prep["payment_type"],
               payment_schedule_json=_v0262_schedule_to_json(prep["payment_schedule"]),
-              shipping_included=bool(data.shipping_included),
+              shipping_included=shipping["shipping_included"],
+              shipping_type=shipping["shipping_type"],
+              shipping_cost_try=shipping["shipping_cost_try"],
               notes=(entry_note or None), valid_until=valid_until,
               entered_by_sme=True, entry_channel=channel,
               entry_note=entry_note or None)
     db.add(q)
     db.flush()
-    for rfq_item_id, price in validated:
+    for rfq_item_id, price, unavailable in validated:
         db.add(QuoteItem(quote_id=q.id, rfq_item_id=rfq_item_id,
-                         unit_price=float(price)))
+                         unit_price=float(price), is_unavailable=unavailable))
     db.commit()
     db.refresh(q)
     if had_quotes == 0:
@@ -6334,35 +6444,48 @@ main { max-width: 760px; }
 <div class="card" id="error" hidden></div>
 <div id="status-card" class="tm-status-card" hidden></div>
 <div class="card" id="form-view" hidden>
-<div id="tm-trust-band" class="tm-trust-band" hidden></div>
-<h2 id="title"></h2>
-<p id="desc"></p>
-<p id="deadline" class="muted"></p>
 <div id="rejected-banner" hidden style="background:#fef2f2;border:1px solid #fca5a5;color:#991b1b;border-radius:10px;padding:12px;margin:12px 0;">
 <strong>KOBİ bu teklifi reddetti.</strong>
 <div id="rejection-reason" style="margin-top:4px;"></div>
 <div style="margin-top:4px;">Talebi gözden geçirip aşağıdaki formdan teklifinizi revize edebilirsiniz.</div>
 </div>
+<h2 id="title"></h2>
+<p id="desc"></p>
+<p id="deadline" class="muted"></p>
 <hr/>
 <form id="quote-form">
 <h3>Kalem Fiyatları (KDV Hariç, Birim Fiyat)</h3>
 <div id="item-rows"></div>
-<label>Teslim Süresi (gün) <input type="number" id="delivery_days" value="3" required/></label>
-<label>Ödeme Şekli <select id="payment_type"><option value="cash">Peşin (0 gün)</option><option value="single_term" selected>Tek vade</option><option value="installment">Parçalı (çek/senet/taksit)</option></select></label>
-<label id="payment_days_wrap">Ödeme Vadesi (gün) <input type="number" id="payment_terms_days" value="0" required/></label>
+<label>Teslim Süresi (gün) <input type="number" id="delivery_days" value="" placeholder="Seçiniz veya yazınız" required/></label>
+<div class="tm-pay-chips" id="delivery-chips" aria-label="Teslim süresi hızlı seçim">
+<button type="button" class="tm-pay-chip" data-delivery="2">1-2 gün</button>
+<button type="button" class="tm-pay-chip" data-delivery="4">3-5 gün</button>
+<button type="button" class="tm-pay-chip" data-delivery="7">1 hafta</button>
+<button type="button" class="tm-pay-chip" data-delivery="other">Diğer</button>
+</div>
+<label>Ödeme Şekli <select id="payment_type" required><option value="" selected disabled>Ödeme şekli seçin</option><option value="cash">Peşin (0 gün)</option><option value="single_term">Tek vade</option><option value="installment">Parçalı (çek/senet/taksit)</option></select></label>
+<div class="tm-pay-chips" id="payment-chips" aria-label="Ödeme hızlı seçim">
+<button type="button" class="tm-pay-chip" data-pay="cash" data-pay-days="0">Peşin</button>
+<button type="button" class="tm-pay-chip" data-pay="single_term" data-pay-days="30">30</button>
+<button type="button" class="tm-pay-chip" data-pay="single_term" data-pay-days="60">60</button>
+<button type="button" class="tm-pay-chip" data-pay="single_term" data-pay-days="90">90</button>
+<button type="button" class="tm-pay-chip" data-pay="installment">Parçalı</button>
+</div>
+<label id="payment_days_wrap" hidden>Ödeme Vadesi (gün) <input type="number" id="payment_terms_days" value="" required/></label>
 <div id="payment_schedule_wrap" hidden>
 <label>Parçalı Ödeme Planı <textarea id="payment_schedule_text" placeholder="30&#10;60&#10;90&#10;&#10;veya: 30 | 35333.33&#10;60 | 35333.33&#10;90 | 35333.34"></textarea></label>
 <div id="payment_schedule_text-note" class="muted"></div>
 </div>
-<label class="checkbox"><input type="checkbox" id="shipping_included"/> Nakliye fiyata dahil</label>
+<label>Nakliye <select id="shipping_type" required><option value="" selected disabled>Nakliye seçeneği seçin</option><option value="included">Nakliye dahil</option><option value="excluded_priced">Nakliye hariç (tutar girin)</option><option value="buyer_pickup">Alıcı teslim alır</option></select></label>
+<label id="shipping_cost_wrap" hidden>Nakliye tutarı (TL) <input type="number" id="shipping_cost_try" min="0.01" step="0.01" placeholder="Örn. 3500"/><span id="shipping_note" class="tm-ship-note">Nakliye peşin sayıldı.</span></label>
 <label>Teklif Geçerlilik Tarihi (isteğe bağlı) <input type="date" id="valid_until"/></label>
 <label>Not <textarea id="notes"></textarea></label>
-<button type="submit">Teklifi Gönder</button>
 </form>
 <div class="tm-sticky-summary" id="tm-sticky-summary">
   <div><div class="tm-sticky-label">Anlık Toplam (KDV Hariç)</div><strong id="tm-sticky-total">0,00 TL</strong></div>
   <button type="button" id="tm-sticky-submit">Teklifi Gönder</button>
 </div>
+<div id="tm-trust-band" class="tm-trust-band" hidden></div>
 </div>
 <div class="card" id="success" hidden>
 <h2>✅ Teklifiniz alındı</h2>
@@ -6448,26 +6571,71 @@ const payTypeEl=document.getElementById("payment_type");
 if(payTypeEl) payTypeEl.addEventListener("change",syncPaymentUI);
 syncPaymentUI();
 if(window.TMPayment) window.TMPayment.bindScheduleHint("payment_schedule_text","payment_schedule_text-note");
+function syncMagicShipping(){
+  const st=document.getElementById("shipping_type");
+  const wrap=document.getElementById("shipping_cost_wrap");
+  const inp=document.getElementById("shipping_cost_try");
+  const note=document.getElementById("shipping_note");
+  const excluded=!!(st && st.value==="excluded_priced");
+  if(wrap) wrap.hidden=!excluded;
+  if(inp){ inp.disabled=!excluded; inp.required=excluded; if(!excluded) inp.value=""; }
+  if(note) note.hidden=!excluded;
+}
+window.TM026SyncShipping=syncMagicShipping;
+const shipTypeEl=document.getElementById("shipping_type");
+if(shipTypeEl) shipTypeEl.addEventListener("change",syncMagicShipping);
+syncMagicShipping();
+document.querySelectorAll("#delivery-chips .tm-pay-chip").forEach(function(btn){
+  btn.addEventListener("click",function(){
+    document.querySelectorAll("#delivery-chips .tm-pay-chip").forEach(function(b){ b.classList.remove("active"); });
+    btn.classList.add("active");
+    const v=btn.dataset.delivery||"";
+    const input=document.getElementById("delivery_days");
+    if(!input) return;
+    if(v==="other"){ input.value=""; input.focus(); }
+    else { input.value=v; }
+    input.dispatchEvent(new Event("input",{bubbles:true}));
+  });
+});
+document.querySelectorAll("#payment-chips .tm-pay-chip").forEach(function(btn){
+  btn.addEventListener("click",function(){
+    document.querySelectorAll("#payment-chips .tm-pay-chip").forEach(function(b){ b.classList.remove("active"); });
+    btn.classList.add("active");
+    const sel=document.getElementById("payment_type"); if(!sel) return;
+    sel.value=btn.dataset.pay||"";
+    if(btn.dataset.pay==="single_term" && btn.dataset.payDays){ const d=document.getElementById("payment_terms_days"); if(d) d.value=btn.dataset.payDays; }
+    if(btn.dataset.pay==="cash"){ const d=document.getElementById("payment_terms_days"); if(d) d.value="0"; }
+    syncPaymentUI();
+  });
+});
 (async()=>{
   try{
     const info=await api(`/public/magic/${token}`);
     document.getElementById("loading").hidden=true;
     const existing=info.existing_quote;
     document.getElementById("form-view").hidden=false;
-    document.getElementById("title").textContent=info.rfq.title;
-    document.getElementById("desc").textContent=(info.rfq.category_label?"Kategori: "+info.rfq.category_label+(info.rfq.description?" — ":""):"")+(info.rfq.description||"");
+    document.getElementById("title").textContent=(info.buyer_name||"Alıcı firma")+" sizden fiyat istiyor";
+    document.getElementById("desc").textContent=info.rfq.title+(info.rfq.category_label?" · Kategori: "+info.rfq.category_label:"")+(info.rfq.description?" — "+info.rfq.description:"");
     if(info.rfq.deadline){const dt=new Date(info.rfq.deadline);document.getElementById("deadline").textContent="Son teklif tarihi: "+dt.toLocaleString("tr-TR")}
+    const aiExamples={sebze_meyve:"domates 42 TL, salatalık 25 TL, vade 30 gün, teslim 2 gün",et_tavuk:"tavuk göğüs 180 TL, vade 30 gün, teslim 2 gün",sut_urunleri:"süt 28 TL, yoğurt 65 TL, vade 30 gün",temizlik:"temizlik deterjanı 180 TL, vade 30 gün",ambalaj:"koli 42 TL, streç film 180 TL, vade 30 gün, teslim 2 gün",kuru_gida:"un çuvalı 780 TL, vade 30 gün",icecek:"içecek koli 240 TL, vade 30 gün",diger:"ürün fiyatı 100 TL, vade 30 gün, teslim 2 gün"};
+    const aiTextEl=document.getElementById("ai-quote-text");
+    if(aiTextEl) aiTextEl.placeholder="Örn: "+(aiExamples[info.rfq.category]||aiExamples.diger);
     const trustBand=document.getElementById("tm-trust-band");
     if(trustBand){trustBand.hidden=false;trustBand.textContent="🔒 Kapalı Zarf Garantisi: Fiyatınızı yalnızca "+(info.buyer_name||"alıcı firma")+" görür; diğer tedarikçilerle paylaşılmaz."}
     if(existing){
       document.getElementById("delivery_days").value=existing.delivery_days;
       applyPaymentDraft({payment_type: existing.payment_type || "single_term",
         payment_terms_days: existing.payment_terms_days, payment_schedule: existing.payment_schedule});
-      document.getElementById("shipping_included").checked=existing.shipping_included;
+      const shipSel=document.getElementById("shipping_type");
+      let shipType=existing.shipping_type;
+      if(!shipType) shipType=existing.shipping_included?"included":(Number(existing.shipping_cost_try)>0?"excluded_priced":"buyer_pickup");
+      if(shipSel) shipSel.value=shipType;
+      syncMagicShipping();
+      if(shipType==="excluded_priced"){ const sc=document.getElementById("shipping_cost_try"); if(sc && existing.shipping_cost_try!=null) sc.value=String(existing.shipping_cost_try); }
       if(existing.valid_until){const vd=new Date(existing.valid_until);if(!isNaN(vd))document.getElementById("valid_until").value=vd.getFullYear()+"-"+String(vd.getMonth()+1).padStart(2,"0")+"-"+String(vd.getDate()).padStart(2,"0")}
       document.getElementById("notes").value=existing.notes||"";
-      const submitBtn=document.querySelector("#quote-form button[type=submit]");
-      if(submitBtn) submitBtn.textContent=info.rejected?"Teklifi Revize Et":"Teklifi Güncelle";
+      const stickyBtnLabel=document.getElementById("tm-sticky-submit");
+      if(stickyBtnLabel) stickyBtnLabel.textContent="Teklifi Güncelle";
     }
     if(info.rejected){
       const rb=document.getElementById("rejected-banner");
@@ -6492,7 +6660,12 @@ if(window.TMPayment) window.TMPayment.bindScheduleHint("payment_schedule_text","
       if(stickyTotal) stickyTotal.textContent=total.toLocaleString("tr-TR",{minimumFractionDigits:2,maximumFractionDigits:2})+" TL";
     }
     const stickyBtn=document.getElementById("tm-sticky-submit");
-    if(stickyBtn) stickyBtn.onclick=function(){const b=document.querySelector("#quote-form button[type=submit]"); if(b) b.click();};
+    if(stickyBtn) stickyBtn.onclick=function(){
+      const f=document.getElementById("quote-form");
+      if(!f) return;
+      if(f.requestSubmit) f.requestSubmit();
+      else f.dispatchEvent(new Event("submit",{cancelable:true,bubbles:true}));
+    };
     info.rfq.items.forEach(it=>{
       const row=document.createElement("div");
       row.className="item-row";
@@ -6507,20 +6680,49 @@ if(window.TMPayment) window.TMPayment.bindScheduleHint("payment_schedule_text","
       priceInput.className="price-input"; priceInput.required=true; priceInput.value=price===""?"":String(price);
       const lineTotal=document.createElement("span");
       lineTotal.className="tm-line-total";
+      const unLabel=document.createElement("label");
+      unLabel.className="tm-check"; unLabel.style.cssText="margin:0;white-space:nowrap;font-size:12px;";
+      const unCb=document.createElement("input");
+      unCb.type="checkbox"; unCb.className="unavailable-input"; unCb.style.cssText="width:auto;margin:0;";
+      unLabel.appendChild(unCb); unLabel.appendChild(document.createTextNode(" Bu ürün bende yok"));
       priceInput.addEventListener("input",updateTotals);
-      row.appendChild(label); row.appendChild(priceInput); row.appendChild(lineTotal);
+      unCb.addEventListener("change",function(){
+        priceInput.disabled=unCb.checked; priceInput.required=!unCb.checked;
+        if(unCb.checked) priceInput.value="";
+        row.classList.toggle("tm-unavailable",unCb.checked);
+        updateTotals();
+      });
+      row.appendChild(label); row.appendChild(priceInput); row.appendChild(lineTotal); row.appendChild(unLabel);
       rowsWrap.appendChild(row);
     });
     updateTotals();
     document.getElementById("quote-form").onsubmit=async(e)=>{
       e.preventDefault();
-      const items=[...document.querySelectorAll("#item-rows .item-row")].map(r=>({rfq_item_id:parseInt(r.dataset.itemId),unit_price:parseFloat(r.querySelector(".price-input").value)}));
+      const items=[...document.querySelectorAll("#item-rows .item-row")].map(r=>{
+        const cb=r.querySelector(".unavailable-input");
+        const unavailable=!!(cb && cb.checked);
+        const pv=r.querySelector(".price-input").value;
+        return {rfq_item_id:parseInt(r.dataset.itemId),is_unavailable:unavailable,unit_price:unavailable?null:parseFloat(pv)};
+      });
+      if(!items.some(x=>!x.is_unavailable && isFinite(x.unit_price) && x.unit_price>0)){ alert("En az bir ürün için fiyat girin."); return; }
+      if(items.some(x=>!x.is_unavailable && !(isFinite(x.unit_price) && x.unit_price>0))){ alert("Fiyatı olmayan ürün için 'Bu ürün bende yok' seçin veya fiyat girin."); return; }
+      const deliveryRaw=document.getElementById("delivery_days").value;
+      if(deliveryRaw===""){ alert("Teslim süresi zorunludur."); return; }
+      const deliveryDays=parseInt(deliveryRaw,10);
+      if(!isFinite(deliveryDays)||deliveryDays<0||deliveryDays>365){ alert("Teslim süresi 0-365 gün arasında olmalıdır."); return; }
+      const shipType=document.getElementById("shipping_type").value;
+      if(!shipType){ alert("Nakliye seçeneğini seçin."); return; }
+      let shipCost=null;
+      if(shipType==="excluded_priced"){
+        shipCost=document.getElementById("shipping_cost_try").value;
+        if(!(Number(shipCost)>0)){ alert("Nakliye tutarı sıfırdan büyük olmalıdır."); return; }
+      }
       const validDate=document.getElementById("valid_until").value;
       const validUntil=validDate?new Date(validDate+"T23:59:59").toISOString():null;
       let pay;
       try{ pay=window.TMPayment?window.TMPayment.readPayment("payment_type","payment_terms_days","payment_schedule_text"):{payment_type:"single_term",payment_terms_days:parseInt(document.getElementById("payment_terms_days").value,10),payment_schedule:null}; }
       catch(err){ alert(err.message); return; }
-      const body=Object.assign({delivery_days:parseInt(document.getElementById("delivery_days").value),shipping_included:document.getElementById("shipping_included").checked,notes:document.getElementById("notes").value||null,valid_until:validUntil,items},pay);
+      const body=Object.assign({delivery_days:deliveryDays,shipping_type:shipType,shipping_included:shipType==="included",shipping_cost_try:shipCost,notes:document.getElementById("notes").value||null,valid_until:validUntil,items},pay);
       try{
         const res=await api(`/public/magic/${token}/quote`,{method:"POST",body:JSON.stringify(body)});
         document.getElementById("form-view").hidden=true;
@@ -9630,6 +9832,7 @@ class AiRfqDraftOut(BaseModel):
 class AiQuoteItemOut(BaseModel):
     rfq_item_id: int
     unit_price: Optional[str] = None
+    is_unavailable: bool = False
     confidence: str
     matched_excerpt: Optional[str] = None
 
@@ -9910,7 +10113,12 @@ def _ai_normalize_quote(data: dict, rfq_items: list) -> dict:
         seen.add(rid)
         price_raw = raw.get("unit_price")
         price = None
-        if price_raw is not None and str(price_raw).strip() != "":
+        unavailable_raw = raw.get("is_unavailable")
+        unavailable = bool(unavailable_raw) if isinstance(unavailable_raw, bool) else (
+            str(unavailable_raw or "").strip().lower() in ("true", "1", "evet", "yes"))
+        if unavailable:
+            price = None
+        elif price_raw is not None and str(price_raw).strip() != "":
             try:
                 pd = to_decimal(price_raw)
                 if pd <= 0 or pd > MAX_AMOUNT:
@@ -9922,6 +10130,7 @@ def _ai_normalize_quote(data: dict, rfq_items: list) -> dict:
             warnings.append(f"{allowed[rid].product_name}: birim fiyat bulunamadı; lütfen girin.")
         out_items.append({
             "rfq_item_id": rid, "unit_price": price,
+            "is_unavailable": unavailable,
             "confidence": _ai_confidence(raw.get("confidence")),
             "matched_excerpt": _ai_clean_str(raw.get("matched_excerpt"), 240),
         })
@@ -10195,6 +10404,9 @@ V023_EXCLUSION_LABELS = {
     "invalid_value": "Geçersiz Fiyat/Miktar",
     "invalid_terms": "Geçersiz Vade",
     "shipping_excluded": "Nakliye Hariç — Sıralamaya Dahil Edilmedi",
+    "buyer_pickup": "Alıcı teslim alır",
+    "shipping_unknown": "Nakliye bilgisi eksik",
+    "unavailable": "Ürün Yok",
 }
 
 
@@ -10208,12 +10420,20 @@ def _v023_require_rfq(db: Session, rfq_id: int, sme: Sme) -> Rfq:
 def _v023_eval_quote(db: Session, quote: Quote, rfq_item_ids: set,
                      items_by_id: dict, rejected_ids: set, rate: Decimal) -> dict:
     qis = db.query(QuoteItem).filter(QuoteItem.quote_id == quote.id).all()
-    priced_ids = [qi.rfq_item_id for qi in qis]
+    priced_ids = []
+    unavailable_ids = []
+    for qi in qis:
+        if bool(getattr(qi, "is_unavailable", False)):
+            unavailable_ids.append(qi.rfq_item_id)
+        else:
+            priced_ids.append(qi.rfq_item_id)
     priced_set = set(priced_ids)
-    duplicate_item = len(priced_ids) != len(priced_set)
-    missing_item_ids = sorted(rfq_item_ids - priced_set)
-    extra_item_ids = sorted(priced_set - rfq_item_ids)
+    unavailable_set = set(unavailable_ids)
+    duplicate_item = len(qis) != len({qi.rfq_item_id for qi in qis})
+    missing_item_ids = sorted(rfq_item_ids - (priced_set | unavailable_set))
+    extra_item_ids = sorted((priced_set | unavailable_set) - rfq_item_ids)
     is_complete = priced_set == rfq_item_ids
+    has_unavailable = bool(unavailable_set)
     rejected = quote.id in rejected_ids
     expired = bool(quote.valid_until and quote.valid_until < utcnow())
     reasons = []
@@ -10225,10 +10445,14 @@ def _v023_eval_quote(db: Session, quote: Quote, rfq_item_ids: set,
         reasons.append("incomplete")
     if duplicate_item:
         reasons.append("duplicate_item")
+    if has_unavailable:
+        reasons.append("unavailable")
 
     values_valid = True
     total = Decimal("0")
     for qi in qis:
+        if bool(getattr(qi, "is_unavailable", False)):
+            continue
         item = items_by_id.get(qi.rfq_item_id)
         try:
             price = to_decimal(qi.unit_price)
@@ -10268,9 +10492,34 @@ def _v023_eval_quote(db: Session, quote: Quote, rfq_item_ids: set,
         terms_valid = False
     if not terms_valid:
         reasons.append("invalid_terms")
-    shipping_excluded = not bool(quote.shipping_included)
-    if shipping_excluded:
+    raw_shipping_type = getattr(quote, "shipping_type", None)
+    if raw_shipping_type in ("included", "excluded_priced", "buyer_pickup"):
+        shipping_type = raw_shipping_type
+    else:
+        shipping_type = "unknown"
+    shipping_cost = Decimal("0.00")
+    shipping_cost_valid = True
+    try:
+        shipping_cost = to_decimal(
+            getattr(quote, "shipping_cost_try", None) or "0").quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if shipping_cost < 0 or shipping_cost > MAX_AMOUNT:
+            raise ValueError("Nakliye tutarı aralık dışı")
+    except ValueError:
+        shipping_cost = Decimal("0.00")
+        shipping_cost_valid = False
+    shipping_eligible = shipping_type in ("included", "excluded_priced") and shipping_cost_valid
+    if shipping_type == "excluded_priced" and shipping_cost <= 0:
+        shipping_eligible = False
+        shipping_cost_valid = False
+    if shipping_type == "buyer_pickup":
         reasons.append("shipping_excluded")
+        reasons.append("buyer_pickup")
+    elif shipping_type == "unknown":
+        reasons.append("shipping_unknown")
+    elif not shipping_eligible:
+        reasons.append("shipping_unknown")
+    shipping_excluded = not shipping_eligible
 
     nominal_try = effective_cost_try = cash_advantage_try = None
     payment_schedule_out = None
@@ -10280,9 +10529,19 @@ def _v023_eval_quote(db: Session, quote: Quote, rfq_item_ids: set,
             calc = calculate_effective_cost_for_payment(
                 total, terms, rate, payment_type=ptype,
                 payment_schedule=payment_schedule)
-            nominal_try = calc["nominal_try"]
-            effective_cost_try = calc["effective_cost_try"]
-            cash_advantage_try = calc["cash_advantage_try"]
+            base_nominal = to_decimal(calc["nominal_try"])
+            base_effective = to_decimal(calc["effective_cost_try"])
+            if shipping_type == "excluded_priced" and shipping_eligible:
+                nominal_val = base_nominal + shipping_cost
+                effective_val = base_effective + shipping_cost
+                advantage_val = nominal_val - effective_val
+            else:
+                nominal_val = base_nominal
+                effective_val = base_effective
+                advantage_val = to_decimal(calc["cash_advantage_try"])
+            nominal_try = f"{nominal_val.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):.2f}"
+            effective_cost_try = f"{effective_val.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):.2f}"
+            cash_advantage_try = f"{advantage_val.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):.2f}"
             if ptype == "installment":
                 payment_schedule_out = calc.get("payment_schedule")
                 payment_equal_split = bool(calc.get("payment_schedule_equal_split")) or \
@@ -10296,6 +10555,38 @@ def _v023_eval_quote(db: Session, quote: Quote, rfq_item_ids: set,
     eligible = (not rejected and not expired and is_complete and not duplicate_item
                 and values_valid and terms_valid and not shipping_excluded)
     supplier_name = quote.supplier.name if quote.supplier else "Tedarikçi"
+    unavailable_names = [items_by_id[i].product_name for i in sorted(unavailable_set)
+                         if i in items_by_id]
+    unavailable_label = None
+    if has_unavailable:
+        if unavailable_names:
+            unavailable_label = f"{len(unavailable_names)} ürün eksik: " + ", ".join(unavailable_names)
+        else:
+            unavailable_label = "Ürün eksik"
+    exclusion_parts = []
+    for r in reasons:
+        if r in ("shipping_excluded", "buyer_pickup", "shipping_unknown"):
+            continue
+        if r == "incomplete" and has_unavailable and not missing_item_ids:
+            continue
+        if r == "unavailable":
+            exclusion_parts.append(unavailable_label or "Ürün eksik")
+            continue
+        exclusion_parts.append(V023_EXCLUSION_LABELS.get(r, r))
+    if shipping_type == "buyer_pickup":
+        exclusion_parts.append("Alıcı teslim alır — nakliye alıcıya ait, karşılaştırmaya dahil edilmedi")
+    elif shipping_type == "unknown" or not shipping_eligible:
+        exclusion_parts.append("Nakliye bilgisi eksik")
+    exclusion_label = " · ".join(exclusion_parts)
+    if shipping_type == "included":
+        shipping_label = "Nakliye dahil"
+    elif shipping_type == "excluded_priced":
+        shipping_label = ("Nakliye hariç + " + _v023_fmt_money(shipping_cost)
+                          + " TL · Nakliye peşin sayıldı") if shipping_eligible else "Nakliye bilgisi eksik"
+    elif shipping_type == "buyer_pickup":
+        shipping_label = "Alıcı teslim alır"
+    else:
+        shipping_label = "Nakliye bilgisi eksik"
     return {
         "quote_id": quote.id,
         "supplier_id": quote.supplier_id,
@@ -10311,10 +10602,20 @@ def _v023_eval_quote(db: Session, quote: Quote, rfq_item_ids: set,
         "payment_label": _v0262_payment_label(ptype, terms, payment_schedule_out),
         "delivery_days": quote.delivery_days,
         "shipping_included": bool(quote.shipping_included),
+        "shipping_type": shipping_type,
+        "shipping_cost_try": (f"{shipping_cost:.2f}" if getattr(
+            quote, "shipping_cost_try", None) is not None else None),
+        "shipping_label": shipping_label,
+        "shipping_prepaid": bool(shipping_type == "excluded_priced" and shipping_eligible),
+        "shipping_note": "Nakliye peşin sayıldı" if (
+            shipping_type == "excluded_priced" and shipping_eligible) else "",
         "nominal_try": nominal_try,
         "effective_cost_try": effective_cost_try,
         "cash_advantage_try": cash_advantage_try,
         "is_complete": is_complete,
+        "has_unavailable": has_unavailable,
+        "unavailable_item_ids": sorted(unavailable_set),
+        "unavailable_items": unavailable_names,
         "missing_item_ids": missing_item_ids,
         "extra_item_ids": extra_item_ids,
         "duplicate_item": duplicate_item,
@@ -10324,7 +10625,7 @@ def _v023_eval_quote(db: Session, quote: Quote, rfq_item_ids: set,
         "shipping_excluded": shipping_excluded,
         "eligible": eligible,
         "exclusion_reasons": reasons,
-        "exclusion_label": " · ".join(V023_EXCLUSION_LABELS.get(r, r) for r in reasons),
+        "exclusion_label": exclusion_label,
     }
 
 
@@ -10355,6 +10656,13 @@ def _v023_quote_short(e: dict) -> dict:
         "payment_label": e.get("payment_label", ""),
         "delivery_days": e["delivery_days"],
         "shipping_included": e["shipping_included"],
+        "shipping_type": e.get("shipping_type", "unknown"),
+        "shipping_cost_try": e.get("shipping_cost_try"),
+        "shipping_label": e.get("shipping_label", ""),
+        "shipping_note": e.get("shipping_note", ""),
+        "shipping_prepaid": bool(e.get("shipping_prepaid")),
+        "has_unavailable": bool(e.get("has_unavailable")),
+        "unavailable_items": e.get("unavailable_items", []),
         "nominal_try": e["nominal_try"],
         "effective_cost_try": e["effective_cost_try"],
         "cash_advantage_try": e["cash_advantage_try"],
@@ -10490,6 +10798,12 @@ def cash_comparison(rfq_id: int, monthly_cost_pct: str = "4.00",
             "payment_label": e.get("payment_label", ""),
             "delivery_days": e["delivery_days"],
             "shipping_included": e["shipping_included"],
+            "shipping_type": e.get("shipping_type", "unknown"),
+            "shipping_cost_try": e.get("shipping_cost_try"),
+            "shipping_label": e.get("shipping_label", ""),
+            "shipping_note": e.get("shipping_note", ""),
+            "has_unavailable": bool(e.get("has_unavailable")),
+            "unavailable_items": e.get("unavailable_items", []),
             "is_complete": e["is_complete"],
             "missing_item_ids": e["missing_item_ids"],
             "expired": e["expired"],
