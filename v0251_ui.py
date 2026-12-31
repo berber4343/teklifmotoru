@@ -216,6 +216,20 @@ body.tm-v024.tm-app-ready #app-view .tm-btn-primary{background:#FFFFFF !importan
 .tm-settings-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;}
 #settings-view #account-card{box-shadow:none;border:0;padding:0;margin:0;background:transparent;}
 #settings-view #account-card summary{font-size:13px;color:var(--tm-text-muted);}
+/* v0.26.0 manşet kazanç vitrini */
+.tm-savings-hero{background:linear-gradient(135deg,#EFF6FF 0%,#FFFFFF 70%);border:1px solid #BFDBFE;border-radius:14px;padding:16px;margin:0 0 16px;box-shadow:0 2px 8px rgba(30,58,138,.05);}
+.tm-savings-top{display:flex;justify-content:space-between;gap:10px;align-items:flex-start;flex-wrap:wrap;margin-bottom:10px;}
+.tm-savings-title{margin:0;font-size:19px;line-height:1.3;color:#0F172A;max-width:760px;}
+.tm-savings-periods{display:flex;gap:4px;flex-wrap:wrap;background:#fff;border:1px solid #E2E8F0;border-radius:10px;padding:3px;}
+.tm-savings-period{padding:6px 10px !important;min-height:34px !important;font-size:12px !important;border:0 !important;border-radius:8px !important;background:transparent !important;color:#475569 !important;box-shadow:none !important;font-weight:700;}
+.tm-savings-period.active{background:#1E3A8A !important;color:#fff !important;}
+.tm-savings-breakdown{display:flex;gap:8px 18px;flex-wrap:wrap;font-size:12px;color:#475569;}
+.tm-savings-breakdown strong{color:#0F172A;font-variant-numeric:tabular-nums;}
+.tm-savings-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;align-items:center;}
+.tm-savings-actions button{min-height:36px;padding:7px 11px;font-size:12px;}
+.tm-savings-note{font-size:11px;color:#92400E;background:#FFFBEB;border:1px solid #FDE68A;border-radius:8px;padding:6px 8px;margin-top:8px;line-height:1.45;}
+.tm-savings-note[hidden]{display:none !important;}
+@media (max-width:640px){.tm-savings-hero{padding:13px;}.tm-savings-title{font-size:16px;}.tm-savings-top{flex-direction:column;}.tm-savings-periods{width:100%;}.tm-savings-period{flex:1 1 auto;}}
 /* Küçük ekran */
 @media (max-width:1023px){
   .tm-sup-row{grid-template-columns:1fr;gap:0;}
@@ -238,7 +252,8 @@ KOBI_V2_JS = r"""<script id="tm-v0251-script">
   window.__TMV0251_READY = true;
   var RATE_KEY = "tmCashRate";
   var BRIDGE_KEY = "tm_hesapla_bridge";
-  var state = { currentRfqId: null, pasteUsed: false, fromHesapla: false, ready: false, busy: false };
+  var state = { currentRfqId: null, pasteUsed: false, fromHesapla: false, ready: false, busy: false,
+    savingsPeriod: "month", savingsSeq: 0, savingsData: null };
   var ICONS = {
     overview: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
     rfqs: '<path d="M8 6h13M8 12h13M8 18h13"/><path d="M3 6h.01M3 12h.01M3 18h.01"/>',
@@ -364,6 +379,97 @@ KOBI_V2_JS = r"""<script id="tm-v0251-script">
       ta.remove(); resolve();
     });
   }
+  function savingsSigned(v){
+    var n=parseFloat(v); if(!isFinite(n)) n=0;
+    if(n>0) return "+"+fmtMoney(n);
+    if(n<0) return "-"+fmtMoney(Math.abs(n));
+    return "+0,00";
+  }
+  function updateSavingsPeriodButtons(){
+    qa(".tm-savings-period").forEach(function(b){ b.classList.toggle("active",(b.dataset.tmPeriod||"")===state.savingsPeriod); });
+  }
+  function ensureSavingsCard(){
+    var ov=document.getElementById("overview-view"); if(!ov) return null;
+    var old=document.getElementById("tm-savings-hero"); if(old) return old;
+    var card=mk("div","tm-savings-hero"); card.id="tm-savings-hero";
+    var top=mk("div","tm-savings-top");
+    var h=mk("h2","tm-savings-title","İlk alımınızı onaylayın, kazancınız burada biriksin");
+    h.id="tm-savings-title"; top.appendChild(h);
+    var periods=mk("div","tm-savings-periods"); periods.id="tm-savings-periods";
+    [["month","Bu Ay"],["3m","Son 3 Ay"],["all","Tümü"]].forEach(function(pair){
+      var b=mk("button","tm-segment tm-savings-period"+(state.savingsPeriod===pair[0]?" active":""),pair[1]);
+      b.type="button"; b.dataset.tmPeriod=pair[0];
+      b.addEventListener("click",function(){
+        state.savingsPeriod=pair[0]; updateSavingsPeriodButtons(); loadSavingsSummary();
+      });
+      periods.appendChild(b);
+    });
+    top.appendChild(periods); card.appendChild(top);
+    var br=mk("div","tm-savings-breakdown");
+    var termWrap=mk("span","");
+    termWrap.appendChild(document.createTextNode("Vade avantajı: "));
+    var termVal=mk("strong","","+0,00 TL"); termVal.id="tm-savings-term";
+    termWrap.appendChild(termVal); br.appendChild(termWrap);
+    var vsWrap=mk("span","");
+    vsWrap.appendChild(document.createTextNode("Alternatife göre net fark: "));
+    var vsVal=mk("strong","","+0,00 TL"); vsVal.id="tm-savings-vs";
+    vsWrap.appendChild(vsVal); br.appendChild(vsWrap);
+    card.appendChild(br);
+    var note=mk("div","tm-savings-note"); note.id="tm-savings-note"; note.hidden=true;
+    card.appendChild(note);
+    var actions=mk("div","tm-savings-actions");
+    var copy=iconBtn("tm-btn tm-btn-outline","copy","Özeti Kopyala",async function(){
+      var d=state.savingsData; if(!d) return;
+      await copyText(d.share_text||""); toast("Kazanç özeti kopyalandı.");
+    });
+    copy.id="tm-savings-copy"; actions.appendChild(copy);
+    var wa=iconBtn("tm-btn tm-btn-wa","wa","WhatsApp'ta Paylaş",function(){
+      var d=state.savingsData;
+      if(d && d.whatsapp_share_url) window.open(d.whatsapp_share_url,"_blank","noopener");
+    });
+    wa.id="tm-savings-share"; actions.appendChild(wa);
+    card.appendChild(actions);
+    var grid=q(".tm-kpi-grid",ov);
+    if(grid && grid.parentNode) grid.parentNode.insertBefore(card,grid); else ov.appendChild(card);
+    return card;
+  }
+  async function loadSavingsSummary(){
+    var card=ensureSavingsCard(); if(!card) return;
+    var seq=(state.savingsSeq||0)+1; state.savingsSeq=seq;
+    updateSavingsPeriodButtons();
+    var title=document.getElementById("tm-savings-title");
+    if(title) title.textContent="Kazanç özeti yükleniyor...";
+    var note=document.getElementById("tm-savings-note");
+    if(note){ note.hidden=true; note.textContent=""; }
+    try{
+      var rate=getStoredRate().toFixed(2);
+      var d=await api("/kobi/savings-summary?period="+encodeURIComponent(state.savingsPeriod)+"&monthly_cost_pct="+encodeURIComponent(rate));
+      if(seq!==state.savingsSeq) return;
+      state.savingsData=d;
+      if(title){
+        if(d.award_count===0) title.textContent="İlk alımınızı onaylayın, kazancınız burada biriksin";
+        else if(parseFloat(d.net_advantage_try)>0) title.textContent="TeklifMotoru "+d.period_label+" size "+fmtMoney(d.net_advantage_try)+" TL kazandırdı";
+        else title.textContent=d.period_label+" "+d.award_count+" alım onayladınız · Vade avantajı: +"+fmtMoney(d.term_advantage_try)+" TL";
+      }
+      var tv=document.getElementById("tm-savings-term");
+      if(tv) tv.textContent="+"+fmtMoney(d.term_advantage_try)+" TL";
+      var vv=document.getElementById("tm-savings-vs");
+      if(vv) vv.textContent=savingsSigned(d.vs_runner_up_try)+" TL";
+      if(note && Number(d.excluded_non_comparable_count)>0){
+        note.hidden=false;
+        note.textContent=d.excluded_non_comparable_count+" onaylı alım uygun teklif kriterlerini karşılamadığı için hesaba katılmadı.";
+      }
+    }catch(err){
+      if(seq!==state.savingsSeq) return;
+      if(title) title.textContent="Kazanç özeti yüklenemedi";
+      if(note){ note.hidden=false; note.textContent=err.message||"Kazanç özeti alınamadı."; }
+      toast(err.message||"Kazanç özeti alınamadı.");
+    }
+  }
+  window.TMV026RefreshSavings = function(){
+    var ov=document.getElementById("overview-view");
+    if(ov && !ov.hidden) loadSavingsSummary();
+  };
   function isExpired(r){ if(!r || !r.deadline) return false; var d=parseDateUTC(r.deadline); return !!d && d.getTime() < Date.now(); }
   function activeCount(r){ return r.active_quote_count!==undefined ? r.active_quote_count : (r.quote_count||0); }
   function primaryStatus(r){
@@ -509,6 +615,8 @@ KOBI_V2_JS = r"""<script id="tm-v0251-script">
       showOnly("overview-view"); setTopbarTitle("Genel Bakış"); setActiveNav("overview");
       if(window.TMV024Navigate) window.TMV024Navigate("overview");
       var h2=q("#overview-view h2"); if(h2) h2.textContent="Özet";
+      ensureSavingsCard();
+      loadSavingsSummary();
     } else if(route.view==="rfqs"){
       showOnly("rfqs-view"); setActiveNav("rfqs");
       if(window.TMV024Navigate) window.TMV024Navigate("rfqs");
@@ -684,6 +792,7 @@ KOBI_V2_JS = r"""<script id="tm-v0251-script">
       var v=parseFloat(ri.value); if(!isFinite(v) || v<1 || v>10){ toast("Oran %1 ile %10 arasında olmalıdır."); return; }
       setStoredRate(v);
       var sl=document.getElementById("tmv023-rate-slider"); if(sl) sl.value=String(v);
+      if(window.TMV026RefreshSavings) window.TMV026RefreshSavings();
       toast("Varsayılan oran %"+String(v).replace(".",",")+" olarak kaydedildi.");
     });
     rateWrap.appendChild(saveRate); firm.appendChild(rateWrap);
