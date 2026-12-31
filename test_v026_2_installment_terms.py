@@ -312,6 +312,7 @@ check("hesapla parçalı 200", r.status_code == 200, r.text[-400:])
 calc = r.json()
 check("hesapla parçalı değer", calc["offer_b"]["effective_cost_try"] == "98053.22"
       and calc["offer_b"]["payment_type"] == "installment"
+      and calc["offer_b"]["payment_schedule_equal_split"] is True
       and len(calc["offer_b"]["payment_schedule"]) == 3, calc.get("offer_b"))
 check("hesapla parçalı bugünkü nakitte avantajlı", calc["winner"] == "B"
       and calc["winner_advantage_try"] == "1946.78", calc)
