@@ -12,6 +12,13 @@ import socket
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import date, datetime, timedelta, timezone
+
+try:
+    from zoneinfo import ZoneInfo
+    _EUROPE_ISTANBUL = ZoneInfo("Europe/Istanbul")
+except Exception:  # Windows'ta IANA veritabanı yoksa Türkiye sabit UTC+3'tür.
+    _EUROPE_ISTANBUL = timezone(timedelta(hours=3), "Europe/Istanbul")
 
 
 class AIExtractorError(Exception):
@@ -50,7 +57,8 @@ _RFQ_SCHEMA_HINT = """Yalnızca şu JSON nesnesini döndür:
   "deadline_suggestion_iso": string | null,
   "items": [
     {"product_name": string, "quantity": string | null, "unit": string | null,
-     "confidence": "high" | "medium" | "low", "source_excerpt": string | null}
+     "confidence": "high" | "medium" | "low", "source_excerpt": string | null,
+     "unparsed_note": string | null}
   ],
   "warnings": [string]
 }
@@ -59,15 +67,21 @@ Kurallar:
 - Emin olmadığın alanları null bırak, asla sayı uydurma.
 - Toplam tutar, KDV, satır toplamı veya vade düzeltmeli maliyet HESAPLAMA.
 - quantity daima ondalık string (ör. "100", "12.5") veya null olmalı; sayı uydurma.
+- Bir satırdaki ifadeyi quantity/unit alanlarına yerleştiremiyorsan onu ASLA silme;
+  kısa bir Türkçe soru/ifade olarak ilgili satırın unparsed_note alanına koy
+  (ör. "10'lu — paket içi adet mi?"). Emin değilsen uydurma, aynen koru.
 - category_suggestion verilen kategori adlarından biri veya null olmalı.
-- Her kalem için source_excerpt kısa bir alıntı olmalı."""
+- Her kalem için source_excerpt kısa bir alıntı olmalı.
+- "cuma", "haftaya salı", "yarın" gibi göreli tarihleri HESAPLAMA; deadline_suggestion_iso
+  alanını yalnızca açık bir takvim tarihi varsa doldur, göreli ifadelerde null bırak."""
 
 _QUOTE_SCHEMA_HINT = """Yalnızca şu JSON nesnesini döndür:
 {
   "items": [
     {"rfq_item_id": integer, "unit_price": string | null,
-     "is_unavailable": boolean,
-     "confidence": "high" | "medium" | "low", "matched_excerpt": string | null}
+      "is_unavailable": boolean,
+      "confidence": "high" | "medium" | "low", "matched_excerpt": string | null,
+      "unparsed_note": string | null}
   ],
   "payment_terms_days": integer | null,
   "payment_type": "cash" | "single_term" | "installment" | null,
@@ -91,7 +105,86 @@ Kurallar:
 - rfq_item_id yalnızca verilen kalem listesindeki id'lerden seçilmeli; uydurma id üretme.
 - unit_price ondalık string veya null olmalı.
 - "streç yok elimizde", "bu ürün yok", "bulunmuyor" gibi ifadelerde ilgili kalem için is_unavailable=true ve unit_price=null üret; fiyat uydurma.
-- Fiyatı bulunamayan satırları unmatched_lines içine koy."""
+- Fiyatı bulunamayan satırları unmatched_lines içine koy.
+- Satırdaki bir ifadeyi fiyat/ödeme/teslim alanlarına yerleştiremiyorsan silme;
+  ilgili kalemin unparsed_note alanına kısa Türkçe soru/ifade olarak koy
+  (ör. "10'lu — paket içi adet mi?")."""
+
+
+_TR_WEEKDAYS = {
+    "pazartesi": 0, "salı": 1, "sali": 1, "çarşamba": 2, "carsamba": 2,
+    "perşembe": 3, "persembe": 3, "cuma": 4, "cumartesi": 5, "pazar": 6,
+}
+_TR_WEEKDAY_RE = "(pazartesi|salı|sali|çarşamba|carsamba|perşembe|persembe|cuma|cumartesi|pazar)"
+
+
+def _tr_lower(text):
+    return (text or "").replace("İ", "i").replace("I", "ı").lower()
+
+
+def istanbul_today(now=None):
+    """Referans anı Europe/Istanbul takvim gününe çevirir."""
+    if now is None:
+        return datetime.now(_EUROPE_ISTANBUL).date()
+    if not isinstance(now, datetime):
+        return now
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    return now.astimezone(_EUROPE_ISTANBUL).date()
+
+
+def resolve_relative_deadline(raw_text, today=None):
+    """Metindeki göreli tarihi deterministik olarak hesaplar.
+
+    AI bu hesabı yapmaz. Referans gün verilmezse Europe/Istanbul bugünü
+    kullanılır. Örnek: 31 Aralık 2026 Perşembe için "haftaya salı" →
+    5 Ocak 2027 Salı. Göreli ifade yoksa None döner.
+    """
+    text = _tr_lower(raw_text).replace("’", "'")
+    if not text.strip():
+        return None
+    ref = istanbul_today(today)
+
+    # "haftaya salı", "gelecek hafta cuma", "önümüzdeki hafta pazartesi"
+    m = re.search(
+        r"\b(haftaya|gelecek\s+hafta|önümüzdeki\s+hafta|sonraki\s+hafta|ertesi\s+hafta)"
+        r"(?:\s+" + _TR_WEEKDAY_RE + r")?\b", text)
+    if m:
+        next_monday = ref - timedelta(days=ref.weekday()) + timedelta(days=7)
+        weekday = _TR_WEEKDAYS.get(m.group(2)) if m.group(2) else None
+        return next_monday + timedelta(days=weekday if weekday is not None else 0)
+
+    # "gelecek cuma" / "önümüzdeki cuma" (hafta kelimesi yok): sıradaki cuma.
+    m = re.search(r"\b(gelecek|önümüzdeki|sonraki)\s+" + _TR_WEEKDAY_RE + r"\b", text)
+    if m:
+        weekday = _TR_WEEKDAYS[m.group(2)]
+        delta = (weekday - ref.weekday()) % 7
+        return ref + timedelta(days=delta or 7)
+
+    # "bu cuma" / "bu hafta cuma": bu haftanın ilgili günü, geçmişse sonraki.
+    m = re.search(r"\bbu(?:\s+hafta)?\s+" + _TR_WEEKDAY_RE + r"\b", text)
+    if m:
+        weekday = _TR_WEEKDAYS[m.group(1)]
+        delta = (weekday - ref.weekday()) % 7
+        return ref + timedelta(days=delta)
+
+    if re.search(r"\böbür(?:sü)?\s+gün\b", text):
+        return ref + timedelta(days=2)
+    if re.search(r"\byarın\b", text):
+        return ref + timedelta(days=1)
+    if re.search(r"\bbugün\b", text):
+        return ref
+    m = re.search(r"\b(\d{1,2})\s+gün\s+(?:sonra|içinde)\b", text)
+    if m:
+        return ref + timedelta(days=int(m.group(1)))
+
+    # Gün adı yalnızca geçmiş bir tarihle birlikte değilse sıradaki günü kasteder.
+    m = re.search(r"\b" + _TR_WEEKDAY_RE + r"\b", text)
+    if m:
+        weekday = _TR_WEEKDAYS[m.group(1)]
+        delta = (weekday - ref.weekday()) % 7
+        return ref + timedelta(days=delta or 7)
+    return None
 
 
 class MockExtractorProvider(AIExtractorProvider):
@@ -131,8 +224,8 @@ class MockExtractorProvider(AIExtractorProvider):
         labels = [c for c in cats if c]
         default_cat = "Kuru Gıda" if "Kuru Gıda" in labels else (labels[0] if labels else None)
         fallback_items = [
-            {"product_name": "Domates", "quantity": "100", "unit": "kg", "confidence": "high", "source_excerpt": "100 kg domates"},
-            {"product_name": "Un (25 kg çuval)", "quantity": "10", "unit": "çuval", "confidence": "medium", "source_excerpt": "25'lik 10 çuval un"},
+            {"product_name": "Domates", "quantity": "100", "unit": "kg", "confidence": "high", "source_excerpt": "100 kg domates", "unparsed_note": None},
+            {"product_name": "Un (25 kg çuval)", "quantity": "10", "unit": "çuval", "confidence": "medium", "source_excerpt": "25'lik 10 çuval un", "unparsed_note": None},
         ]
         items = []
         unit_words = r"kg|g|lt|l|litre|adet|paket|koli|çuval|kutu|rulo|ton|ml"
@@ -143,6 +236,7 @@ class MockExtractorProvider(AIExtractorProvider):
             m = re.match(r"^(?P<qty>\d+(?:[.,]\d+)?)\s*(?P<unit>" + unit_words + r")\s+(?P<name>.+)$", line, re.I)
             if not m:
                 m = re.match(r"^(?P<name>.+?)\s+(?P<qty>\d+(?:[.,]\d+)?)\s*(?P<unit>" + unit_words + r")$", line, re.I)
+            note = "10'lu — paket içi adet mi?" if re.search(r"\b10['’]lu\b", line) else None
             if m:
                 items.append({
                     "product_name": m.group("name").strip(" -:;"),
@@ -150,13 +244,26 @@ class MockExtractorProvider(AIExtractorProvider):
                     "unit": m.group("unit").lower(),
                     "confidence": "high",
                     "source_excerpt": line[:200],
+                    "unparsed_note": note,
+                })
+            elif note:
+                # "Domates 10'lu": 10'lu ifadesi miktar/birim alanına zorlanmaz;
+                # AI bilgiyi silmek yerine satır notunda korur.
+                name = re.sub(r"\b10['’]lu\b", "", line, flags=re.I).strip(" -:;,") or line
+                items.append({
+                    "product_name": name[:200],
+                    "quantity": None,
+                    "unit": None,
+                    "confidence": "low",
+                    "source_excerpt": line[:200],
+                    "unparsed_note": note,
                 })
         if "__mock_empty__" in (text or ""):
             items = []
         if not items and "__mock_empty__" not in (text or ""):
             items = [dict(x) for x in fallback_items]
         if "__mock_invalid_qty__" in (text or ""):
-            items = [{"product_name": "Domates", "quantity": "abc", "unit": "kg", "confidence": "low", "source_excerpt": "okunamayan miktar"}]
+            items = [{"product_name": "Domates", "quantity": "abc", "unit": "kg", "confidence": "low", "source_excerpt": "okunamayan miktar", "unparsed_note": None}]
         warnings = ["Son teklif tarihi metinde belirtilmedi, lütfen seçin."]
         if not items:
             warnings.append("Metinden ürün satırı çıkarılamadı; lütfen ürünleri elle ekleyin.")
@@ -179,6 +286,7 @@ class MockExtractorProvider(AIExtractorProvider):
         matched = {}
         unavailable = set()
         unmatched = []
+        notes = {}
         for line in (text or "").splitlines():
             line = line.strip()
             if not line:
@@ -197,6 +305,8 @@ class MockExtractorProvider(AIExtractorProvider):
             if re.search(r"\b(yok|bulunmuyor|mevcut\s+değil|elimizde\s+yok)\b", low):
                 unavailable.add(found["id"])
                 continue
+            if re.search(r"\b10['’]lu\b", line):
+                notes[found["id"]] = "10'lu — paket içi adet mi?"
             nums = re.findall(r"\d+(?:[.,]\d+)?", line)
             if not nums:
                 unmatched.append(line)
@@ -207,33 +317,34 @@ class MockExtractorProvider(AIExtractorProvider):
             if it["id"] in unavailable:
                 out_items.append({"rfq_item_id": it["id"], "unit_price": None,
                                   "is_unavailable": True, "confidence": "high",
-                                  "matched_excerpt": "Bu ürün bende yok"})
+                                  "matched_excerpt": "Bu ürün bende yok", "unparsed_note": None})
             elif it["id"] in matched:
                 out_items.append({"rfq_item_id": it["id"], "unit_price": matched[it["id"]],
                                   "is_unavailable": False,
-                                  "confidence": "high", "matched_excerpt": f"{it['product_name']} {matched[it['id']]}"})
+                                  "confidence": "high", "matched_excerpt": f"{it['product_name']} {matched[it['id']]}",
+                                  "unparsed_note": notes.get(it["id"])})
             elif not text.strip():
                 price = sample_prices[idx % len(sample_prices)]
                 out_items.append({"rfq_item_id": it["id"], "unit_price": price,
                                   "is_unavailable": False, "confidence": "medium",
-                                  "matched_excerpt": "Görselden okunan örnek fiyat"})
+                                  "matched_excerpt": "Görselden okunan örnek fiyat", "unparsed_note": None})
         if not out_items and items_in and "__mock_empty__" not in (text or ""):
             for idx, it in enumerate(items_in):
                 out_items.append({"rfq_item_id": it["id"], "unit_price": sample_prices[idx % len(sample_prices)],
                                   "is_unavailable": False,
-                                  "confidence": "medium", "matched_excerpt": "Örnek fiyat"})
+                                  "confidence": "medium", "matched_excerpt": "Örnek fiyat", "unparsed_note": None})
         if "__mock_empty__" in (text or ""):
             out_items = []
         if "__mock_fake_id__" in (text or ""):
             out_items.append({"rfq_item_id": 999999, "unit_price": "10.00",
-                              "is_unavailable": False, "confidence": "low", "matched_excerpt": "sahte"})
+                              "is_unavailable": False, "confidence": "low", "matched_excerpt": "sahte", "unparsed_note": None})
         if "__mock_duplicate__" in (text or "") and out_items:
             out_items.append(dict(out_items[0]))
         if "__mock_bad_values__" in (text or ""):
             return {
                 "items": [
-                    {"rfq_item_id": items_in[0]["id"] if items_in else 1, "unit_price": "-5", "is_unavailable": False, "confidence": "low", "matched_excerpt": "negatif"},
-                    {"rfq_item_id": items_in[1]["id"] if len(items_in) > 1 else (items_in[0]["id"] if items_in else 2), "unit_price": "125.50", "is_unavailable": False, "confidence": "medium", "matched_excerpt": "normal"},
+                    {"rfq_item_id": items_in[0]["id"] if items_in else 1, "unit_price": "-5", "is_unavailable": False, "confidence": "low", "matched_excerpt": "negatif", "unparsed_note": None},
+                    {"rfq_item_id": items_in[1]["id"] if len(items_in) > 1 else (items_in[0]["id"] if items_in else 2), "unit_price": "125.50", "is_unavailable": False, "confidence": "medium", "matched_excerpt": "normal", "unparsed_note": None},
                 ],
                 "payment_terms_days": 999,
                 "payment_type": "single_term",
@@ -317,7 +428,7 @@ class GeminiExtractorProvider(AIExtractorProvider):
         req = urllib.request.Request(url, data=data, method="POST",
                                      headers={"Content-Type": "application/json",
                                               "x-goog-api-key": self.api_key,
-                                               "User-Agent": "TeklifMotoru/0.26.3"})
+                                               "User-Agent": "TeklifMotoru/0.26.4"})
         try:
             with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
                 raw = json.loads(resp.read().decode("utf-8", "replace"))
