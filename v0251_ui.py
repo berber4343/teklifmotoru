@@ -83,6 +83,11 @@ body.tm-app-ready .tm-public-nav{display:none !important;}
 @media (max-width:860px){.tm-hero-preview{grid-template-columns:1fr;padding:16px;margin:8px auto 24px;}}
 #auth-view h1{margin:0 0 6px;font-size:26px;text-align:center;line-height:1.2;}
 @media (max-width:640px){.tm-public-nav{gap:10px;font-size:13px;}}
+.tm-pay-chips{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 10px;}
+.tm-pay-chip{padding:6px 10px;border:1px solid #cbd5e1;border-radius:999px;background:#fff;color:#334155;font-size:12px;font-weight:700;box-shadow:none;cursor:pointer;min-height:32px;}
+.tm-pay-chip.active{background:#1E3A8A;color:#fff;border-color:#1E3A8A;}
+.tm-ship-note{display:block;color:#166534;font-weight:700;font-size:12px;margin-top:4px;}
+[hidden]{display:none !important;}
 </style>"""
 
 PAYMENT_HELPER_JS = r"""<script id="tm-payment-helper">
@@ -143,6 +148,7 @@ PAYMENT_HELPER_JS = r"""<script id="tm-payment-helper">
   function readPayment(typeId, daysId, scheduleId){
     var typeEl=document.getElementById(typeId);
     var type=typeEl?typeEl.value:"single_term";
+    if(!type || (type!=="cash" && type!=="single_term" && type!=="installment")) throw new Error("Ödeme şeklini seçin.");
     if(type==="cash") return {payment_type:"cash", payment_terms_days:0, payment_schedule:null};
     if(type==="single_term"){
       var de=document.getElementById(daysId);
@@ -1056,20 +1062,29 @@ KOBI_V2_JS = r"""<script id="tm-v0251-script">
       paySel.value="single_term"; payWrap.appendChild(paySel); grid.appendChild(payWrap);
       var termWrap=mk("label","","Ödeme vadesi (gün)"); termWrap.id="tm-manual-terms-wrap"; var termInput=document.createElement("input"); termInput.type="number"; termInput.id="tm-manual-terms"; termInput.min="0"; termInput.max="365"; termInput.value="0"; termInput.required=true; termWrap.appendChild(termInput); grid.appendChild(termWrap);
       var delWrap=mk("label","","Teslim süresi (gün)"); var delInput=document.createElement("input"); delInput.type="number"; delInput.id="tm-manual-delivery"; delInput.min="0"; delInput.max="365"; delInput.value="3"; delInput.required=true; delWrap.appendChild(delInput); grid.appendChild(delWrap);
-      var shipWrap=mk("label","","Nakliye tutarı (TL, isteğe bağlı)"); var shipInput=document.createElement("input"); shipInput.type="number"; shipInput.id="tm-manual-ship-cost"; shipInput.min="0"; shipInput.step="0.01"; shipInput.value="0"; shipWrap.appendChild(shipInput); grid.appendChild(shipWrap);
+      var shipTypeWrap=mk("label","","Nakliye seçeneği *"); var shipTypeSel=document.createElement("select"); shipTypeSel.id="tm-manual-shipping-type";
+      [["","Nakliye seçeneği seçin"],["included","Nakliye dahil"],["excluded_priced","Nakliye hariç (tutar girin)"],["buyer_pickup","Alıcı teslim alır"]].forEach(function(p){ var o=document.createElement("option"); o.value=p[0]; o.textContent=p[1]; if(p[0]===""){o.disabled=true;o.selected=true;} shipTypeSel.appendChild(o); });
+      shipTypeSel.value=""; shipTypeWrap.appendChild(shipTypeSel); grid.appendChild(shipTypeWrap);
+      var shipWrap=mk("label","","Nakliye tutarı (TL, zorunlu)"); shipWrap.id="tm-manual-shipping-cost-wrap"; shipWrap.hidden=true; var shipInput=document.createElement("input"); shipInput.type="number"; shipInput.id="tm-manual-ship-cost"; shipInput.min="0.01"; shipInput.step="0.01"; shipInput.placeholder="Örn. 3500"; var shipNote=mk("span","tm-ship-note","Nakliye peşin sayıldı."); shipWrap.appendChild(shipInput); shipWrap.appendChild(shipNote); grid.appendChild(shipWrap);
       var noteWrap=mk("label","","Açıklama (isteğe bağlı, en fazla 300 karakter)"); var noteInput=document.createElement("input"); noteInput.type="text"; noteInput.id="tm-manual-note"; noteInput.maxLength=300; noteInput.placeholder="Örn. WhatsApp PDF teklifinden girildi"; noteWrap.appendChild(noteInput); grid.appendChild(noteWrap);
       form.appendChild(grid);
       var schedWrap=mk("div",""); schedWrap.id="tm-manual-schedule-wrap"; schedWrap.hidden=true;
       var schedLabel=mk("label","","Parçalı ödeme planı"); var schedInput=document.createElement("textarea"); schedInput.id="tm-manual-schedule"; schedInput.rows=4; schedInput.placeholder="30\n60\n90\n\nveya: 30 | 35333.33\n60 | 35333.33\n90 | 35333.34"; schedLabel.appendChild(schedInput); schedWrap.appendChild(schedLabel);
       var schedNote=mk("div","muted",""); schedNote.id="tm-manual-schedule-note"; schedWrap.appendChild(schedNote); form.appendChild(schedWrap);
-      var shipCheckWrap=mk("label","tm-check"); var shipCheck=document.createElement("input"); shipCheck.type="checkbox"; shipCheck.id="tm-manual-ship-inc"; shipCheck.checked=true; shipCheckWrap.appendChild(shipCheck); shipCheckWrap.appendChild(document.createTextNode(" Nakliye fiyata dahil")); form.appendChild(shipCheckWrap);
       var itemsBox=mk("div","tm-manual-items"); itemsBox.appendChild(mk("strong","","Kalem Fiyatları (KDV hariç, birim fiyat)"));
       var itemInputs=[];
       (rfq.items||[]).forEach(function(it){
         var row=mk("div","tm-manual-item");
+        var cell=mk("div","");
         var lab=mk("label","",it.product_name+" — "+it.quantity+" "+it.unit);
         var inp=document.createElement("input"); inp.type="number"; inp.min="0"; inp.step="0.01"; inp.placeholder="Birim fiyat"; inp.required=true; inp.dataset.itemId=String(it.id);
-        lab.appendChild(inp); row.appendChild(lab); itemsBox.appendChild(row); itemInputs.push(inp);
+        lab.appendChild(inp); cell.appendChild(lab);
+        var unLab=mk("label","tm-check"); unLab.style.cssText="margin:4px 0 0;font-size:12px;";
+        var unCb=document.createElement("input"); unCb.type="checkbox"; unCb.className="tm-manual-unavailable-input"; unCb.style.cssText="width:auto;margin:0;";
+        unCb.addEventListener("change",function(){ inp.disabled=unCb.checked; inp.required=!unCb.checked; if(unCb.checked) inp.value=""; });
+        unLab.appendChild(unCb); unLab.appendChild(document.createTextNode(" Bu ürün bende yok")); cell.appendChild(unLab);
+        row.appendChild(cell); itemsBox.appendChild(row);
+        itemInputs.push({input:inp, checkbox:unCb, itemId:it.id});
       });
       form.appendChild(itemsBox);
       var actions=mk("div","tm-modal-actions");
@@ -1086,8 +1101,13 @@ KOBI_V2_JS = r"""<script id="tm-v0251-script">
       }
       sSel.addEventListener("change",function(){ var isNew=!sSel.value; nInput.disabled=!isNew; if(!isNew) nInput.value=""; });
       if(sSel.value){ nInput.disabled=true; }
-      shipCheck.addEventListener("change",function(){ shipInput.disabled=shipCheck.checked; if(shipCheck.checked) shipInput.value="0"; });
-      if(shipCheck.checked) shipInput.disabled=true;
+      function syncManualShipping(){
+        var excluded=shipTypeSel.value==="excluded_priced";
+        shipWrap.hidden=!excluded; shipInput.disabled=!excluded; shipInput.required=excluded;
+        if(!excluded) shipInput.value="";
+      }
+      shipTypeSel.addEventListener("change",syncManualShipping);
+      syncManualShipping();
       paySel.addEventListener("change",function(){ if(window.TMPayment) window.TMPayment.syncPayment("tm-manual-paytype","tm-manual-terms-wrap","tm-manual-terms","tm-manual-schedule-wrap"); });
       if(window.TMPayment){
         window.TMPayment.syncPayment("tm-manual-paytype","tm-manual-terms-wrap","tm-manual-terms","tm-manual-schedule-wrap");
@@ -1095,13 +1115,16 @@ KOBI_V2_JS = r"""<script id="tm-v0251-script">
       }
       form.addEventListener("submit",async function(ev){
         ev.preventDefault();
-        var items=itemInputs.map(function(inp){ return {rfq_item_id:parseInt(inp.dataset.itemId,10),unit_price:inp.value}; });
-        if(items.some(function(x){ return x.unit_price==="" || !(parseFloat(x.unit_price)>0); })){ toast("Tüm kalemler için sıfırdan büyük birim fiyat girin."); return; }
+        var items=itemInputs.map(function(x){ var un=x.checkbox.checked; return {rfq_item_id:x.itemId,is_unavailable:un,unit_price:un?null:x.input.value}; });
+        if(!items.some(function(x){ return !x.is_unavailable && x.unit_price!=="" && parseFloat(x.unit_price)>0; })){ toast("En az bir ürün için fiyat girin."); return; }
+        if(items.some(function(x){ return !x.is_unavailable && (x.unit_price==="" || !(parseFloat(x.unit_price)>0)); })){ toast("Fiyatı olmayan ürün için 'Bu ürün bende yok' seçin veya fiyat girin."); return; }
+        if(!shipTypeSel.value){ toast("Nakliye seçeneğini seçin."); return; }
+        if(shipTypeSel.value==="excluded_priced" && !(parseFloat(shipInput.value)>0)){ toast("Nakliye tutarı sıfırdan büyük olmalıdır."); return; }
         var pay;
         try{
           pay=window.TMPayment?window.TMPayment.readPayment("tm-manual-paytype","tm-manual-terms","tm-manual-schedule"):{payment_type:"single_term",payment_terms_days:parseInt(termInput.value,10),payment_schedule:null};
         }catch(err){ toast(err.message); return; }
-        var body=Object.assign({entry_channel:chSel.value,entry_note:noteInput.value||null,shipping_included:shipCheck.checked,shipping_cost:shipInput.value||"0",delivery_days:parseInt(delInput.value,10),items:items},pay);
+        var body=Object.assign({entry_channel:chSel.value,entry_note:noteInput.value||null,shipping_type:shipTypeSel.value,shipping_included:shipTypeSel.value==="included",shipping_cost_try:shipTypeSel.value==="excluded_priced"?shipInput.value:"0",shipping_cost:shipTypeSel.value==="excluded_priced"?shipInput.value:"0",delivery_days:parseInt(delInput.value,10),items:items},pay);
         if(sSel.value){ body.supplier_id=parseInt(sSel.value,10); }
         else { if(!nInput.value.trim() || nInput.value.trim().length<2){ toast("Tedarikçi adı en az 2 karakter olmalıdır."); return; } body.supplier_name=nInput.value.trim(); body.supplier_phone=phInput.value||null; }
         submit.disabled=true;
