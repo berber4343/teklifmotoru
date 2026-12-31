@@ -466,8 +466,8 @@ KOBI_V2_JS = r"""<script id="tm-v0251-script">
     if(s.indexOf("T")>0 && !/[zZ]$|[+-]\d{2}:?\d{2}$/.test(s)) s+="Z";
     var d=new Date(s); return isNaN(d.getTime())?null:d;
   }
-  function fmtDateTR(v){ /* GG.AA.YYYY */ var d=parseDateUTC(v); if(!d) return ""; return pad2(d.getDate())+"."+pad2(d.getMonth()+1)+"."+d.getFullYear(); }
-  function fmtDateTimeTR(v){ var d=parseDateUTC(v); if(!d) return ""; return pad2(d.getDate())+"."+pad2(d.getMonth()+1)+"."+d.getFullYear()+" "+pad2(d.getHours())+":"+pad2(d.getMinutes()); }
+  function fmtDateTR(v){ /* GG.AA.YYYY · tek Europe/Istanbul yardımcısı */ return window.TMTime?TMTime.fmtDate(v):""; }
+  function fmtDateTimeTR(v){ return window.TMTime?TMTime.fmtDateTime(v):""; }
   function fmtMoney(v){ var s=String(v==null?"0":v), neg=s.charAt(0)==="-"; if(neg) s=s.slice(1); var p=s.split("."); var w=(p[0]||"0").replace(/\B(?=(\d{3})+(?!\d))/g,"."); var f=((p[1]||"")+"00").slice(0,2); return (neg?"-":"")+w+","+f; }
   function fmtInt(v){ return (Number(v)||0).toLocaleString("tr-TR"); }
   function getStoredRate(){
@@ -581,7 +581,8 @@ KOBI_V2_JS = r"""<script id="tm-v0251-script">
     if(ov && !ov.hidden) loadSavingsSummary();
   };
   function isExpired(r){ if(!r || !r.deadline) return false; var d=parseDateUTC(r.deadline); return !!d && d.getTime() < Date.now(); }
-  function activeCount(r){ return r.active_quote_count!==undefined ? r.active_quote_count : (r.quote_count||0); }
+  /* Genel Bakış ile aynı kural: reddedilen teklif de gelmiş tekliftir. */
+  function activeCount(r){ return r.quote_count||0; }
   function primaryStatus(r){
     if(r.status==="awarded") return {text:"Onaylandı", cls:"awarded"};
     if(isExpired(r)) return {text:"Süresi Doldu", cls:"expired"};
@@ -607,7 +608,7 @@ KOBI_V2_JS = r"""<script id="tm-v0251-script">
     }
     var bottom=document.getElementById("tm-bottom-nav");
     if(bottom){
-      var map={rfqs:["rfqs","Talepler"],suppliers:["suppliers","Tedarikçiler"],settings:["settings","Ayarlar"]};
+      var map={overview:["overview","Genel Bakış"],rfqs:["rfqs","Talepler"],suppliers:["suppliers","Tedarikçiler"],settings:["settings","Ayarlar"]};
       qa("[data-tm-nav]", bottom).forEach(function(b){
         var m=map[b.dataset.tmNav];
         if(m && !b.dataset.tmIco){ b.innerHTML=ico(m[0])+'<span>'+m[1]+'</span>'; b.dataset.tmIco="1"; }
@@ -817,7 +818,7 @@ KOBI_V2_JS = r"""<script id="tm-v0251-script">
       meta.appendChild(mk("span","","·"));
       meta.appendChild(mk("span","",(r.items?r.items.length:0)+" kalem"));
       meta.appendChild(mk("span","","·"));
-      meta.appendChild(mk("span","",active+" aktif teklif"));
+      meta.appendChild(mk("span","",active+" teklif"));
       if(r.unread_messages) meta.appendChild(mk("span","badge pending",r.unread_messages+" yeni mesaj"));
       if(r.rejected_quote_count) meta.appendChild(mk("span","badge lost",r.rejected_quote_count+" reddedildi"));
       left.appendChild(meta);
