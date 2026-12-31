@@ -14,7 +14,10 @@ from sqlalchemy import (create_engine, Column, Integer, String, Float,
 from sqlalchemy.orm import declarative_base, sessionmaker, Session, relationship
 
 from effective_cost import (calculate_effective_cost, to_decimal,
-                            MIN_RATE, MAX_RATE, MAX_AMOUNT)
+                            MIN_RATE, MAX_RATE, MAX_AMOUNT,
+                            calculate_effective_cost_for_payment,
+                            normalize_payment_schedule, PAYMENT_TYPES,
+                            payment_schedule_is_equal_split)
 from v024_ui import apply_theme, apply_kobi_ui
 from v025_ui import apply_kobi_ai, apply_supplier_ai
 from v0251_ui import (apply_public_polish, apply_kobi_v2, apply_supplier_v2)
@@ -234,6 +237,8 @@ class Quote(Base):
     supplier_id = Column(Integer, ForeignKey("supplier.id"), nullable=False)
     delivery_days = Column(Integer, nullable=False)
     payment_terms_days = Column(Integer, nullable=False)
+    payment_type = Column(String(24), default="single_term")
+    payment_schedule_json = Column(Text, nullable=True)
     shipping_included = Column(Boolean, default=False)
     notes = Column(Text)
     valid_until = Column(DateTime, nullable=True)
@@ -419,6 +424,8 @@ def _ensure_expand_only_columns():
         ("quote", "entry_channel", "VARCHAR(32) DEFAULT 'magic_link'"),
         ("quote", "entry_note", "VARCHAR(300)"),
         ("supplier", "is_test", f"BOOLEAN DEFAULT {bool_default}"),
+        ("quote", "payment_type", "VARCHAR(24) DEFAULT 'single_term'"),
+        ("quote", "payment_schedule_json", "TEXT"),
     ]
     try:
         inspector = sa_inspect(engine)
@@ -489,7 +496,9 @@ class QuoteItemInput(BaseModel):
 
 class QuoteInput(BaseModel):
     delivery_days: int
-    payment_terms_days: int
+    payment_terms_days: Optional[int] = None
+    payment_type: Optional[str] = None
+    payment_schedule: Optional[List[dict]] = None
     shipping_included: bool = False
     notes: Optional[str] = None
     valid_until: Optional[datetime] = None
@@ -511,6 +520,8 @@ class ManualQuoteIn(BaseModel):
     # çoğul `payment_terms_days` de kabul edilir.
     payment_term_days: Optional[int] = None
     payment_terms_days: Optional[int] = None
+    payment_type: Optional[str] = None
+    payment_schedule: Optional[List[dict]] = None
     shipping_included: bool = True
     shipping_cost: Any = "0.00"
     delivery_days: int = 3
@@ -1102,6 +1113,67 @@ def _v0261_mask_created_links(created: list, db: Session, sme: Sme) -> list:
     return created
 
 
+def _v0262_parse_schedule_json(raw) -> Optional[list]:
+    if raw is None or not str(raw).strip():
+        return None
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else raw
+    except Exception as exc:
+        raise ValueError("Geçersiz ödeme planı") from exc
+    if not isinstance(data, list):
+        raise ValueError("Geçersiz ödeme planı")
+    return data
+
+
+def _v0262_schedule_to_json(rows) -> Optional[str]:
+    if rows is None:
+        return None
+    return json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
+
+
+def _v0262_quote_schedule(quote):
+    try:
+        return _v0262_parse_schedule_json(getattr(quote, "payment_schedule_json", None))
+    except ValueError:
+        return None
+
+
+def _v0262_prepare_payment(total, payment_type, payment_terms_days,
+                           payment_schedule) -> dict:
+    ptype = str(payment_type or "single_term").strip().lower()
+    if ptype not in PAYMENT_TYPES:
+        raise ValueError("Geçersiz ödeme tipi")
+    if ptype == "cash":
+        return {"payment_type": "cash", "payment_terms_days": 0,
+                "payment_schedule": None, "payment_schedule_equal_split": False}
+    if ptype == "single_term":
+        if (payment_terms_days is None or isinstance(payment_terms_days, bool)
+                or not isinstance(payment_terms_days, int)):
+            raise ValueError("Ödeme vadesi tam sayı olmalıdır")
+        return {"payment_type": "single_term",
+                "payment_terms_days": payment_terms_days,
+                "payment_schedule": None, "payment_schedule_equal_split": False}
+    normalized = normalize_payment_schedule(total, payment_schedule)
+    rows = normalized["schedule"]
+    if len(rows) < 2:
+        raise ValueError("Parçalı ödemede en az iki taksit olmalıdır")
+    return {"payment_type": "installment",
+            "payment_terms_days": max(row["days"] for row in rows),
+            "payment_schedule": rows,
+            "payment_schedule_equal_split": bool(normalized["equal_split"])}
+
+
+def _v0262_payment_label(payment_type, payment_terms_days, payment_schedule=None) -> str:
+    if payment_type == "cash":
+        return "Peşin"
+    if payment_type == "installment":
+        days = [str(x.get("days")) for x in (payment_schedule or []) if isinstance(x, dict)]
+        return "Parçalı: " + "/".join(days) + " gün" if days else "Parçalı ödeme"
+    if payment_terms_days == 0:
+        return "Peşin"
+    return f"{payment_terms_days} gün vade"
+
+
 MANUAL_ENTRY_CHANNELS = {
     "sme_manual_phone": "Telefon",
     "sme_manual_whatsapp": "WhatsApp",
@@ -1409,7 +1481,7 @@ def send_push_to(audience: str, user_key: str, title: str, body: str, link: str 
 
 
 # ---------- APP ----------
-APP_VERSION = "0.26.1"
+APP_VERSION = "0.26.2"
 CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", APP_BASE_URL).split(",") if o.strip()]
 app = FastAPI(title="TeklifMotoru API", version=APP_VERSION,
               docs_url=None, redoc_url=None, openapi_url=None)
@@ -2565,6 +2637,8 @@ def list_quotes(rfq_id: int, sme: Sme = Depends(get_current_sme), db: Session = 
                     "supplier": {"id": q.supplier.id, "name": q.supplier.name,
                                  "email": q.supplier.email or "", "phone": q.supplier.phone or ""},
                     "delivery_days": q.delivery_days, "payment_terms_days": q.payment_terms_days,
+                    "payment_type": getattr(q, "payment_type", None) or "single_term",
+                    "payment_schedule": _v0262_quote_schedule(q),
                     "shipping_included": q.shipping_included, "notes": q.notes,
                     "entered_by_sme": bool(q.entered_by_sme),
                     "entry_channel": q.entry_channel or "magic_link",
@@ -2599,6 +2673,8 @@ def score_rfq(rfq_id: int, sme: Sme = Depends(get_current_sme), db: Session = De
         qdata.append({"quote_id": q.id, "supplier_id": q.supplier.id,
                       "supplier_name": q.supplier.name, "total": round(total, 2),
                       "delivery_days": q.delivery_days, "payment_terms_days": q.payment_terms_days,
+                      "payment_type": getattr(q, "payment_type", None) or "single_term",
+                      "payment_schedule": _v0262_quote_schedule(q),
                       "shipping_included": q.shipping_included,
                       "valid_until": q.valid_until.isoformat() if q.valid_until else None,
                       "expired": bool(q.valid_until and q.valid_until < utcnow())})
@@ -2748,9 +2824,16 @@ def public_magic(token: str, db: Session = Depends(get_db)):
             if qi.rfq_item_id in items_by_id:
                 total += float(qi.unit_price) * float(items_by_id[qi.rfq_item_id].quantity)
         existing_total = round(total, 2)
+        try:
+            _existing_schedule = _v0262_parse_schedule_json(
+                getattr(existing, "payment_schedule_json", None))
+        except ValueError:
+            _existing_schedule = None
         existing_payload = {
             "delivery_days": existing.delivery_days,
             "payment_terms_days": existing.payment_terms_days,
+            "payment_type": getattr(existing, "payment_type", None) or "single_term",
+            "payment_schedule": _existing_schedule,
             "shipping_included": existing.shipping_included,
             "notes": existing.notes or "",
             "created_at": _iso_z(existing.created_at),
@@ -2817,12 +2900,19 @@ def submit_quote(token: str, data: QuoteInput, db: Session = Depends(get_db)):
         validated.append(it)
     rfq_items = {i.id: i for i in db.query(RfqItem).filter(RfqItem.rfq_id == link.rfq_id).all()}
     total = round(sum(it.unit_price * rfq_items[it.rfq_item_id].quantity for it in validated), 2)
+    try:
+        prep = _v0262_prepare_payment(total, data.payment_type,
+                                      data.payment_terms_days, data.payment_schedule)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
     existing = db.query(Quote).filter(Quote.rfq_id == link.rfq_id,
                                        Quote.supplier_id == link.supplier_id).first()
     if existing:
         had_rejection = db.query(QuoteRejection).filter(QuoteRejection.quote_id == existing.id).first() is not None
         existing.delivery_days = data.delivery_days
-        existing.payment_terms_days = data.payment_terms_days
+        existing.payment_type = prep["payment_type"]
+        existing.payment_terms_days = prep["payment_terms_days"]
+        existing.payment_schedule_json = _v0262_schedule_to_json(prep["payment_schedule"])
         existing.shipping_included = data.shipping_included
         existing.notes = data.notes
         existing.valid_until = valid_until
@@ -2851,7 +2941,9 @@ def submit_quote(token: str, data: QuoteInput, db: Session = Depends(get_db)):
         return {"ok": True, "quote_id": existing.id, "updated": True}
     first_quote = db.query(Quote).filter(Quote.rfq_id == link.rfq_id).count() == 0
     q = Quote(rfq_id=link.rfq_id, supplier_id=link.supplier_id,
-              delivery_days=data.delivery_days, payment_terms_days=data.payment_terms_days,
+              delivery_days=data.delivery_days, payment_terms_days=prep["payment_terms_days"],
+              payment_type=prep["payment_type"],
+              payment_schedule_json=_v0262_schedule_to_json(prep["payment_schedule"]),
               shipping_included=data.shipping_included, notes=data.notes,
               valid_until=valid_until, entered_by_sme=False, entry_channel="magic_link")
     db.add(q); db.flush()
@@ -2861,7 +2953,7 @@ def submit_quote(token: str, data: QuoteInput, db: Session = Depends(get_db)):
     title = "Yeni teklif alındı"
     body = (f"{link.supplier.name}, '{rfq.title}' talebine teklif verdi. "
             f"Toplam: {total:.2f} TL, teslim: {data.delivery_days} gün, "
-            f"vade: {data.payment_terms_days} gün.")
+            f"ödeme: {_v0262_payment_label(prep['payment_type'], prep['payment_terms_days'], prep['payment_schedule'])}.")
     if valid_until:
         body += f" Teklif geçerliliği: {valid_until.strftime('%d.%m.%Y')}."
     target_link = f"/kobi#rfq-{rfq.id}-offers"
@@ -2894,10 +2986,14 @@ def create_manual_quote(rfq_id: int, data: ManualQuoteIn,
     if len(entry_note) > 300:
         raise HTTPException(status_code=422, detail="Açıklama en fazla 300 karakter olabilir")
     terms = data.payment_term_days if data.payment_term_days is not None else data.payment_terms_days
-    if terms is None:
-        raise HTTPException(status_code=422, detail="Ödeme vadesi (gün) zorunludur")
-    if isinstance(terms, bool) or not isinstance(terms, int) or terms < 0 or terms > 365:
-        raise HTTPException(status_code=422, detail="Ödeme vadesi 0-365 gün arasında olmalıdır")
+    payment_type = str(data.payment_type or "single_term").strip().lower()
+    if payment_type not in PAYMENT_TYPES:
+        raise HTTPException(status_code=422, detail="Geçersiz ödeme tipi")
+    if payment_type == "single_term":
+        if terms is None:
+            raise HTTPException(status_code=422, detail="Ödeme vadesi (gün) zorunludur")
+        if isinstance(terms, bool) or not isinstance(terms, int) or terms < 0 or terms > 365:
+            raise HTTPException(status_code=422, detail="Ödeme vadesi 0-365 gün arasında olmalıdır")
     if isinstance(data.delivery_days, bool) or data.delivery_days < 0 or data.delivery_days > 365:
         raise HTTPException(status_code=422, detail="Teslim süresi 0-365 gün arasında olmalıdır")
     try:
@@ -2965,11 +3061,17 @@ def create_manual_quote(rfq_id: int, data: ManualQuoteIn,
         validated.append((it.rfq_item_id, price))
     if total > MAX_AMOUNT:
         raise HTTPException(status_code=422, detail="Teklif toplamı geçerli aralık dışında")
+    try:
+        prep = _v0262_prepare_payment(total, payment_type, terms, data.payment_schedule)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
 
     had_quotes = db.query(Quote).filter(Quote.rfq_id == rfq.id).count()
     q = Quote(rfq_id=rfq.id, supplier_id=supplier.id,
               delivery_days=int(data.delivery_days),
-              payment_terms_days=int(terms),
+              payment_terms_days=prep["payment_terms_days"],
+              payment_type=prep["payment_type"],
+              payment_schedule_json=_v0262_schedule_to_json(prep["payment_schedule"]),
               shipping_included=bool(data.shipping_included),
               notes=(entry_note or None), valid_until=valid_until,
               entered_by_sme=True, entry_channel=channel,
@@ -6246,7 +6348,12 @@ main { max-width: 760px; }
 <h3>Kalem Fiyatları (KDV Hariç, Birim Fiyat)</h3>
 <div id="item-rows"></div>
 <label>Teslim Süresi (gün) <input type="number" id="delivery_days" value="3" required/></label>
-<label>Ödeme Vadesi (gün) <input type="number" id="payment_terms_days" value="0" required/></label>
+<label>Ödeme Şekli <select id="payment_type"><option value="cash">Peşin (0 gün)</option><option value="single_term" selected>Tek vade</option><option value="installment">Parçalı (çek/senet/taksit)</option></select></label>
+<label id="payment_days_wrap">Ödeme Vadesi (gün) <input type="number" id="payment_terms_days" value="0" required/></label>
+<div id="payment_schedule_wrap" hidden>
+<label>Parçalı Ödeme Planı <textarea id="payment_schedule_text" placeholder="30&#10;60&#10;90&#10;&#10;veya: 30 | 35333.33&#10;60 | 35333.33&#10;90 | 35333.34"></textarea></label>
+<div id="payment_schedule_text-note" class="muted"></div>
+</div>
 <label class="checkbox"><input type="checkbox" id="shipping_included"/> Nakliye fiyata dahil</label>
 <label>Teklif Geçerlilik Tarihi (isteğe bağlı) <input type="date" id="valid_until"/></label>
 <label>Not <textarea id="notes"></textarea></label>
@@ -6330,6 +6437,17 @@ function tmStatusCard(info, existing){
   }
   return true;
 }
+function syncPaymentUI(){
+  if(window.TMPayment) window.TMPayment.syncPayment("payment_type","payment_days_wrap","payment_terms_days","payment_schedule_wrap");
+}
+function applyPaymentDraft(draft){
+  if(window.TMPayment) window.TMPayment.applyDraft("payment_type","payment_days_wrap","payment_terms_days","payment_schedule_wrap","payment_schedule_text",draft||{});
+}
+window.TM026ApplyPaymentDraft=applyPaymentDraft;
+const payTypeEl=document.getElementById("payment_type");
+if(payTypeEl) payTypeEl.addEventListener("change",syncPaymentUI);
+syncPaymentUI();
+if(window.TMPayment) window.TMPayment.bindScheduleHint("payment_schedule_text","payment_schedule_text-note");
 (async()=>{
   try{
     const info=await api(`/public/magic/${token}`);
@@ -6343,7 +6461,8 @@ function tmStatusCard(info, existing){
     if(trustBand){trustBand.hidden=false;trustBand.textContent="🔒 Kapalı Zarf Garantisi: Fiyatınızı yalnızca "+(info.buyer_name||"alıcı firma")+" görür; diğer tedarikçilerle paylaşılmaz."}
     if(existing){
       document.getElementById("delivery_days").value=existing.delivery_days;
-      document.getElementById("payment_terms_days").value=existing.payment_terms_days;
+      applyPaymentDraft({payment_type: existing.payment_type || "single_term",
+        payment_terms_days: existing.payment_terms_days, payment_schedule: existing.payment_schedule});
       document.getElementById("shipping_included").checked=existing.shipping_included;
       if(existing.valid_until){const vd=new Date(existing.valid_until);if(!isNaN(vd))document.getElementById("valid_until").value=vd.getFullYear()+"-"+String(vd.getMonth()+1).padStart(2,"0")+"-"+String(vd.getDate()).padStart(2,"0")}
       document.getElementById("notes").value=existing.notes||"";
@@ -6398,7 +6517,10 @@ function tmStatusCard(info, existing){
       const items=[...document.querySelectorAll("#item-rows .item-row")].map(r=>({rfq_item_id:parseInt(r.dataset.itemId),unit_price:parseFloat(r.querySelector(".price-input").value)}));
       const validDate=document.getElementById("valid_until").value;
       const validUntil=validDate?new Date(validDate+"T23:59:59").toISOString():null;
-      const body={delivery_days:parseInt(document.getElementById("delivery_days").value),payment_terms_days:parseInt(document.getElementById("payment_terms_days").value),shipping_included:document.getElementById("shipping_included").checked,notes:document.getElementById("notes").value||null,valid_until:validUntil,items};
+      let pay;
+      try{ pay=window.TMPayment?window.TMPayment.readPayment("payment_type","payment_terms_days","payment_schedule_text"):{payment_type:"single_term",payment_terms_days:parseInt(document.getElementById("payment_terms_days").value,10),payment_schedule:null}; }
+      catch(err){ alert(err.message); return; }
+      const body=Object.assign({delivery_days:parseInt(document.getElementById("delivery_days").value),shipping_included:document.getElementById("shipping_included").checked,notes:document.getElementById("notes").value||null,valid_until:validUntil,items},pay);
       try{
         const res=await api(`/public/magic/${token}/quote`,{method:"POST",body:JSON.stringify(body)});
         document.getElementById("form-view").hidden=true;
@@ -8871,6 +8993,8 @@ main{max-width:980px;margin:0 auto;padding:26px 16px 60px}
 .field{margin-bottom:11px}
 label{display:block;font-size:12px;font-weight:700;color:#334155;margin-bottom:4px}
 input[type=number],input[type=text]{width:100%;padding:10px 11px;border:1px solid #cbd5e1;border-radius:10px;font-size:15px;background:#fff;color:var(--ink)}
+.field select,.field textarea{width:100%;padding:10px 11px;border:1px solid #cbd5e1;border-radius:10px;font-size:14px;background:#fff;color:var(--ink);font-family:inherit}
+.field textarea{min-height:96px;resize:vertical;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px}
 input:focus{outline:2px solid #93c5fd;outline-offset:1px;border-color:var(--brand)}
 .row2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .check{display:flex;align-items:center;gap:8px;font-size:14px;font-weight:600;color:#334155;margin:8px 0}
@@ -8924,8 +9048,10 @@ button:disabled{opacity:.6;cursor:not-allowed;transform:none}
           <div class="field"><label for="a-label">Teklif adı</label><input id="a-label" type="text" maxlength="60" value="Teklif A" autocomplete="off"/></div>
           <div class="row2">
             <div class="field"><label for="a-price">Fiyat (KDV hariç, TL)</label><input id="a-price" type="number" inputmode="decimal" min="0" step="0.01" placeholder="100000" value="100000" required/></div>
-            <div class="field"><label for="a-days">Vade (gün)</label><input id="a-days" type="number" inputmode="numeric" min="0" max="365" step="1" value="0" required/></div>
+            <div class="field" id="a-days-wrap"><label for="a-days">Vade (gün)</label><input id="a-days" type="number" inputmode="numeric" min="0" max="365" step="1" value="0" required/></div>
           </div>
+          <div class="field"><label for="a-paytype">Ödeme şekli</label><select id="a-paytype"><option value="cash" selected>Peşin (0 gün)</option><option value="single_term">Tek vade</option><option value="installment">Parçalı (çek/senet/taksit)</option></select></div>
+          <div class="field" id="a-schedule-wrap" hidden><label for="a-schedule">Parçalı plan (gün | tutar veya gün | %)</label><textarea id="a-schedule" rows="4" placeholder="30&#10;60&#10;90"></textarea><div class="note" id="a-schedule-note"></div></div>
           <label class="check"><input id="a-ship-inc" type="checkbox" checked/> Nakliye fiyata dahil</label>
           <div class="field" id="a-ship-wrap" hidden><label for="a-ship-amount">Nakliye tutarı (TL)</label><input id="a-ship-amount" type="number" inputmode="decimal" min="0" step="0.01" value="0"/></div>
         </div>
@@ -8934,8 +9060,10 @@ button:disabled{opacity:.6;cursor:not-allowed;transform:none}
           <div class="field"><label for="b-label">Teklif adı</label><input id="b-label" type="text" maxlength="60" value="Teklif B" autocomplete="off"/></div>
           <div class="row2">
             <div class="field"><label for="b-price">Fiyat (KDV hariç, TL)</label><input id="b-price" type="number" inputmode="decimal" min="0" step="0.01" placeholder="106000" value="106000" required/></div>
-            <div class="field"><label for="b-days">Vade (gün)</label><input id="b-days" type="number" inputmode="numeric" min="0" max="365" step="1" value="60" required/></div>
+            <div class="field" id="b-days-wrap"><label for="b-days">Vade (gün)</label><input id="b-days" type="number" inputmode="numeric" min="0" max="365" step="1" value="60" required/></div>
           </div>
+          <div class="field"><label for="b-paytype">Ödeme şekli</label><select id="b-paytype"><option value="cash">Peşin (0 gün)</option><option value="single_term" selected>Tek vade</option><option value="installment">Parçalı (çek/senet/taksit)</option></select></div>
+          <div class="field" id="b-schedule-wrap" hidden><label for="b-schedule">Parçalı plan (gün | tutar veya gün | %)</label><textarea id="b-schedule" rows="4" placeholder="30&#10;60&#10;90"></textarea><div class="note" id="b-schedule-note"></div></div>
           <label class="check"><input id="b-ship-inc" type="checkbox" checked/> Nakliye fiyata dahil</label>
           <div class="field" id="b-ship-wrap" hidden><label for="b-ship-amount">Nakliye tutarı (TL)</label><input id="b-ship-amount" type="number" inputmode="decimal" min="0" step="0.01" value="0"/></div>
         </div>
@@ -9001,6 +9129,14 @@ button:disabled{opacity:.6;cursor:not-allowed;transform:none}
     var inc = document.getElementById(which + "-ship-inc");
     if (inc) inc.addEventListener("change", function () { syncShip(which); });
     syncShip(which);
+    if (window.TMPayment) {
+      var paySel = document.getElementById(which + "-paytype");
+      if (paySel) paySel.addEventListener("change", function () {
+        window.TMPayment.syncPayment(which + "-paytype", which + "-days-wrap", which + "-days", which + "-schedule-wrap");
+      });
+      window.TMPayment.syncPayment(which + "-paytype", which + "-days-wrap", which + "-days", which + "-schedule-wrap");
+      window.TMPayment.bindScheduleHint(which + "-schedule", which + "-schedule-note");
+    }
   });
   function updateRate() {
     rateValue.textContent = "%" + fmtRate(rateInput.value);
@@ -9011,17 +9147,18 @@ button:disabled{opacity:.6;cursor:not-allowed;transform:none}
   updateRate();
   function readOffer(which) {
     var price = document.getElementById(which + "-price").value;
-    var days = document.getElementById(which + "-days").value;
     var included = document.getElementById(which + "-ship-inc").checked;
     var shipping = included ? "0" : document.getElementById(which + "-ship-amount").value;
-    if (price === "" || days === "") throw new Error("Lütfen iki teklifin fiyatını ve vadesini girin.");
-    return {
+    if (price === "") throw new Error("Lütfen iki teklifin fiyatını girin.");
+    var pay = window.TMPayment
+      ? window.TMPayment.readPayment(which + "-paytype", which + "-days", which + "-schedule")
+      : {payment_type: "single_term", payment_terms_days: parseInt(document.getElementById(which + "-days").value, 10), payment_schedule: null};
+    return Object.assign({
       label: document.getElementById(which + "-label").value || (which === "a" ? "Teklif A" : "Teklif B"),
       price_try: String(price),
-      payment_terms_days: parseInt(days, 10),
       shipping_included: included,
       shipping_amount_try: String(shipping === "" ? "0" : shipping)
-    };
+    }, pay);
   }
   function errorMessage(err) {
     return err && err.message ? err.message : "İstek başarısız";
@@ -9045,7 +9182,10 @@ button:disabled{opacity:.6;cursor:not-allowed;transform:none}
         head.appendChild(badge);
       }
       card.appendChild(head);
-      [["Kağıt üstündeki fiyat", fmtMoney(offer.nominal_try) + " TL"],
+      [["Ödeme", offer.payment_type === "installment"
+          ? "Parçalı: " + (offer.payment_schedule || []).map(function(x){return x.days;}).join("/") + " gün"
+          : (offer.payment_type === "cash" ? "Peşin" : (offer.payment_terms_days + " gün vade"))],
+       ["Kağıt üstündeki fiyat", fmtMoney(offer.nominal_try) + " TL"],
        ["Bugünkü nakit maliyeti", fmtMoney(offer.effective_cost_try) + " TL"],
        ["Vade avantajı", fmtMoney(offer.cash_advantage_try) + " TL"]].forEach(function (row) {
         var line = document.createElement("div");
@@ -9138,7 +9278,7 @@ button:disabled{opacity:.6;cursor:not-allowed;transform:none}
       else form.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
     }, 250);
   }
-  form.querySelectorAll("input").forEach(function (inp) {
+  form.querySelectorAll("input,select,textarea").forEach(function (inp) {
     inp.addEventListener("input", scheduleAuto);
     inp.addEventListener("change", scheduleAuto);
   });
@@ -9158,8 +9298,18 @@ button:disabled{opacity:.6;cursor:not-allowed;transform:none}
     document.getElementById("b-price").value = "";
     document.getElementById("a-days").value = "0";
     document.getElementById("b-days").value = "60";
+    document.getElementById("a-paytype").value = "cash";
+    document.getElementById("b-paytype").value = "single_term";
+    document.getElementById("a-schedule").value = "";
+    document.getElementById("b-schedule").value = "";
     document.getElementById("rate").value = "4";
     syncShip("a"); syncShip("b"); updateRate();
+    if (window.TMPayment) {
+      window.TMPayment.syncPayment("a-paytype", "a-days-wrap", "a-days", "a-schedule-wrap");
+      window.TMPayment.syncPayment("b-paytype", "b-days-wrap", "b-days", "b-schedule-wrap");
+      window.TMPayment.bindScheduleHint("a-schedule", "a-schedule-note");
+      window.TMPayment.bindScheduleHint("b-schedule", "b-schedule-note");
+    }
     results.hidden = true; errorBox.hidden = true; last = null;
   });
   setTimeout(function () {
@@ -9196,6 +9346,8 @@ class EffectiveCostOfferIn(BaseModel):
     label: Any = None
     price_try: Any = None
     payment_terms_days: Any = None
+    payment_type: Any = None
+    payment_schedule: Any = None
     shipping_included: Any = None
     shipping_amount_try: Any = "0"
 
@@ -9244,11 +9396,6 @@ def _v023_parse_public_offer(data: EffectiveCostOfferIn, fallback_label: str) ->
         price = to_decimal(data.price_try)
         if price < 0 or price > MAX_AMOUNT:
             raise ValueError("Fiyat geçerli aralık dışında")
-        days = data.payment_terms_days
-        if isinstance(days, bool) or not isinstance(days, int):
-            raise ValueError("Vade tam sayı olmalıdır")
-        if days < 0 or days > 365:
-            raise ValueError("Vade 0-365 gün arasında olmalıdır")
         if not isinstance(data.shipping_included, bool):
             raise ValueError("Nakliye dahil alanı true/false olmalıdır")
         shipping_amount = Decimal("0")
@@ -9259,9 +9406,31 @@ def _v023_parse_public_offer(data: EffectiveCostOfferIn, fallback_label: str) ->
         nominal = price + (Decimal("0") if data.shipping_included else shipping_amount)
         if nominal > MAX_AMOUNT:
             raise ValueError("Toplam tutar geçerli aralık dışında")
+        ptype = str(data.payment_type or "single_term").strip().lower()
+        if ptype not in PAYMENT_TYPES:
+            raise ValueError("Geçersiz ödeme tipi")
+        days = data.payment_terms_days
+        schedule = None
+        equal_split = False
+        if ptype == "cash":
+            days = 0
+        elif ptype == "single_term":
+            if isinstance(days, bool) or not isinstance(days, int):
+                raise ValueError("Vade tam sayı olmalıdır")
+            if days < 0 or days > 365:
+                raise ValueError("Vade 0-365 gün arasında olmalıdır")
+        else:
+            normalized = normalize_payment_schedule(nominal, data.payment_schedule)
+            schedule = normalized["schedule"]
+            if len(schedule) < 2:
+                raise ValueError("Parçalı ödemede en az iki taksit olmalıdır")
+            equal_split = bool(normalized["equal_split"])
+            days = max(row["days"] for row in schedule)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     return {"label": label, "nominal": nominal, "payment_terms_days": days,
+            "payment_type": ptype, "payment_schedule": schedule,
+            "payment_schedule_equal_split": equal_split,
             "shipping_included": data.shipping_included, "shipping_amount": shipping_amount}
 
 
@@ -9271,8 +9440,14 @@ def public_effective_cost_calc(data: EffectiveCostCalcIn):
     offer_a = _v023_parse_public_offer(data.offer_a, "Teklif A")
     offer_b = _v023_parse_public_offer(data.offer_b, "Teklif B")
     try:
-        calc_a = calculate_effective_cost(offer_a["nominal"], offer_a["payment_terms_days"], rate)
-        calc_b = calculate_effective_cost(offer_b["nominal"], offer_b["payment_terms_days"], rate)
+        calc_a = calculate_effective_cost_for_payment(
+            offer_a["nominal"], offer_a["payment_terms_days"], rate,
+            payment_type=offer_a["payment_type"],
+            payment_schedule=offer_a["payment_schedule"])
+        calc_b = calculate_effective_cost_for_payment(
+            offer_b["nominal"], offer_b["payment_terms_days"], rate,
+            payment_type=offer_b["payment_type"],
+            payment_schedule=offer_b["payment_schedule"])
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     eff_a = to_decimal(calc_a["effective_cost_try"])
@@ -9313,8 +9488,18 @@ def public_effective_cost_calc(data: EffectiveCostCalcIn):
     return {
         "monthly_cost_pct": _v023_rate_str(rate),
         "basis": "TRY_EXCL_VAT",
-        "offer_a": {"label": offer_a["label"], **calc_a},
-        "offer_b": {"label": offer_b["label"], **calc_b},
+        "offer_a": {"label": offer_a["label"],
+                    "payment_type": offer_a["payment_type"],
+                    "payment_terms_days": offer_a["payment_terms_days"],
+                    "payment_schedule": offer_a["payment_schedule"],
+                    "payment_schedule_equal_split": offer_a["payment_schedule_equal_split"],
+                    **calc_a},
+        "offer_b": {"label": offer_b["label"],
+                    "payment_type": offer_b["payment_type"],
+                    "payment_terms_days": offer_b["payment_terms_days"],
+                    "payment_schedule": offer_b["payment_schedule"],
+                    "payment_schedule_equal_split": offer_b["payment_schedule_equal_split"],
+                    **calc_b},
         "winner": winner,
         "nominal_diff_try": f"{nominal_diff:.2f}",
         "effective_diff_try": f"{effective_diff:.2f}",
@@ -9452,6 +9637,8 @@ class AiQuoteItemOut(BaseModel):
 class AiQuoteDraftOut(BaseModel):
     items: List[AiQuoteItemOut]
     payment_terms_days: Optional[int] = None
+    payment_type: Optional[str] = None
+    payment_schedule: Optional[List[dict]] = None
     delivery_days: Optional[int] = None
     shipping_included: Optional[bool] = None
     notes_suggestion: Optional[str] = None
@@ -9751,6 +9938,76 @@ def _ai_normalize_quote(data: dict, rfq_items: list) -> dict:
         warnings.append("Ödeme vadesi 0-365 gün aralığında değil; boş bırakıldı.")
     if not deliv_ok:
         warnings.append("Teslim süresi 0-365 gün aralığında değil; boş bırakıldı.")
+    raw_ptype = data.get("payment_type")
+    pay_type = (str(raw_ptype).strip().lower()
+                if raw_ptype is not None else None)
+    if pay_type not in PAYMENT_TYPES:
+        if raw_ptype is not None and str(raw_ptype).strip():
+            warnings.append("Ödeme tipi anlaşılamadı; boş bırakıldı.")
+        pay_type = None
+    pay_schedule = None
+    raw_schedule = data.get("payment_schedule")
+    if isinstance(raw_schedule, list):
+        clean_rows = []
+        for raw_row in raw_schedule[:60]:
+            if not isinstance(raw_row, dict):
+                warnings.append("Bir taksit satırı okunamadı ve atlandı.")
+                continue
+            days_value = _ai_int_or_none(raw_row.get("days"))
+            if days_value is None or days_value < 0 or days_value > 365:
+                warnings.append("Bir taksit günü anlaşılamadı ve atlandı.")
+                continue
+            amount_value = None
+            pct_value = None
+            raw_amount = raw_row.get("amount_try")
+            if raw_amount is not None and str(raw_amount).strip() != "":
+                try:
+                    ad = to_decimal(raw_amount)
+                    if ad <= 0 or ad > MAX_AMOUNT:
+                        raise ValueError("Taksit tutarı aralık dışı")
+                    amount_value = f"{ad.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):.2f}"
+                except ValueError:
+                    warnings.append("Bir taksit tutarı okunamadı; lütfen kontrol edin.")
+            raw_pct = raw_row.get("percent")
+            if raw_pct is not None and str(raw_pct).strip() != "":
+                try:
+                    pd = to_decimal(str(raw_pct).replace("%", "").strip())
+                    if pd <= 0 or pd > 100:
+                        raise ValueError("Taksit yüzdesi aralık dışı")
+                    pct_value = f"{pd.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):.2f}"
+                except ValueError:
+                    warnings.append("Bir taksit yüzdesi okunamadı; lütfen kontrol edin.")
+            if amount_value and pct_value:
+                warnings.append("Bir taksit satırında hem tutar hem yüzde vardı; yalnızca gün korundu.")
+                amount_value = None
+                pct_value = None
+            clean_rows.append({"days": days_value, "amount_try": amount_value,
+                               "percent": pct_value})
+        if clean_rows:
+            pay_schedule = clean_rows
+    elif raw_schedule is not None:
+        warnings.append("Parçalı ödeme planı okunamadı; lütfen kontrol edin.")
+    if pay_type == "installment":
+        if not pay_schedule or len(pay_schedule) < 2:
+            warnings.append("Parçalı ödeme günleri tam okunamadı; lütfen kontrol edin.")
+            pay_type = "single_term" if pay is not None else None
+            pay_schedule = None
+        else:
+            pay = max(row["days"] for row in pay_schedule)
+    elif pay_type == "cash":
+        pay = 0
+        pay_schedule = None
+    elif pay_type == "single_term":
+        pay_schedule = None
+    else:
+        if pay_schedule and len(pay_schedule) >= 2:
+            pay_type = "installment"
+            pay = max(row["days"] for row in pay_schedule)
+        elif pay is not None:
+            pay_type = "cash" if pay == 0 else "single_term"
+            pay_schedule = None
+        else:
+            pay_schedule = None
     ship_raw = data.get("shipping_included")
     ship = ship_raw if isinstance(ship_raw, bool) else None
     if ship_raw is not None and not isinstance(ship_raw, bool):
@@ -9765,7 +10022,9 @@ def _ai_normalize_quote(data: dict, rfq_items: list) -> dict:
         warnings.append("Lütfen tüm fiyatları göndermeden önce kontrol edin.")
     if not out_items and allowed and not any("eşleştirilemedi" in w.lower() for w in warnings):
         warnings.append("Hiçbir fiyat kalemle eşleştirilemedi; lütfen elle girin.")
-    return {"items": out_items, "payment_terms_days": pay, "delivery_days": deliv,
+    return {"items": out_items, "payment_terms_days": pay,
+            "payment_type": pay_type, "payment_schedule": pay_schedule,
+            "delivery_days": deliv,
             "shipping_included": ship, "notes_suggestion": _ai_clean_str(data.get("notes_suggestion"), 2000),
             "unmatched_lines": unmatched, "warnings": warnings}
 
@@ -9987,9 +10246,26 @@ def _v023_eval_quote(db: Session, quote: Quote, rfq_item_ids: set,
     if not values_valid:
         reasons.append("invalid_value")
 
+    ptype = str(getattr(quote, "payment_type", None) or "single_term").strip().lower()
     terms = quote.payment_terms_days
-    terms_valid = (isinstance(terms, int) and not isinstance(terms, bool)
-                   and 0 <= terms <= 365)
+    payment_schedule = None
+    if ptype == "cash":
+        terms = 0
+        terms_valid = True
+    elif ptype == "installment":
+        terms_valid = True
+        try:
+            payment_schedule = _v0262_parse_schedule_json(
+                getattr(quote, "payment_schedule_json", None))
+        except ValueError:
+            payment_schedule = None
+        if not payment_schedule:
+            terms_valid = False
+    elif ptype == "single_term":
+        terms_valid = (isinstance(terms, int) and not isinstance(terms, bool)
+                       and 0 <= terms <= 365)
+    else:
+        terms_valid = False
     if not terms_valid:
         reasons.append("invalid_terms")
     shipping_excluded = not bool(quote.shipping_included)
@@ -9997,16 +10273,25 @@ def _v023_eval_quote(db: Session, quote: Quote, rfq_item_ids: set,
         reasons.append("shipping_excluded")
 
     nominal_try = effective_cost_try = cash_advantage_try = None
+    payment_schedule_out = None
+    payment_equal_split = False
     if values_valid and is_complete and not duplicate_item and terms_valid:
         try:
-            calc = calculate_effective_cost(total, terms, rate)
+            calc = calculate_effective_cost_for_payment(
+                total, terms, rate, payment_type=ptype,
+                payment_schedule=payment_schedule)
             nominal_try = calc["nominal_try"]
             effective_cost_try = calc["effective_cost_try"]
             cash_advantage_try = calc["cash_advantage_try"]
+            if ptype == "installment":
+                payment_schedule_out = calc.get("payment_schedule")
+                payment_equal_split = bool(calc.get("payment_schedule_equal_split")) or \
+                    payment_schedule_is_equal_split(total, payment_schedule_out)
+                terms = calc.get("payment_terms_days", terms)
         except ValueError:
-            values_valid = False
-            if "invalid_value" not in reasons:
-                reasons.append("invalid_value")
+            terms_valid = False
+            if "invalid_terms" not in reasons:
+                reasons.append("invalid_terms")
 
     eligible = (not rejected and not expired and is_complete and not duplicate_item
                 and values_valid and terms_valid and not shipping_excluded)
@@ -10020,6 +10305,10 @@ def _v023_eval_quote(db: Session, quote: Quote, rfq_item_ids: set,
         "entry_note": getattr(quote, "entry_note", "") or "",
         "entry_label": _manual_entry_label(quote),
         "payment_terms_days": terms,
+        "payment_type": ptype,
+        "payment_schedule": payment_schedule_out,
+        "payment_schedule_equal_split": payment_equal_split,
+        "payment_label": _v0262_payment_label(ptype, terms, payment_schedule_out),
         "delivery_days": quote.delivery_days,
         "shipping_included": bool(quote.shipping_included),
         "nominal_try": nominal_try,
@@ -10060,6 +10349,10 @@ def _v023_quote_short(e: dict) -> dict:
         "entry_note": e.get("entry_note", ""),
         "entry_label": e.get("entry_label", ""),
         "payment_terms_days": e["payment_terms_days"],
+        "payment_type": e.get("payment_type", "single_term"),
+        "payment_schedule": e.get("payment_schedule"),
+        "payment_schedule_equal_split": bool(e.get("payment_schedule_equal_split")),
+        "payment_label": e.get("payment_label", ""),
         "delivery_days": e["delivery_days"],
         "shipping_included": e["shipping_included"],
         "nominal_try": e["nominal_try"],
@@ -10192,6 +10485,9 @@ def cash_comparison(rfq_id: int, monthly_cost_pct: str = "4.00",
             "entry_channel": e.get("entry_channel", "magic_link"),
             "entry_label": e.get("entry_label", ""),
             "payment_terms_days": e["payment_terms_days"],
+            "payment_type": e.get("payment_type", "single_term"),
+            "payment_schedule": e.get("payment_schedule"),
+            "payment_label": e.get("payment_label", ""),
             "delivery_days": e["delivery_days"],
             "shipping_included": e["shipping_included"],
             "is_complete": e["is_complete"],
@@ -10382,13 +10678,13 @@ def patron_summary(rfq_id: int, monthly_cost_pct: str = "4.00",
             f"{len(eligible)} uygun teklif incelendi.",
             (f"En düşük nakit maliyeti: {best['supplier_name']}"
              + (f" ({best['entry_label']})" if best.get("entered_by_sme") and best.get("entry_label") else "")
-             + f" — {_v023_fmt_money(best['effective_cost_try'])} TL ({_v023_terms_text(best['payment_terms_days'])})."),
+             + f" — {_v023_fmt_money(best['effective_cost_try'])} TL ({best.get('payment_label') or _v023_terms_text(best['payment_terms_days'])})."),
         ]
         if mode == "post_award" and comparable:
             lines.append(
                 f"Seçilen: {awarded['supplier_name']}"
                 + (f" ({awarded['entry_label']})" if awarded.get("entered_by_sme") and awarded.get("entry_label") else "")
-                + f" — {_v023_fmt_money(awarded['nominal_try'])} TL ({_v023_terms_text(awarded['payment_terms_days'])}).")
+                + f" — {_v023_fmt_money(awarded['nominal_try'])} TL ({awarded.get('payment_label') or _v023_terms_text(awarded['payment_terms_days'])}).")
             lines.append(f"Nominal avantaj (en yüksek nominal teklife göre): {_v023_fmt_money(nominal_savings)} TL.")
             lines.append(f"Nakit avantaj (en yüksek efektif maliyetli teklife göre): {_v023_fmt_money(cash_savings)} TL.")
         elif mode == "post_award":
