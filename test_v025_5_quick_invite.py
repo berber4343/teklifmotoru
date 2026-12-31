@@ -54,7 +54,7 @@ def post(path, body=None, tok=None):
 
 
 h = c.get("/health").json()
-check("health version 0.26.3", h["version"] == main.APP_VERSION == "0.26.3" and h["ok"], h)
+check("health version 0.26.4", h["version"] == main.APP_VERSION == "0.26.4" and h["ok"], h)
 
 # UI işaretleri
 kobi = c.get("/kobi").text
