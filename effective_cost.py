@@ -228,7 +228,8 @@ def calculate_effective_cost_for_payment(
         "cash_advantage_try": f"{advantage_q:.2f}",
         "payment_type": "installment",
         "payment_schedule": rows,
-        "payment_schedule_equal_split": bool(normalized["equal_split"]),
+        "payment_schedule_equal_split": bool(
+            normalized["equal_split"] or payment_schedule_is_equal_split(nominal, rows)),
         "payment_terms_days": max_days,
     }
 
