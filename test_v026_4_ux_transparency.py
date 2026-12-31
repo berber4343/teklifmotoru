@@ -92,7 +92,7 @@ def submit_quote(token, item_id, price):
 
 # ---------- Sürüm, expand-only şema, ortak saat yardımcısı ----------
 h = c.get("/health").json()
-check("health version 0.26.5", h["version"] == main.APP_VERSION == "0.26.5" and h["ok"], h)
+check("health version 0.26.6", h["version"] == main.APP_VERSION == "0.26.6" and h["ok"], h)
 for col in ("delivery_city", "delivery_district", "desired_delivery_date"):
     check("Rfq model column " + col, col in {x.name for x in main.Rfq.__table__.columns})
     check("DB rfq column " + col, col in {x["name"] for x in sa_inspect(main.engine).get_columns("rfq")})

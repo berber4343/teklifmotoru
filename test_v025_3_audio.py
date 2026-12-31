@@ -77,7 +77,7 @@ MAGIC_CASES = [
 ]
 
 h = c.get("/health").json()
-check("health version + ai_enabled", h["version"] == main.APP_VERSION == "0.26.5" and h.get("ai_enabled") is True, h)
+check("health version + ai_enabled", h["version"] == main.APP_VERSION == "0.26.6" and h.get("ai_enabled") is True, h)
 check("ai status true", c.get("/api/ai/status").json() == {"ai_enabled": True})
 check("AI model varsayılanı", main.AI_MODEL == "gemini-3.1-flash-lite", main.AI_MODEL)
 check("AI ses limiti 5MB", main.AI_MAX_AUDIO_BYTES == 5 * 1024 * 1024, main.AI_MAX_AUDIO_BYTES)

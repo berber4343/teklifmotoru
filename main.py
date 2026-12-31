@@ -109,10 +109,10 @@ def _base_url() -> str:
 
 
 RESEND_API_KEY = os.getenv("RESEND_API_KEY", "").strip()
-EMAIL_FROM = os.getenv("EMAIL_FROM", "TeklifMotoru <onboarding@resend.dev>")
+EMAIL_FROM = os.getenv("EMAIL_FROM", "TeklifOfisi <destek@teklifofisi.com>")
 SUPPORT_CONTACT = (os.getenv("SUPPORT_CONTACT") or "").strip()
 SUPPORT_DEFAULT_MESSAGE = ("Otomatik e-posta şu an kapalı. Şifre sıfırlama için "
-                           "TeklifMotoru yöneticinizle iletişime geçin.")
+                           "TeklifOfisi yöneticinizle iletişime geçin.")
 
 
 def _support_contact_value() -> str:
@@ -127,22 +127,23 @@ def support_contact_message() -> str:
     return SUPPORT_DEFAULT_MESSAGE
 
 
-OG_IMAGE_FILENAME = "og-teklifmotoru.png"
-OG_IMAGE_PATH = "/og-teklifmotoru.png"
-OG_DESCRIPTION = "Üye olmadan 1 dakikada fiyat verin. Kapalı zarf garantisi."
-OG_DEFAULT_TITLE = "TeklifMotoru — Tedarikçi Teklif Formu"
+OG_IMAGE_FILENAME = "og-teklifofisi.png"
+OG_IMAGE_PATH = "/og-teklifofisi.png"
+OG_DESCRIPTION = "TeklifOfisi ile üye olmadan 1 dakikada fiyat verin. Kapalı zarf garantisi."
+OG_DEFAULT_TITLE = "TeklifOfisi — Tedarikçi Teklif Formu"
 
 
 def _supplier_og_tags(buyer_name: str) -> str:
     """Magic link <head> için gizlilik-güvenli Open Graph etiketleri üretir."""
     company = " ".join((buyer_name or "").split())[:200]
-    title = (f"{company} sizden fiyat istiyor — TeklifMotoru"
+    title = (f"{company} sizden fiyat istiyor — TeklifOfisi"
              if company else OG_DEFAULT_TITLE)
     base = _base_url()
     image_url = (base + OG_IMAGE_PATH) if base else OG_IMAGE_PATH
     return "\n".join([
         f'<meta property="og:title" content="{html_lib.escape(title, quote=True)}"/>',
         f'<meta property="og:description" content="{html_lib.escape(OG_DESCRIPTION, quote=True)}"/>',
+        f'<meta property="og:site_name" content="TeklifOfisi"/>',
         f'<meta property="og:image" content="{html_lib.escape(image_url, quote=True)}"/>',
     ])
 
@@ -848,11 +849,11 @@ def _send_password_reset(db: Session, role: str, email: str) -> bool:
     db.commit()
     link = absolute_url("/sifre-sifirla?token=" + raw)
     account = "tedarikçi" if role == "supplier" else "KOBİ"
-    text = (f"TeklifMotoru {account} hesabınız için şifre sıfırlama talebi aldık.\n\n"
+    text = (f"TeklifOfisi {account} hesabınız için şifre sıfırlama talebi aldık.\n\n"
             f"Yeni şifre belirlemek için: {link}\n\n"
             "Bu bağlantı 30 dakika geçerlidir ve bir kez kullanılabilir. "
             "Talebi siz yapmadıysanız bu e-postayı yok sayabilirsiniz.")
-    return send_email(email, "TeklifMotoru şifre sıfırlama", text)
+    return send_email(email, "TeklifOfisi şifre sıfırlama", text)
 
 def get_db():
     db = SessionLocal()
@@ -1447,7 +1448,7 @@ def send_email(to_email: Optional[str], subject: str, text: str) -> bool:
     """Resend API ile e-posta gönderir. Anahtar yoksa veya gönderim başarısızsa False döner."""
     if not to_email or not RESEND_API_KEY:
         return False
-    safe_subject = (subject or "TeklifMotoru").replace("\r", " ").replace("\n", " ")[:200]
+    safe_subject = (subject or "TeklifOfisi").replace("\r", " ").replace("\n", " ")[:200]
     payload = {"from": EMAIL_FROM, "to": [to_email], "subject": safe_subject, "text": text}
     req = urllib.request.Request(
         "https://api.resend.com/emails",
@@ -1487,7 +1488,7 @@ def get_magic_link_or_error(db: Session, token: str) -> MagicLink:
 def send_notification_email(to_email: Optional[str], title: str, body: str, link: str = "") -> bool:
     if not to_email or not RESEND_API_KEY:
         return False
-    text = body + "\n\n" + absolute_url(link) + "\n\nTeklifMotoru"
+    text = body + "\n\n" + absolute_url(link) + "\n\nTeklifOfisi"
     return send_email(to_email, title, text)
 
 # ---------- OTOMATİK TEKLİF HATIRLATMASI (v0.22.0) ----------
@@ -1636,7 +1637,7 @@ def send_push_to(audience: str, user_key: str, title: str, body: str, link: str 
                                                  PushSubscription.user_key == str(user_key)).all()
         if not subs:
             return 0
-        payload = json.dumps({"title": title or "TeklifMotoru", "body": body or "",
+        payload = json.dumps({"title": title or "TeklifOfisi", "body": body or "",
                               "url": absolute_url(link), "tag": "tm-" + audience},
                              ensure_ascii=False)
         for sub in subs:
@@ -1661,9 +1662,9 @@ def send_push_to(audience: str, user_key: str, title: str, body: str, link: str 
 
 
 # ---------- APP ----------
-APP_VERSION = "0.26.5"
+APP_VERSION = "0.26.6"
 CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", _ENV_APP_BASE_URL).split(",") if o.strip()]
-app = FastAPI(title="TeklifMotoru API", version=APP_VERSION,
+app = FastAPI(title="TeklifOfisi API", version=APP_VERSION,
               docs_url=None, redoc_url=None, openapi_url=None)
 app.on_event("startup")(_start_reminder_worker)
 app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS, allow_credentials=False,
@@ -3714,7 +3715,7 @@ def send_sme_message(rfq_id: int, supplier_id: int, data: MessageInput,
     if link.supplier.email:
         mail_title = f"Yeni mesaj: {rfq.title}"
         mail_body = (f"{sme.company_name}, '{rfq.title}' talebi hakkında size mesaj gönderdi. "
-                     "Mesajı görüntülemek ve yanıtlamak için TeklifMotoru panelini açın.")
+                     "Mesajı görüntülemek ve yanıtlamak için TeklifOfisi panelini açın.")
         send_notification_email(link.supplier.email, mail_title, mail_body,
                                 f"/teklif/{link.token}#messages")
     return {"ok": True, "message": message_dict(m)}
@@ -3988,12 +3989,12 @@ LANDING_HTML = r"""<!DOCTYPE html>
 <meta name="mobile-web-app-capable" content="yes"/>
 <meta name="apple-mobile-web-app-capable" content="yes"/>
 <meta name="apple-mobile-web-app-status-bar-style" content="default"/>
-<meta name="apple-mobile-web-app-title" content="TeklifMotoru"/>
-<meta name="description" content="TeklifMotoru: KOBİ'ler için tedarikçi teklif yönetimi ve karşılaştırma paneli."/>
+<meta name="apple-mobile-web-app-title" content="TeklifOfisi"/>
+<meta name="description" content="TeklifOfisi: KOBİ'ler için tedarikçi teklif yönetimi ve karşılaştırma paneli."/>
 <link rel="manifest" href="/manifest.json"/>
 <link rel="apple-touch-icon" href="/icon-192.png"/>
 <link rel="icon" type="image/png" href="/icon-192.png"/>
-<title>TeklifMotoru — KOBİ'ler için akıllı teklif yönetimi</title>
+<title>TeklifOfisi — KOBİ'ler için akıllı teklif yönetimi</title>
 <style>
 :root {
   --bg: #f4f7fb;
@@ -4295,7 +4296,7 @@ a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visib
 </head>
 <body class="landing">
 <header class="topbar">
-  <a class="brand" href="/"><img class="brand-mark" src="/icon-192.png" alt="" style="object-fit:cover;background:transparent;box-shadow:none;display:block;"/><span>TeklifMotoru</span></a>
+  <a class="brand" href="/"><img class="brand-mark" src="/icon-192.png" alt="" style="object-fit:cover;background:transparent;box-shadow:none;display:block;"/><span>TeklifOfisi</span></a>
   <nav class="tm-public-nav" aria-label="Üst menü">
     <a href="/hesapla">Vade Hesaplayıcı</a>
     <a href="/kobi">KOBİ Girişi</a>
@@ -4375,7 +4376,7 @@ a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visib
   </section>
 
   <section class="features">
-    <h2>Neden TeklifMotoru?</h2>
+    <h2>Neden TeklifOfisi?</h2>
     <div class="feature-grid">
       <div>
         <h3>⚡ Dakikalar içinde</h3>
@@ -4398,10 +4399,10 @@ a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visib
 
   <section class="install-note">
     <h3>📲 Telefonuna uygulama gibi ekle</h3>
-    <p>Chrome veya Safari'de sayfayı aç, menüden <strong>“Uygulamayı yükle”</strong> ya da <strong>“Ana ekrana ekle”</strong> seçeneğini kullan. TeklifMotoru tam ekran açılır, her an elinin altında olur.</p>
+    <p>Chrome veya Safari'de sayfayı aç, menüden <strong>“Uygulamayı yükle”</strong> ya da <strong>“Ana ekrana ekle”</strong> seçeneğini kullan. TeklifOfisi tam ekran açılır, her an elinin altında olur.</p>
   </section>
 
-  <footer class="tm-shared-footer"><span>&copy; 2026 TeklifMotoru</span><span><a href="/hesapla">Vade Hesaplayıcı</a> &middot; <a href="/kobi">KOBİ Girişi</a> &middot; <a href="/tedarikci">Tedarikçi Girişi</a></span><span><a href="/kvkk">KVKK</a> &middot; <a href="/gizlilik">Gizlilik</a> &middot; <a href="/kullanim-sartlari">Kullanım Şartları</a></span></footer>
+  <footer class="tm-shared-footer"><span>&copy; 2026 TeklifOfisi</span><span><a href="/hesapla">Vade Hesaplayıcı</a> &middot; <a href="/kobi">KOBİ Girişi</a> &middot; <a href="/tedarikci">Tedarikçi Girişi</a></span><span><a href="/kvkk">KVKK</a> &middot; <a href="/gizlilik">Gizlilik</a> &middot; <a href="/kullanim-sartlari">Kullanım Şartları</a></span></footer>
 </main>
 
 <script>
@@ -4425,12 +4426,12 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <meta name="mobile-web-app-capable" content="yes"/>
 <meta name="apple-mobile-web-app-capable" content="yes"/>
 <meta name="apple-mobile-web-app-status-bar-style" content="default"/>
-<meta name="apple-mobile-web-app-title" content="TeklifMotoru"/>
+<meta name="apple-mobile-web-app-title" content="TeklifOfisi"/>
 <meta name="description" content="KOBİ'ler için tedarikçi teklif yönetimi ve karşılaştırma paneli."/>
 <link rel="manifest" href="/manifest.json"/>
 <link rel="apple-touch-icon" href="/icon-192.png"/>
 <link rel="icon" type="image/png" href="/icon-192.png"/>
-<title>TeklifMotoru — KOBİ Paneli</title>
+<title>TeklifOfisi — KOBİ Paneli</title>
 <style>
 :root {
   --bg: #f4f7fb;
@@ -4647,7 +4648,7 @@ button.detail-back:hover { background: #f1f5f9; box-shadow: none; transform: non
 </head>
 <body>
 <header class="topbar">
-  <a class="brand" href="/"><img class="brand-mark" src="/icon-192.png" alt="" style="object-fit:cover;background:transparent;box-shadow:none;display:block;"/><span>TeklifMotoru</span></a>
+  <a class="brand" href="/"><img class="brand-mark" src="/icon-192.png" alt="" style="object-fit:cover;background:transparent;box-shadow:none;display:block;"/><span>TeklifOfisi</span></a>
   <div id="userbar" class="userbar"></div>
 </header>
 <main>
@@ -4795,7 +4796,7 @@ button.detail-back:hover { background: #f1f5f9; box-shadow: none; transform: non
 </div>
 </div>
 </section>
-<footer class="tm-shared-footer"><span>&copy; 2026 TeklifMotoru</span><span><a href="/hesapla">Vade Hesaplayıcı</a> &middot; <a href="/kobi">KOBİ Girişi</a> &middot; <a href="/tedarikci">Tedarikçi Girişi</a></span><span><a href="/kvkk">KVKK</a> &middot; <a href="/gizlilik">Gizlilik</a> &middot; <a href="/kullanim-sartlari">Kullanım Şartları</a></span></footer>
+<footer class="tm-shared-footer"><span>&copy; 2026 TeklifOfisi</span><span><a href="/hesapla">Vade Hesaplayıcı</a> &middot; <a href="/kobi">KOBİ Girişi</a> &middot; <a href="/tedarikci">Tedarikçi Girişi</a></span><span><a href="/kvkk">KVKK</a> &middot; <a href="/gizlilik">Gizlilik</a> &middot; <a href="/kullanim-sartlari">Kullanım Şartları</a></span></footer>
 </main>
 <script src="/ui.js"></script>
 <script src="/app.js" defer></script>
@@ -4822,7 +4823,7 @@ document.getElementById("company-row").style.display="none";
 document.getElementById("auth-form").onsubmit=async(e)=>{e.preventDefault();const email=document.getElementById("email").value;const password=document.getElementById("password").value;if(currentView==="register"){const errs=passwordErrors(password);if(errs.length){alert("Şifre kuralları: "+errs.join(", ")+".");return;}}const btn=e.target.querySelector('button[type=submit]');TMUI.busy(btn,true);try{let data;if(currentView==="register"){const company_name=document.getElementById("company_name").value;data=await api("/auth/register",{method:"POST",body:JSON.stringify({email,password,company_name})})}else{data=await api("/auth/login",{method:"POST",body:JSON.stringify({email,password})})}token=data.token;localStorage.setItem("token",token);localStorage.setItem("sme",JSON.stringify(data.sme));TMUI.busy(btn,false);showApp()}catch(err){alert(err.message);TMUI.busy(btn,false)}};
 document.getElementById("show-forgot").onclick=()=>{document.getElementById("auth-form").hidden=true;document.getElementById("show-forgot").hidden=true;document.querySelector("#auth-view .tabs").hidden=true;document.getElementById("forgot-form").hidden=false;document.getElementById("forgot-msg").textContent="";};
 document.getElementById("hide-forgot").onclick=()=>{document.getElementById("auth-form").hidden=false;document.getElementById("show-forgot").hidden=false;document.querySelector("#auth-view .tabs").hidden=false;document.getElementById("forgot-form").hidden=true;};
-document.getElementById("forgot-form").onsubmit=async(e)=>{e.preventDefault();const email=document.getElementById("forgot_email").value;const msg=document.getElementById("forgot-msg");try{const data=await api("/auth/forgot-password",{method:"POST",body:JSON.stringify({email})});msg.textContent=data.email_enabled?"Eğer bu e-posta kayıtlıysa 30 dakika geçerli sıfırlama bağlantısı gönderildi. Gelen kutunuzu ve spam klasörünü kontrol edin.":(data.support_message||"Otomatik e-posta şu an kapalı. Şifre sıfırlama için TeklifMotoru yöneticinizle iletişime geçin.");}catch(err){msg.textContent=err.message;}};
+document.getElementById("forgot-form").onsubmit=async(e)=>{e.preventDefault();const email=document.getElementById("forgot_email").value;const msg=document.getElementById("forgot-msg");try{const data=await api("/auth/forgot-password",{method:"POST",body:JSON.stringify({email})});msg.textContent=data.email_enabled?"Eğer bu e-posta kayıtlıysa 30 dakika geçerli sıfırlama bağlantısı gönderildi. Gelen kutunuzu ve spam klasörünü kontrol edin.":(data.support_message||"Otomatik e-posta şu an kapalı. Şifre sıfırlama için TeklifOfisi yöneticinizle iletişime geçin.");}catch(err){msg.textContent=err.message;}};
 document.getElementById("password").addEventListener("input",function(){TMUI.renderPasswordRules(document.getElementById("kobi-pw-rules"),this.value);});
 TMUI.renderPasswordRules(document.getElementById("kobi-pw-rules"),"");
 async function logout(){try{if(token)await api("/auth/logout",{method:"POST"});}catch(e){}token=null;localStorage.clear();document.getElementById("auth-view").hidden=false;document.getElementById("app-view").hidden=true;document.getElementById("userbar").innerHTML="";const em=document.getElementById("email");if(em)em.value="";const pw=document.getElementById("password");if(pw)pw.value="";const af=document.getElementById("auth-form");if(af)af.hidden=false;const ff=document.getElementById("forgot-form");if(ff)ff.hidden=true;const sf=document.getElementById("show-forgot");if(sf)sf.hidden=false;const tabs=document.querySelector("#auth-view .tabs");if(tabs)tabs.hidden=false;}
@@ -5906,7 +5907,7 @@ td.num, th.num { text-align: right; white-space: nowrap; }
 <body>
 <div class="header">
   <div>
-    <div class="brand">TeklifMotoru</div>
+    <div class="brand">TeklifOfisi</div>
     <h1>Teklif Karşılaştırma Raporu</h1>
   </div>
   <div class="no-print" style="text-align:right;">
@@ -5934,7 +5935,7 @@ ${scores.length ? `<table>
 ${scores.length ? `<h2>Kalem Bazında Birim Fiyatlar (KDV Hariç)</h2>
 <table><thead><tr><th>Ürün</th><th class="num">Miktar</th>${priceHeaders}</tr></thead><tbody>${priceRows}</tbody></table>` : ""}
 ${scores.length ? `<h2>Tedarikçi Notları</h2>${notesHtml}` : ""}
-<div class="footer">Bu rapor TeklifMotoru üzerindeki son teklif revizyonlarına göre otomatik oluşturulmuştur. Tüm tutarlar KDV hariçtir. Puanlama; fiyat, ödeme vadesi, teslim süresi ve nakliye dahilliğinin belirtilen ağırlıklarına göre hesaplanır. Nihai satın alma kararı KOBİ'ye aittir.</div>
+<div class="footer">Bu rapor TeklifOfisi üzerindeki son teklif revizyonlarına göre otomatik oluşturulmuştur. Tüm tutarlar KDV hariçtir. Puanlama; fiyat, ödeme vadesi, teslim süresi ve nakliye dahilliğinin belirtilen ağırlıklarına göre hesaplanır. Nihai satın alma kararı KOBİ'ye aittir.</div>
 </body>
 </html>`;
       w.document.open();
@@ -6014,7 +6015,7 @@ td.num, th.num { text-align: right; white-space: nowrap; }
 <body>
 <div class="header">
   <div>
-    <div class="brand">TeklifMotoru</div>
+    <div class="brand">TeklifOfisi</div>
     <h1>Sipariş Formu</h1>
   </div>
   <div class="no-print" style="text-align:right;">
@@ -6048,12 +6049,12 @@ ${rfq.description ? `<p><span class="label">Talep açıklaması:</span> ${e(rfq.
   <div><span class="label">Nakliye:</span> ${quote.shipping_included ? "Fiyata dahil" : "Fiyata dahil değil"}</div>
   <div><span class="label">Tedarikçi notu:</span> ${e(quote.notes || "Not girilmemiş.")}</div>
 </div>
-<p style="margin-top:12px;font-size:11px;color:#475569;">Bu sipariş formu, TeklifMotoru üzerinde onaylanan teklif bilgileriyle otomatik oluşturulmuştur. Tarafların karşılıklı imzasıyla siparişe dönüşür. Tüm tutarlar KDV hariçtir.</p>
+<p style="margin-top:12px;font-size:11px;color:#475569;">Bu sipariş formu, TeklifOfisi üzerinde onaylanan teklif bilgileriyle otomatik oluşturulmuştur. Tarafların karşılıklı imzasıyla siparişe dönüşür. Tüm tutarlar KDV hariçtir.</p>
 <div class="signatures">
   <div class="sign"><strong>Satın Alıcı (KOBİ)</strong><br><br><br>${e(sme.company_name || "")}</div>
   <div class="sign"><strong>Satıcı (Tedarikçi)</strong><br><br><br>${e(quote.supplier.name || "")}</div>
 </div>
-<div class="footer">TeklifMotoru · ${e(rfq.title)} · Sipariş No: ${e(orderNo)}</div>
+<div class="footer">TeklifOfisi · ${e(rfq.title)} · Sipariş No: ${e(orderNo)}</div>
 </body>
 </html>`;
       w.document.open();
@@ -6101,7 +6102,7 @@ async function exportRfqCsv(id) {
     return row;
   });
   const metaRows = [
-    ["TeklifMotoru Teklif Karşılaştırma Raporu"],
+    ["TeklifOfisi Teklif Karşılaştırma Raporu"],
     ["Talep", rfq.title],
     ["KOBİ", sme.company_name || ""],
     ["Kategori", rfq.category_label || rfq.category || ""],
@@ -6121,7 +6122,7 @@ async function exportRfqCsv(id) {
   a.remove();
   URL.revokeObjectURL(url);
 }
-/* ===== TeklifMotoru v0.23.0-R1+ : Vade Düzeltmeli Nakit Maliyeti / Patron Özeti / Sonuç Geri Bildirimi ===== */
+/* ===== TeklifOfisi v0.23.0-R1+ : Vade Düzeltmeli Nakit Maliyeti / Patron Özeti / Sonuç Geri Bildirimi ===== */
 (function () {
   "use strict";
   var RATE_KEY = "tmCashRate";
@@ -6416,13 +6417,13 @@ SUPPLIER_HTML = r"""<!DOCTYPE html>
 <meta name="mobile-web-app-capable" content="yes"/>
 <meta name="apple-mobile-web-app-capable" content="yes"/>
 <meta name="apple-mobile-web-app-status-bar-style" content="default"/>
-<meta name="apple-mobile-web-app-title" content="TeklifMotoru"/>
+<meta name="apple-mobile-web-app-title" content="TeklifOfisi"/>
 <meta name="description" content="Tedarikçi teklif formu: üye olmadan fiyat teklifi gönderin."/>
 <!--TM_OG_TAGS-->
 <link rel="manifest" href="/manifest.json"/>
 <link rel="apple-touch-icon" href="/icon-192.png"/>
 <link rel="icon" type="image/png" href="/icon-192.png"/>
-<title>Teklif Ver — TeklifMotoru</title>
+<title>Teklif Ver — TeklifOfisi</title>
 <style>
 :root {
   --bg: #f4f7fb;
@@ -6621,7 +6622,7 @@ main { max-width: 760px; }
 </head>
 <body>
 <header class="topbar">
-  <a class="brand" href="/"><img class="brand-mark" src="/icon-192.png" alt="" style="object-fit:cover;background:transparent;box-shadow:none;display:block;"/><span>TeklifMotoru</span></a>
+  <a class="brand" href="/"><img class="brand-mark" src="/icon-192.png" alt="" style="object-fit:cover;background:transparent;box-shadow:none;display:block;"/><span>TeklifOfisi</span></a>
   <div class="userbar"><a href="/tedarikci">Tedarikçi Paneli</a></div>
 </header>
 <main>
@@ -6679,7 +6680,7 @@ main { max-width: 760px; }
 </div>
 <div class="card" id="messages-view" hidden>
 <h2>Sorular ve Mesajlar</h2>
-<p class="muted">Bu konuşma TeklifMotoru içinde kalır. KOBİ'ye sorularınızı buradan yazın; fiyat, vade veya teslim süresi değişikliklerini lütfen yukarıdaki teklif formundan güncelleyin.</p>
+<p class="muted">Bu konuşma TeklifOfisi içinde kalır. KOBİ'ye sorularınızı buradan yazın; fiyat, vade veya teslim süresi değişikliklerini lütfen yukarıdaki teklif formundan güncelleyin.</p>
 <div id="msg-thread"></div>
 <form id="msg-form" style="display:flex;gap:8px;align-items:flex-start;flex-wrap:wrap;">
 <textarea id="msg-body" placeholder="Mesajınızı yazın..." required style="flex:1;min-width:220px;min-height:70px;"></textarea>
@@ -7010,12 +7011,12 @@ SUPPLIER_PORTAL_HTML = r"""<!DOCTYPE html>
 <meta name="mobile-web-app-capable" content="yes"/>
 <meta name="apple-mobile-web-app-capable" content="yes"/>
 <meta name="apple-mobile-web-app-status-bar-style" content="default"/>
-<meta name="apple-mobile-web-app-title" content="TeklifMotoru"/>
+<meta name="apple-mobile-web-app-title" content="TeklifOfisi"/>
 <meta name="description" content="Tedarikçi paneli: gelen teklif taleplerini ve verdiğiniz teklifleri takip edin."/>
 <link rel="manifest" href="/manifest.json"/>
 <link rel="apple-touch-icon" href="/icon-192.png"/>
 <link rel="icon" type="image/png" href="/icon-192.png"/>
-<title>Tedarikçi Paneli — TeklifMotoru</title>
+<title>Tedarikçi Paneli — TeklifOfisi</title>
 <style>
 :root {
   --bg: #f4f7fb;
@@ -7228,7 +7229,7 @@ main { max-width: 960px; }
 </head>
 <body>
 <header class="topbar">
-  <a class="brand" href="/"><img class="brand-mark" src="/icon-192.png" alt="" style="object-fit:cover;background:transparent;box-shadow:none;display:block;"/><span>TeklifMotoru</span></a>
+  <a class="brand" href="/"><img class="brand-mark" src="/icon-192.png" alt="" style="object-fit:cover;background:transparent;box-shadow:none;display:block;"/><span>TeklifOfisi</span></a>
   <div id="userbar" class="userbar"></div>
 </header>
 <main>
@@ -7369,7 +7370,7 @@ document.getElementById("auth-form").onsubmit=async(e)=>{
 };
 document.getElementById("sup-show-forgot").onclick=()=>{document.getElementById("auth-form").hidden=true;document.getElementById("sup-show-forgot").hidden=true;document.querySelector("#auth-view .tabs").hidden=true;document.getElementById("sup-forgot-form").hidden=false;document.getElementById("sup-forgot-msg").textContent="";};
 document.getElementById("sup-hide-forgot").onclick=()=>{document.getElementById("auth-form").hidden=false;document.getElementById("sup-show-forgot").hidden=false;document.querySelector("#auth-view .tabs").hidden=false;document.getElementById("sup-forgot-form").hidden=true;};
-document.getElementById("sup-forgot-form").onsubmit=async(e)=>{e.preventDefault();const email=document.getElementById("sup_forgot_email").value;const msg=document.getElementById("sup-forgot-msg");try{const data=await api("/supplier/forgot-password",{method:"POST",body:JSON.stringify({email})});msg.textContent=data.email_enabled?"Eğer bu e-posta kayıtlıysa 30 dakika geçerli sıfırlama bağlantısı gönderildi. Gelen kutunuzu ve spam klasörünü kontrol edin.":(data.support_message||"Otomatik e-posta şu an kapalı. Şifre sıfırlama için TeklifMotoru yöneticinizle iletişime geçin.");}catch(err){msg.textContent=err.message;}};
+document.getElementById("sup-forgot-form").onsubmit=async(e)=>{e.preventDefault();const email=document.getElementById("sup_forgot_email").value;const msg=document.getElementById("sup-forgot-msg");try{const data=await api("/supplier/forgot-password",{method:"POST",body:JSON.stringify({email})});msg.textContent=data.email_enabled?"Eğer bu e-posta kayıtlıysa 30 dakika geçerli sıfırlama bağlantısı gönderildi. Gelen kutunuzu ve spam klasörünü kontrol edin.":(data.support_message||"Otomatik e-posta şu an kapalı. Şifre sıfırlama için TeklifOfisi yöneticinizle iletişime geçin.");}catch(err){msg.textContent=err.message;}};
 async function logout(){try{if(token)await api("/supplier/logout",{method:"POST"});}catch(e){}token=null;localStorage.removeItem("sup_token");localStorage.removeItem("sup_name");location.reload()}
 function setSupTab(name){document.querySelectorAll("#sup-tabbar button").forEach(b=>b.classList.toggle("active",b.dataset.supTab===name));document.querySelectorAll("#panel-view [data-sup-section]").forEach(c=>c.classList.toggle("sup-active",c.dataset.supSection===name));}
 document.querySelectorAll("#sup-tabbar button").forEach(b=>b.addEventListener("click",()=>setSupTab(b.dataset.supTab)));
@@ -7534,20 +7535,20 @@ KVKK_HTML = r"""<!DOCTYPE html>
 <meta name="mobile-web-app-capable" content="yes"/>
 <meta name="apple-mobile-web-app-capable" content="yes"/>
 <meta name="apple-mobile-web-app-status-bar-style" content="default"/>
-<meta name="apple-mobile-web-app-title" content="TeklifMotoru"/>
+<meta name="apple-mobile-web-app-title" content="TeklifOfisi"/>
 <link rel="manifest" href="/manifest.json"/>
 <link rel="apple-touch-icon" href="/icon-192.png"/>
 <link rel="icon" type="image/png" href="/icon-192.png"/>
-<title>KVKK Aydınlatma Metni — TeklifMotoru</title>
+<title>KVKK Aydınlatma Metni — TeklifOfisi</title>
 <style>*{box-sizing:border-box}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;background:#f4f7fb;color:#0f172a;line-height:1.65}header{background:linear-gradient(135deg,#0f172a,#1e3a8a);color:#fff;padding:14px 24px}header a{color:#fff;font-weight:800;font-size:20px;text-decoration:none}.wrap{max-width:860px;margin:0 auto;padding:28px 18px 60px}.card{background:#fff;border:1px solid #e2e8f0;border-radius:16px;padding:28px;box-shadow:0 12px 32px rgba(15,23,42,.08)}h1{font-size:26px;margin:0 0 8px}h2{font-size:17px;margin:22px 0 8px}p,li{color:#334155;font-size:14px}.muted{color:#64748b;font-size:13px}a{color:#2563eb;text-decoration:none}</style>
 </head>
 <body>
-<header><a href="/">TeklifMotoru</a></header>
+<header><a href="/">TeklifOfisi</a></header>
 <div class="wrap"><div class="card">
 <h1>KVKK Aydınlatma Metni</h1>
 <p class="muted">Son güncelleme: 27 Aralık 2026 · Taslak metin</p>
 
-<p>Bu aydınlatma metni, 6698 sayılı Kişisel Verilerin Korunması Kanunu kapsamında TeklifMotoru hizmetini kullanan işletmelerin ve tedarikçilerin verilerinin nasıl işlendiğini açıklamak amacıyla hazırlanmıştır.</p>
+<p>Bu aydınlatma metni, 6698 sayılı Kişisel Verilerin Korunması Kanunu kapsamında TeklifOfisi hizmetini kullanan işletmelerin ve tedarikçilerin verilerinin nasıl işlendiğini açıklamak amacıyla hazırlanmıştır.</p>
 <h2>İşlenen veriler</h2>
 <ul><li>Hesap bilgileri: ad, firma adı, e-posta, telefon</li><li>İşlem verileri: RFQ talepleri, teklifler, ürün ve fiyat bilgileri</li><li>Teknik veriler: oturum bilgileri, IP ve işlem güvenliği kayıtları</li></ul>
 <h2>İşleme amaçları</h2>
@@ -7572,20 +7573,20 @@ PRIVACY_HTML = r"""<!DOCTYPE html>
 <meta name="mobile-web-app-capable" content="yes"/>
 <meta name="apple-mobile-web-app-capable" content="yes"/>
 <meta name="apple-mobile-web-app-status-bar-style" content="default"/>
-<meta name="apple-mobile-web-app-title" content="TeklifMotoru"/>
+<meta name="apple-mobile-web-app-title" content="TeklifOfisi"/>
 <link rel="manifest" href="/manifest.json"/>
 <link rel="apple-touch-icon" href="/icon-192.png"/>
 <link rel="icon" type="image/png" href="/icon-192.png"/>
-<title>Gizlilik Politikası — TeklifMotoru</title>
+<title>Gizlilik Politikası — TeklifOfisi</title>
 <style>*{box-sizing:border-box}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;background:#f4f7fb;color:#0f172a;line-height:1.65}header{background:linear-gradient(135deg,#0f172a,#1e3a8a);color:#fff;padding:14px 24px}header a{color:#fff;font-weight:800;font-size:20px;text-decoration:none}.wrap{max-width:860px;margin:0 auto;padding:28px 18px 60px}.card{background:#fff;border:1px solid #e2e8f0;border-radius:16px;padding:28px;box-shadow:0 12px 32px rgba(15,23,42,.08)}h1{font-size:26px;margin:0 0 8px}h2{font-size:17px;margin:22px 0 8px}p,li{color:#334155;font-size:14px}.muted{color:#64748b;font-size:13px}a{color:#2563eb;text-decoration:none}</style>
 </head>
 <body>
-<header><a href="/">TeklifMotoru</a></header>
+<header><a href="/">TeklifOfisi</a></header>
 <div class="wrap"><div class="card">
 <h1>Gizlilik Politikası</h1>
 <p class="muted">Son güncelleme: 27 Aralık 2026 · Taslak metin</p>
 
-<p>TeklifMotoru, KOBİ'lerin tedarikçilerden teklif toplamasını ve karşılaştırmasını sağlayan bir web uygulamasıdır.</p>
+<p>TeklifOfisi, KOBİ'lerin tedarikçilerden teklif toplamasını ve karşılaştırmasını sağlayan bir web uygulamasıdır.</p>
 <h2>Verilerin saklanması</h2>
 <p>Veriler, hizmetin sunulduğu barındırma ortamında saklanır. Uygulama cihazınızda oturum bilgilerini tarayıcı depolamasında tutabilir.</p>
 <h2>Veri paylaşımı</h2>
@@ -7610,20 +7611,20 @@ TERMS_HTML = r"""<!DOCTYPE html>
 <meta name="mobile-web-app-capable" content="yes"/>
 <meta name="apple-mobile-web-app-capable" content="yes"/>
 <meta name="apple-mobile-web-app-status-bar-style" content="default"/>
-<meta name="apple-mobile-web-app-title" content="TeklifMotoru"/>
+<meta name="apple-mobile-web-app-title" content="TeklifOfisi"/>
 <link rel="manifest" href="/manifest.json"/>
 <link rel="apple-touch-icon" href="/icon-192.png"/>
 <link rel="icon" type="image/png" href="/icon-192.png"/>
-<title>Kullanım Şartları — TeklifMotoru</title>
+<title>Kullanım Şartları — TeklifOfisi</title>
 <style>*{box-sizing:border-box}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;background:#f4f7fb;color:#0f172a;line-height:1.65}header{background:linear-gradient(135deg,#0f172a,#1e3a8a);color:#fff;padding:14px 24px}header a{color:#fff;font-weight:800;font-size:20px;text-decoration:none}.wrap{max-width:860px;margin:0 auto;padding:28px 18px 60px}.card{background:#fff;border:1px solid #e2e8f0;border-radius:16px;padding:28px;box-shadow:0 12px 32px rgba(15,23,42,.08)}h1{font-size:26px;margin:0 0 8px}h2{font-size:17px;margin:22px 0 8px}p,li{color:#334155;font-size:14px}.muted{color:#64748b;font-size:13px}a{color:#2563eb;text-decoration:none}</style>
 </head>
 <body>
-<header><a href="/">TeklifMotoru</a></header>
+<header><a href="/">TeklifOfisi</a></header>
 <div class="wrap"><div class="card">
 <h1>Kullanım Şartları</h1>
 <p class="muted">Son güncelleme: 27 Aralık 2026 · Taslak metin</p>
 
-<p>TeklifMotoru'nu kullanarak aşağıdaki şartları kabul etmiş olursunuz.</p>
+<p>TeklifOfisi'ni kullanarak aşağıdaki şartları kabul etmiş olursunuz.</p>
 <h2>Hizmetin kapsamı</h2>
 <p>Platform, KOBİ'lerin teklif talebi oluşturmasına, tedarikçilerin yapılandırılmış teklif göndermesine ve tarafların teklifleri karşılaştırmasına olanak tanır. Platform satış sözleşmesinin tarafı değildir.</p>
 <h2>Sorumluluklar</h2>
@@ -7943,7 +7944,7 @@ RESET_HTML = r"""<!DOCTYPE html>
 <link rel="manifest" href="/manifest.json"/>
 <link rel="apple-touch-icon" href="/icon-192.png"/>
 <link rel="icon" type="image/png" href="/icon-192.png"/>
-<title>Şifre Sıfırla — TeklifMotoru</title>
+<title>Şifre Sıfırla — TeklifOfisi</title>
 <style>
 :root { --ink:#0f172a; --muted:#64748b; --brand:#2563eb; --line:#e2e8f0; --bg:#f4f7fb; }
 * { box-sizing:border-box; }
@@ -7971,7 +7972,7 @@ footer { text-align:center; color:#64748b; font-size:12px; margin-top:24px; }
 </head>
 <body>
 <header class="topbar">
-  <a class="brand" href="/"><img class="brand-mark" src="/icon-192.png" alt="" style="object-fit:cover;background:transparent;box-shadow:none;display:block;"/><span>TeklifMotoru</span></a>
+  <a class="brand" href="/"><img class="brand-mark" src="/icon-192.png" alt="" style="object-fit:cover;background:transparent;box-shadow:none;display:block;"/><span>TeklifOfisi</span></a>
   <div><a href="/kobi">KOBİ Girişi</a> &nbsp;·&nbsp; <a href="/tedarikci">Tedarikçi Girişi</a></div>
 </header>
 <main>
@@ -8065,7 +8066,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
 <meta name="theme-color" content="#0f172a"/>
 <meta name="robots" content="noindex,nofollow"/>
 <link rel="icon" href="/icon-192.png"/>
-<title>Yönetim Paneli — TeklifMotoru</title>
+<title>Yönetim Paneli — TeklifOfisi</title>
 <style>
 :root{--bg:#f1f5f9;--ink:#0f172a;--muted:#64748b;--brand:#2563eb;--line:#e2e8f0;--card:#fff;--danger:#dc2626;--radius:14px;--shadow:0 10px 30px rgba(15,23,42,.07)}
 *{box-sizing:border-box}
@@ -8167,7 +8168,7 @@ td.nowrap{white-space:nowrap}
 <body>
 <section id="login-view" class="login-wrap">
   <div class="login-card">
-    <div class="brand-row"><img class="logo" src="/icon-192.png" alt="" style="object-fit:cover;background:transparent;display:block;"/><div><strong>TeklifMotoru</strong><span>Yönetim Paneli</span></div></div>
+    <div class="brand-row"><img class="logo" src="/icon-192.png" alt="" style="object-fit:cover;background:transparent;display:block;"/><div><strong>TeklifOfisi</strong><span>Yönetim Paneli</span></div></div>
     <h1>Yönetici girişi</h1>
     <p class="muted">Bu alan yalnızca yetkili yöneticiler içindir.</p>
     <div id="login-error" class="error-box" hidden></div>
@@ -8186,7 +8187,7 @@ td.nowrap{white-space:nowrap}
 
 <div id="admin-app" hidden>
 <header class="topbar">
-  <a class="brand" href="/yonetim"><img class="brand-mark" src="/icon-192.png" alt="" style="object-fit:cover;background:transparent;box-shadow:none;display:block;"/> TeklifMotoru <span class="tag">Yönetim</span></a>
+  <a class="brand" href="/yonetim"><img class="brand-mark" src="/icon-192.png" alt="" style="object-fit:cover;background:transparent;box-shadow:none;display:block;"/> TeklifOfisi <span class="tag">Yönetim</span></a>
   <div class="userbar"><span id="admin-email-label" class="admin-email"></span><span id="version-chip" class="chip"></span><button type="button" id="logout-btn" class="logout-btn">Çıkış</button></div>
 </header>
 <div class="shell">
@@ -9136,7 +9137,7 @@ APP_JS = r"""(function () {
     sheet.className = "tm-install-sheet";
     sheet.setAttribute("role", "dialog");
     sheet.setAttribute("aria-modal", "true");
-    sheet.innerHTML = "<h3>Telefonuna uygulama olarak ekle</h3><p>TeklifMotoru'nu ana ekranından tek dokunuşla aç; uygulama gibi tam ekran çalışır.</p><ol><li>" + steps.join("</li><li>") + "</li></ol><button type='button'>Anladım</button>";
+    sheet.innerHTML = "<h3>Telefonuna uygulama olarak ekle</h3><p>TeklifOfisi'ni ana ekranından tek dokunuşla aç; uygulama gibi tam ekran çalışır.</p><ol><li>" + steps.join("</li><li>") + "</li></ol><button type='button'>Anladım</button>";
     backdrop.appendChild(sheet);
     document.body.appendChild(backdrop);
     function close() { backdrop.remove(); }
@@ -9163,7 +9164,7 @@ APP_JS = r"""(function () {
     btn.type = "button";
     btn.className = "tm-install-btn";
     btn.textContent = "Uygulamayı Yükle";
-    btn.setAttribute("aria-label", "TeklifMotoru'nu uygulama olarak yükle");
+    btn.setAttribute("aria-label", "TeklifOfisi'ni uygulama olarak yükle");
     btn.addEventListener("click", async function () {
       if (deferredPrompt) {
         var ev = deferredPrompt;
@@ -9226,7 +9227,7 @@ OFFLINE_HTML = r"""<!DOCTYPE html>
 <link rel="manifest" href="/manifest.json"/>
 <link rel="apple-touch-icon" href="/icon-192.png"/>
 <link rel="icon" type="image/png" href="/icon-192.png"/>
-<title>Çevrimdışı — TeklifMotoru</title>
+<title>Çevrimdışı — TeklifOfisi</title>
 <style>
 *{box-sizing:border-box}
 body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;background:radial-gradient(circle at top left,#dbeafe 0,transparent 45%),#f4f7fb;color:#0f172a;line-height:1.6}
@@ -9313,13 +9314,13 @@ self.addEventListener('fetch', (event) => {
 });
 
 self.addEventListener('push', (event) => {
-  let data = { title: 'TeklifMotoru', body: 'Yeni bir bildiriminiz var.', url: '/', tag: 'tm' };
+  let data = { title: 'TeklifOfisi', body: 'Yeni bir bildiriminiz var.', url: '/', tag: 'tm' };
   try {
     if (event.data) data = Object.assign(data, event.data.json());
   } catch (e) {
     if (event.data) data.body = event.data.text();
   }
-  event.waitUntil(self.registration.showNotification(data.title || 'TeklifMotoru', {
+  event.waitUntil(self.registration.showNotification(data.title || 'TeklifOfisi', {
     body: data.body || '',
     icon: '/icon-192.png',
     badge: '/icon-192.png',
@@ -9343,8 +9344,8 @@ self.addEventListener('notificationclick', (event) => {
 
 MANIFEST = {
     'id': '/',
-    'name': 'TeklifMotoru — KOBİ Teklif Yönetimi',
-    'short_name': 'TeklifMotoru',
+    'name': 'TeklifOfisi — KOBİ Teklif Yönetimi',
+    'short_name': 'TeklifOfisi',
     'description': "KOBİ'ler için tedarikçi teklif yönetimi ve karşılaştırma paneli.",
     'start_url': '/?source=pwa',
     'scope': '/',
@@ -9381,9 +9382,9 @@ HESAPLA_HTML = r"""<!DOCTYPE html>
 <link rel="manifest" href="/manifest.json"/>
 <link rel="apple-touch-icon" href="/icon-192.png"/>
 <link rel="icon" type="image/png" href="/icon-192.png"/>
-<title>Peşin mi Vadeli mi? — TeklifMotoru</title>
+<title>Peşin mi Vadeli mi? — TeklifOfisi</title>
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"WebApplication","name":"TeklifMotoru Vade Hesaplayıcı","url":"https://teklifmotoru-production-a6a28ded.up.railway.app/hesapla","applicationCategory":"BusinessApplication","operatingSystem":"All","inLanguage":"tr-TR","description":"KDV hariç iki teklifin vade, nakliye ve aylık finansman maliyetine göre bugünkü nakit maliyetini karşılaştırır.","offers":{"@type":"Offer","price":"0","priceCurrency":"TRY"}}
+{"@context":"https://schema.org","@type":"WebApplication","name":"TeklifOfisi Vade Hesaplayıcı","url":"https://teklifofisi.com/hesapla","applicationCategory":"BusinessApplication","operatingSystem":"All","inLanguage":"tr-TR","description":"KDV hariç iki teklifin vade, nakliye ve aylık finansman maliyetine göre bugünkü nakit maliyetini karşılaştırır.","offers":{"@type":"Offer","price":"0","priceCurrency":"TRY"}}
 </script>
 <script type="application/ld+json">
 {"@context":"https://schema.org","@type":"FAQPage","mainEntity":[{"@type":"Question","name":"Vade düzeltmeli nakit maliyeti nedir?","acceptedAnswer":{"@type":"Answer","text":"Vadeli bir teklifin, aylık finansman maliyeti dikkate alınarak bugünkü nakit karşılığıdır."}},{"@type":"Question","name":"Hesaplama KDV dahil mi?","acceptedAnswer":{"@type":"Answer","text":"Hayır. Hesaplama KDV hariç TL tutarlarla yapılır."}},{"@type":"Question","name":"Hangi oranı kullanmalıyım?","acceptedAnswer":{"@type":"Answer","text":"Kendi aylık ticari kredi veya alternatif getiri oranınızı girin; varsayılan aylık %4'tür."}}]}
@@ -9446,7 +9447,7 @@ button:disabled{opacity:.6;cursor:not-allowed;transform:none}
 </head>
 <body>
 <header class="topbar">
-  <a class="brand" href="/"><span class="brand-mark">T</span><span>TeklifMotoru</span></a>
+  <a class="brand" href="/"><span class="brand-mark">T</span><span>TeklifOfisi</span></a>
   <nav class="tm-public-nav" aria-label="Üst menü"><a href="/hesapla">Vade Hesaplayıcı</a> <a href="/kobi">KOBİ Girişi</a></nav>
 </header>
 <main>
@@ -9507,7 +9508,7 @@ button:disabled{opacity:.6;cursor:not-allowed;transform:none}
     <p class="preset-note" style="width:100%;text-align:center;margin:0 0 4px;">Bu kıyaslamayı tek tek elle değil, tedarikçilerinden 1 dakikada otomatik topla.</p>
     <a id="tm-hesapla-cta" class="btn-primary" style="display:inline-block;padding:12px 16px;border-radius:11px;color:#fff;font-weight:800;box-shadow:0 8px 20px rgba(15,23,42,.12);" href="/kobi?from=hesapla&amp;monthly_cost_pct=4">Bu Hesaplamayla Gerçek Talep Oluştur</a>
   </div>
-  <footer class="tm-shared-footer"><span>&copy; 2026 TeklifMotoru</span><span><a href="/hesapla">Vade Hesaplayıcı</a> &middot; <a href="/kobi">KOBİ Girişi</a> &middot; <a href="/tedarikci">Tedarikçi Girişi</a></span><span><a href="/kvkk">KVKK</a> &middot; <a href="/gizlilik">Gizlilik</a> &middot; <a href="/kullanim-sartlari">Kullanım Şartları</a></span></footer>
+  <footer class="tm-shared-footer"><span>&copy; 2026 TeklifOfisi</span><span><a href="/hesapla">Vade Hesaplayıcı</a> &middot; <a href="/kobi">KOBİ Girişi</a> &middot; <a href="/tedarikci">Tedarikçi Girişi</a></span><span><a href="/kvkk">KVKK</a> &middot; <a href="/gizlilik">Gizlilik</a> &middot; <a href="/kullanim-sartlari">Kullanım Şartları</a></span></footer>
 </main>
 <script>
 (function () {
@@ -11080,7 +11081,7 @@ def _v0260_savings_share_text(label: str, award_count: int, term: Decimal,
             return "-" + _v023_fmt_money(-value)
         return "+0,00"
 
-    lines = ["TeklifMotoru — " + label]
+    lines = ["TeklifOfisi — " + label]
     if award_count == 0:
         lines.append("Henüz onaylanmış alım yok.")
     else:
@@ -11422,9 +11423,8 @@ def icon_192():
 def icon_512():
     return Response(content=base64.b64decode(ICON_512_B64), media_type="image/png")
 
-@app.get("/og-teklifmotoru.png")
-def og_preview_image():
-    asset_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), OG_IMAGE_FILENAME)
+def _og_image_response(filename):
+    asset_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), filename)
     try:
         with open(asset_path, "rb") as image_file:
             data = image_file.read()
@@ -11432,6 +11432,17 @@ def og_preview_image():
         raise HTTPException(status_code=404, detail="Görsel bulunamadı")
     return Response(content=data, media_type="image/png",
                     headers={"Cache-Control": "public, max-age=86400"})
+
+
+@app.get("/og-teklifofisi.png")
+def og_preview_image():
+    return _og_image_response(OG_IMAGE_FILENAME)
+
+
+@app.get("/og-teklifmotoru.png")
+def og_legacy_preview_image():
+    # Geriye uyumluluk: eski marka görseli eski adresten yayınlanmaya devam eder.
+    return _og_image_response("og-teklifmotoru.png")
 
 
 # ---------- v0.24.0 : tasarım sistemi ve KOBİ arayüz katmanı ----------

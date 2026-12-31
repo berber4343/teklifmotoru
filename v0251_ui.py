@@ -1,4 +1,4 @@
-"""TeklifMotoru v0.25.1 — final UI/UX cila + P0 ürün kazanımları katmanı.
+"""TeklifOfisi v0.25.1 — final UI/UX cila + P0 ürün kazanımları katmanı.
 
 Bu modül yalnızca HTML/CSS/JS katmanıdır; iş mantığı main.py içindedir.
 v0.25 AI kartlarını korur ve v0.24 kabuğunu bozmadan genişletir.
@@ -13,12 +13,12 @@ BRAND_SVG = (
     'fill="#FFFFFF"/><path d="M8 16.5l5 5L24 10.5" fill="none" stroke="#1E3A8A" '
     'stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/></svg>'
 )
-BRAND_HTML = ('<a class="brand tm-brand" href="/" aria-label="TeklifMotoru ana sayfa">'
-              + BRAND_SVG + '<span class="tm-brand-word">TeklifMotoru</span></a>')
+BRAND_HTML = ('<a class="brand tm-brand" href="/" aria-label="TeklifOfisi ana sayfa">'
+              + BRAND_SVG + '<span class="tm-brand-word">TeklifOfisi</span></a>')
 
 SHARED_FOOTER = (
     '<footer class="tm-shared-footer">'
-    '<span>&copy; 2026 TeklifMotoru</span>'
+    '<span>&copy; 2026 TeklifOfisi</span>'
     '<span><a href="/hesapla">Vade Hesaplayıcı</a> &middot; '
     '<a href="/kobi">KOBİ Girişi</a> &middot; '
     '<a href="/tedarikci">Tedarikçi Girişi</a></span>'
@@ -194,7 +194,7 @@ PAYMENT_HELPER_JS = r"""<script id="tm-payment-helper">
 </script>"""
 
 KOBI_V2_CSS = r"""<style id="tm-v0251-kobi">
-/* TeklifMotoru v0.25.1 — KOBİ panel cila katmanı */
+/* TeklifOfisi v0.25.1 — KOBİ panel cila katmanı */
 body.tm-v024 [hidden]{display:none !important;}
 body.tm-v024.tm-app-ready #rfq-new-card[hidden]{display:none !important;}
 body.tm-v024.tm-app-ready #tm-new-rfq-btn[hidden]{display:none !important;}
@@ -558,7 +558,7 @@ KOBI_V2_JS = r"""<script id="tm-v0251-script">
       state.savingsData=d;
       if(title){
         if(d.award_count===0) title.textContent="İlk alımınızı onaylayın, kazancınız burada biriksin";
-        else if(parseFloat(d.net_advantage_try)>0) title.textContent="TeklifMotoru "+d.period_label+" size "+fmtMoney(d.net_advantage_try)+" TL kazandırdı";
+        else if(parseFloat(d.net_advantage_try)>0) title.textContent="TeklifOfisi "+d.period_label+" size "+fmtMoney(d.net_advantage_try)+" TL kazandırdı";
         else title.textContent=d.period_label+" "+d.award_count+" alım onayladınız · Vade avantajı: +"+fmtMoney(d.term_advantage_try)+" TL";
       }
       var tv=document.getElementById("tm-savings-term");
@@ -598,7 +598,7 @@ KOBI_V2_JS = r"""<script id="tm-v0251-script">
       var brand=q(".tm-sidebar-brand", side);
       if(brand && !brand.dataset.tmBrand){
         var bsvg = '<svg class="tm-brand-icon" width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#FFFFFF"/><path d="M8 16.5l5 5L24 10.5" fill="none" stroke="#1E3A8A" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-        brand.innerHTML = bsvg + '<span>TeklifMotoru</span>';
+        brand.innerHTML = bsvg + '<span>TeklifOfisi</span>';
         brand.dataset.tmBrand = "1";
       }
       qa("[data-tm-nav]", side).forEach(function(b){
@@ -933,7 +933,7 @@ KOBI_V2_JS = r"""<script id="tm-v0251-script">
     sv.appendChild(pw);
 
     var prefs=mk("div","card tm-settings-card"); prefs.appendChild(mk("h3","","Uygulama Tercihleri"));
-    prefs.appendChild(mk("p","","TeklifMotoru'nu telefonda ana ekrana ekleyerek uygulama gibi tam ekran kullanabilirsiniz."));
+    prefs.appendChild(mk("p","","TeklifOfisi'ni telefonda ana ekrana ekleyerek uygulama gibi tam ekran kullanabilirsiniz."));
     var actions=mk("div","tm-settings-actions");
     var install=iconBtn("tm-btn tm-btn-outline","download","Uygulamayı Yükle",function(){
       if(window.TMShowInstall){ window.TMShowInstall(); }

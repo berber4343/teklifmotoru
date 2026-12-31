@@ -1,4 +1,4 @@
-"""TeklifMotoru v0.26.5 — Özel alan adı, WhatsApp OG önizleme ve destek yolu (P0-11).
+"""TeklifOfisi v0.26.6 — Özel alan adı, WhatsApp OG önizleme ve destek yolu (P0-11).
 
 Çalıştırma:
     .\\python312\\python.exe test_v026_5_domain_og.py
@@ -22,7 +22,7 @@ os.environ["SECRET_KEY"] = "LocalV0265_Secret_NotDefault_123"
 os.environ["AI_ENABLED"] = "false"
 os.environ["AI_PROVIDER"] = "mock"
 os.environ["AI_API_KEY"] = ""
-os.environ["APP_BASE_URL"] = "https://teklifmotoru.com"
+os.environ["APP_BASE_URL"] = "https://teklifofisi.com"
 SUPPORT = "WhatsApp destek: 0555 111 22 33"
 os.environ["SUPPORT_CONTACT"] = SUPPORT
 for key in ("ADMIN_BOOTSTRAP_EMAIL", "ADMIN_BOOTSTRAP_PASSWORD", "RESEND_API_KEY",
@@ -81,7 +81,7 @@ def og_content(head, prop):
 
 # ---------- Sürüm ----------
 h = c.get("/health").json()
-check("health version 0.26.5", h["version"] == main.APP_VERSION == "0.26.5" and h["ok"], h)
+check("health version 0.26.6", h["version"] == main.APP_VERSION == "0.26.6" and h["ok"], h)
 
 # ---------- Veri ----------
 tok = register_sme("og265@example.com", "OG 265 Gıda")
@@ -97,7 +97,7 @@ token = link["token"]
 
 # ---------- APP_BASE_URL tek kaynak ----------
 check("magic_url APP_BASE_URL kullanir",
-      link["magic_url"] == "https://teklifmotoru.com/teklif/" + token, link["magic_url"])
+      link["magic_url"] == "https://teklifofisi.com/teklif/" + token, link["magic_url"])
 check("geriye uyumlu url alani goreli kalir", link["url"] == "/teklif/" + token, link.get("url"))
 
 r = c.post(f"/api/rfqs/{rid}/quick-invite", json={
@@ -106,7 +106,7 @@ r = c.post(f"/api/rfqs/{rid}/quick-invite", json={
 check("quick invite 200", r.status_code == 200, r.text[-500:])
 quick = r.json()
 check("quick invite magic_url APP_BASE_URL kullanir",
-      quick["magic_url"].startswith("https://teklifmotoru.com/teklif/"), quick.get("magic_url"))
+      quick["magic_url"].startswith("https://teklifofisi.com/teklif/"), quick.get("magic_url"))
 check("quick invite mesaji ayni mutlak adresi tasir",
       quick["magic_url"] in quick["message_text"], quick.get("message_text"))
 
@@ -117,32 +117,38 @@ page = logo.text
 check("head ayristirilabildi", "<head>" in page and "</head>" in page)
 head = page.split("<head>", 1)[1].split("</head>", 1)[0]
 
-expected_title = "OG 265 Gıda sizden fiyat istiyor — TeklifMotoru"
+expected_title = "OG 265 Gıda sizden fiyat istiyor — TeklifOfisi"
 check("og:title dogru firma adiyla olusur", og_content(head, "og:title") == expected_title,
       og_content(head, "og:title"))
 check("og:description dogru olusur",
-      og_content(head, "og:description") == "Üye olmadan 1 dakikada fiyat verin. Kapalı zarf garantisi.",
+      og_content(head, "og:description") == "TeklifOfisi ile üye olmadan 1 dakikada fiyat verin. Kapalı zarf garantisi.",
       og_content(head, "og:description"))
+check("og:site_name TeklifOfisi", og_content(head, "og:site_name") == "TeklifOfisi",
+      og_content(head, "og:site_name"))
 check("og:image tam URL statik marka gorseli",
-      og_content(head, "og:image") == "https://teklifmotoru.com/og-teklifmotoru.png",
+      og_content(head, "og:image") == "https://teklifofisi.com/og-teklifofisi.png",
       og_content(head, "og:image"))
 
 og_tags = re.findall(r'<meta property="og:[^>]+>', head)
 og_block = " ".join(og_tags)
 check("yalnizca gerekli OG etiketleri vardir",
-      len(og_tags) == 3 and all(p in head for p in
-      ('property="og:title"', 'property="og:description"', 'property="og:image"')), og_tags)
+      len(og_tags) == 4 and all(p in head for p in
+      ('property="og:title"', 'property="og:description"', 'property="og:image"',
+       'property="og:site_name"')), og_tags)
 forbidden = ["Çok Gizli Zeytinyağı", "OG Gizlilik Talebi", phone, phone.replace(" ", ""),
              "og265sup@example.com", "og265@example.com", token, "999999"]
 for value in forbidden:
     check("OG gizlilik: '" + value[:24] + "' yok", value not in og_block, og_block)
     check("head gizlilik: '" + value[:24] + "' yok", value not in head, head[:500])
 
-img = c.get("/og-teklifmotoru.png")
+img = c.get("/og-teklifofisi.png")
 check("OG gorseli yayinlanir", img.status_code == 200 and
       img.headers.get("content-type", "").startswith("image/png") and
       img.content[:8] == b"\x89PNG\r\n\x1a\n", (img.status_code, img.headers.get("content-type")))
 check("OG gorseli bos degil", len(img.content) > 1000, len(img.content))
+legacy_img = c.get("/og-teklifmotoru.png")
+check("eski OG gorseli geriye uyumlu yayinlanir", legacy_img.status_code == 200 and
+      legacy_img.content == Path("og-teklifmotoru.png").read_bytes(), legacy_img.status_code)
 
 # ---------- email_enabled=false destek bilgisi ----------
 kobi = c.get("/kobi")
@@ -201,14 +207,14 @@ try:
     check("eski token OG basligi yeni taban adreste korunur",
           og_content(old_head, "og:title") == expected_title, og_content(old_head, "og:title"))
     check("fallback OG gorseli istek host'undan tam URL olur",
-          og_content(old_head, "og:image") == "http://testserver/og-teklifmotoru.png",
+          og_content(old_head, "og:image") == "http://testserver/og-teklifofisi.png",
           og_content(old_head, "og:image"))
 finally:
-    os.environ["APP_BASE_URL"] = "https://teklifmotoru.com"
+    os.environ["APP_BASE_URL"] = "https://teklifofisi.com"
 
 r = c.post(f"/api/rfqs/{rid}/magic-links", json={"supplier_ids": [sid]}, headers=H(tok))
 check("APP_BASE_URL geri gelince yeni link onu kullanir",
-      r.status_code == 200 and r.json()["links"][0]["magic_url"].startswith("https://teklifmotoru.com/teklif/"),
+      r.status_code == 200 and r.json()["links"][0]["magic_url"].startswith("https://teklifofisi.com/teklif/"),
       r.text[-400:])
 
 print("ALL_V026_5_DOMAIN_OG_TESTS_PASSED", passed)

@@ -1,4 +1,4 @@
-"""TeklifMotoru v0.25.1 — Final UI/UX cila + P0 kazanımları kabul testleri.
+"""TeklifOfisi v0.25.1 — Final UI/UX cila + P0 kazanımları kabul testleri.
 
 Şartname v0.24.1 hedefliyordu; canlı sürüm zaten v0.25.0 (AI altyapısı) olduğu
 için bu paket aynı maddeleri v0.25.1 üzerinde, AI'ı kaldırmadan doğrular.
@@ -79,7 +79,7 @@ def counts_by_event(db):
 # 1. Sürüm ve sağlık
 # ---------------------------------------------------------------------------
 h = c.get("/health").json()
-check("health version 0.26.5", h["version"] == main.APP_VERSION == "0.26.5" and h["ok"], h)
+check("health version 0.26.6", h["version"] == main.APP_VERSION == "0.26.6" and h["ok"], h)
 check("AI bayrağı varsayılan kapalı", h.get("ai_enabled") is False, h)
 check("AI model varsayılanı main", main.AI_MODEL == "gemini-3.1-flash-lite", main.AI_MODEL)
 check("AI model varsayılanı Gemini provider",
@@ -100,10 +100,10 @@ hesapla = c.get("/hesapla").text
 kobi = c.get("/kobi").text
 magic_html = c.get("/teklif/testtoken").text
 for label, html in [("/", landing), ("/hesapla", hesapla), ("/kobi", kobi), ("/teklif", magic_html)]:
-    check("ortak SVG logo " + label, "tm-brand-icon" in html and "tm-brand" in html and "TeklifMotoru" in html)
+    check("ortak SVG logo " + label, "tm-brand-icon" in html and "tm-brand" in html and "TeklifOfisi" in html)
 for label, html in [("/", landing), ("/hesapla", hesapla), ("/kobi", kobi)]:
     check("ortak header " + label, 'class="tm-public-nav"' in html and "Vade Hesaplayıcı" in html and "KOBİ Girişi" in html)
-    check("ortak footer " + label, 'class="tm-shared-footer"' in html and "2026 TeklifMotoru" in html)
+    check("ortak footer " + label, 'class="tm-shared-footer"' in html and "2026 TeklifOfisi" in html)
 check("kobi giris h1", "<h1>KOBİ Girişi</h1>" in kobi and "<h2>KOBİ Girişi</h2>" not in kobi)
 check("sifremi unuttum link stili", 'id="show-forgot" class="btn-link"' in kobi and "btn-link" in hesapla + kobi)
 check("hesapla preset 100000", 'id="a-price"' in hesapla and 'value="100000"' in hesapla)

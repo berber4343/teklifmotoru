@@ -1,4 +1,4 @@
-"""TeklifMotoru v0.24.0 — tasarım sistemi ve KOBİ kabuk/arayüz katmanı.
+"""TeklifOfisi v0.24.0 — tasarım sistemi ve KOBİ kabuk/arayüz katmanı.
 
 Bu modül yalnızca görsel katman ve okuma amaçlı yardımcı bileşenler üretir;
 veritabanı şemasına ve mevcut iş mantığına dokunmaz.
@@ -279,7 +279,7 @@ KOBI_JS = r"""<script id="tm-v024-script">
     var side = mk("aside","tm-sidebar");
     side.id = "tm-sidebar"; side.hidden = true; side.setAttribute("aria-label","Ana menü");
     side.innerHTML =
-      '<a class="tm-sidebar-brand" href="/"><svg class="tm-brand-icon" width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#FFFFFF"/><path d="M8 16.5l5 5L24 10.5" fill="none" stroke="#1E3A8A" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/></svg><span>TeklifMotoru</span></a>'+
+      '<a class="tm-sidebar-brand" href="/"><svg class="tm-brand-icon" width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#FFFFFF"/><path d="M8 16.5l5 5L24 10.5" fill="none" stroke="#1E3A8A" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/></svg><span>TeklifOfisi</span></a>'+
       '<nav class="tm-side-nav">'+
         '<button type="button" class="tm-nav-item active" data-tm-nav="overview"><span class="tm-nav-ico">▦</span>Genel Bakış</button>'+
         '<button type="button" class="tm-nav-item" data-tm-nav="rfqs"><span class="tm-nav-ico">▤</span>Taleplerim (RFQ)<span class="tm-nav-badge" id="tm-nav-rfq-badge" hidden>0</span></button>'+
@@ -405,7 +405,7 @@ KOBI_JS = r"""<script id="tm-v024-script">
     Object.keys(map).forEach(function(k){ var n=document.getElementById(map[k]); if(n) n.hidden = (k!==view); });
     setActive(view);
     var titles={overview:"Genel Bakış",rfqs:"Taleplerim (RFQ)",suppliers:"Tedarikçilerim",directory:"Tedarikçi Dizini",settings:"Hesap & Ayarlar"};
-    txt("tm-page-title", titles[view]||"TeklifMotoru");
+    txt("tm-page-title", titles[view]||"TeklifOfisi");
     try{ window.scrollTo({top:0,behavior:"smooth"}); }catch(e){ window.scrollTo(0,0); }
     if(view==="overview") loadOverview();
     if(view==="directory" && typeof loadDirectory==="function") loadDirectory();
