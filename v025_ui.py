@@ -379,7 +379,8 @@ SUPPLIER_AI_JS = r"""<script id="tm-v025-supplier-ai">
       if(it.confidence && it.confidence!=="high") row.classList.add("tm-check");
       row.title=it.matched_excerpt||"";
     });
-    if(data.payment_terms_days!==null && data.payment_terms_days!==undefined){ var p=document.getElementById("payment_terms_days"); if(p) p.value=data.payment_terms_days; }
+    if(window.TM026ApplyPaymentDraft){ window.TM026ApplyPaymentDraft(data); }
+    else if(data.payment_terms_days!==null && data.payment_terms_days!==undefined){ var p=document.getElementById("payment_terms_days"); if(p) p.value=data.payment_terms_days; }
     if(data.delivery_days!==null && data.delivery_days!==undefined){ var d=document.getElementById("delivery_days"); if(d) d.value=data.delivery_days; }
     if(typeof data.shipping_included==="boolean"){ var s=document.getElementById("shipping_included"); if(s) s.checked=data.shipping_included; }
     if(data.notes_suggestion){ var n=document.getElementById("notes"); if(n && !n.value) n.value=data.notes_suggestion; }
