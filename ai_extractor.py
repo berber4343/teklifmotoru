@@ -66,6 +66,7 @@ _QUOTE_SCHEMA_HINT = """Yalnızca şu JSON nesnesini döndür:
 {
   "items": [
     {"rfq_item_id": integer, "unit_price": string | null,
+     "is_unavailable": boolean,
      "confidence": "high" | "medium" | "low", "matched_excerpt": string | null}
   ],
   "payment_terms_days": integer | null,
@@ -89,6 +90,7 @@ Kurallar:
 - installment satırlarında tutar veya yüzde kullanıcı tarafından açıkça verilmediyse uydurma; amount_try ve percent null bırak.
 - rfq_item_id yalnızca verilen kalem listesindeki id'lerden seçilmeli; uydurma id üretme.
 - unit_price ondalık string veya null olmalı.
+- "streç yok elimizde", "bu ürün yok", "bulunmuyor" gibi ifadelerde ilgili kalem için is_unavailable=true ve unit_price=null üret; fiyat uydurma.
 - Fiyatı bulunamayan satırları unmatched_lines içine koy."""
 
 
@@ -175,6 +177,7 @@ class MockExtractorProvider(AIExtractorProvider):
         items_in = list(rfq_items or [])
         sample_prices = ["42.00", "780.00", "125.50", "68.00", "310.00", "95.00"]
         matched = {}
+        unavailable = set()
         unmatched = []
         for line in (text or "").splitlines():
             line = line.strip()
@@ -191,6 +194,9 @@ class MockExtractorProvider(AIExtractorProvider):
             if not found:
                 unmatched.append(line)
                 continue
+            if re.search(r"\b(yok|bulunmuyor|mevcut\s+değil|elimizde\s+yok)\b", low):
+                unavailable.add(found["id"])
+                continue
             nums = re.findall(r"\d+(?:[.,]\d+)?", line)
             if not nums:
                 unmatched.append(line)
@@ -198,28 +204,36 @@ class MockExtractorProvider(AIExtractorProvider):
             matched[found["id"]] = nums[-1].replace(",", ".")
         out_items = []
         for idx, it in enumerate(items_in):
-            if it["id"] in matched:
+            if it["id"] in unavailable:
+                out_items.append({"rfq_item_id": it["id"], "unit_price": None,
+                                  "is_unavailable": True, "confidence": "high",
+                                  "matched_excerpt": "Bu ürün bende yok"})
+            elif it["id"] in matched:
                 out_items.append({"rfq_item_id": it["id"], "unit_price": matched[it["id"]],
+                                  "is_unavailable": False,
                                   "confidence": "high", "matched_excerpt": f"{it['product_name']} {matched[it['id']]}"})
             elif not text.strip():
                 price = sample_prices[idx % len(sample_prices)]
-                out_items.append({"rfq_item_id": it["id"], "unit_price": price, "confidence": "medium",
+                out_items.append({"rfq_item_id": it["id"], "unit_price": price,
+                                  "is_unavailable": False, "confidence": "medium",
                                   "matched_excerpt": "Görselden okunan örnek fiyat"})
         if not out_items and items_in and "__mock_empty__" not in (text or ""):
             for idx, it in enumerate(items_in):
                 out_items.append({"rfq_item_id": it["id"], "unit_price": sample_prices[idx % len(sample_prices)],
+                                  "is_unavailable": False,
                                   "confidence": "medium", "matched_excerpt": "Örnek fiyat"})
         if "__mock_empty__" in (text or ""):
             out_items = []
         if "__mock_fake_id__" in (text or ""):
-            out_items.append({"rfq_item_id": 999999, "unit_price": "10.00", "confidence": "low", "matched_excerpt": "sahte"})
+            out_items.append({"rfq_item_id": 999999, "unit_price": "10.00",
+                              "is_unavailable": False, "confidence": "low", "matched_excerpt": "sahte"})
         if "__mock_duplicate__" in (text or "") and out_items:
             out_items.append(dict(out_items[0]))
         if "__mock_bad_values__" in (text or ""):
             return {
                 "items": [
-                    {"rfq_item_id": items_in[0]["id"] if items_in else 1, "unit_price": "-5", "confidence": "low", "matched_excerpt": "negatif"},
-                    {"rfq_item_id": items_in[1]["id"] if len(items_in) > 1 else (items_in[0]["id"] if items_in else 2), "unit_price": "125.50", "confidence": "medium", "matched_excerpt": "normal"},
+                    {"rfq_item_id": items_in[0]["id"] if items_in else 1, "unit_price": "-5", "is_unavailable": False, "confidence": "low", "matched_excerpt": "negatif"},
+                    {"rfq_item_id": items_in[1]["id"] if len(items_in) > 1 else (items_in[0]["id"] if items_in else 2), "unit_price": "125.50", "is_unavailable": False, "confidence": "medium", "matched_excerpt": "normal"},
                 ],
                 "payment_terms_days": 999,
                 "payment_type": "single_term",
@@ -303,7 +317,7 @@ class GeminiExtractorProvider(AIExtractorProvider):
         req = urllib.request.Request(url, data=data, method="POST",
                                      headers={"Content-Type": "application/json",
                                               "x-goog-api-key": self.api_key,
-                                               "User-Agent": "TeklifMotoru/0.26.2"})
+                                               "User-Agent": "TeklifMotoru/0.26.3"})
         try:
             with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
                 raw = json.loads(resp.read().decode("utf-8", "replace"))
