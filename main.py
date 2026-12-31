@@ -1,5 +1,5 @@
 import os, re, secrets, hashlib, base64, hmac, json, time, struct, threading, tempfile, csv, io, logging, urllib.request, urllib.error, urllib.parse
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, date
 from typing import Optional, List, Any
 from decimal import Decimal, ROUND_HALF_UP, ROUND_DOWN
 
@@ -10,7 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, EmailStr
 from sqlalchemy import (create_engine, Column, Integer, String, Float,
-                        DateTime, ForeignKey, Text, Boolean, func, inspect as sa_inspect)
+                        DateTime, Date, ForeignKey, Text, Boolean, func, inspect as sa_inspect)
 from sqlalchemy.orm import declarative_base, sessionmaker, Session, relationship
 
 from effective_cost import (calculate_effective_cost, to_decimal,
@@ -22,9 +22,10 @@ from v024_ui import apply_theme, apply_kobi_ui
 from v025_ui import apply_kobi_ai, apply_supplier_ai
 from v0251_ui import (apply_public_polish, apply_kobi_v2, apply_supplier_v2)
 from ai_extractor import (AIExtractorError, AIProviderTimeout, AIInvalidJSON,
-                          AIInvalidOutput, make_provider)
+                          AIInvalidOutput, make_provider, resolve_relative_deadline)
 from analytics_events import record_product_event, ALLOWED_EVENTS
 from rfq_paste_parser import parse_rfq_paste
+from v0264_ui import apply_time_ui
 
 logger = logging.getLogger("teklifmotoru")
 
@@ -117,6 +118,21 @@ def _istanbul_now():
     return datetime.now(EUROPE_ISTANBUL)
 
 
+def _istanbul_datetime(dt):
+    """Naive UTC kaydını Europe/Istanbul'a çevirir (gösterim ve e-posta için)."""
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(EUROPE_ISTANBUL)
+
+
+def _istanbul_text(dt, pattern="%d.%m.%Y %H:%M"):
+    """Tüm sunucu taraflı tarih/saat metinleri tek noktadan geçer."""
+    local_dt = _istanbul_datetime(dt)
+    return local_dt.strftime(pattern) if local_dt else ""
+
+
 def _istanbul_month_start_utc_naive():
     """İçinde bulunulan ayın başlangıcını UTC'ye çevirip naive UTC döndürür."""
     now_local = _istanbul_now()
@@ -194,6 +210,9 @@ class Rfq(Base):
     description = Column(Text)
     category = Column(String, default="sebze_meyve")
     deadline = Column(DateTime)
+    delivery_city = Column(String(100), nullable=True)
+    delivery_district = Column(String(100), nullable=True)
+    desired_delivery_date = Column(Date, nullable=True)
     status = Column(String, default="open")
     weight_price = Column(Float, default=50.0)
     weight_payment = Column(Float, default=20.0)
@@ -432,6 +451,9 @@ def _ensure_expand_only_columns():
         ("quote", "shipping_type", "VARCHAR(24)"),
         ("quote", "shipping_cost_try", "FLOAT"),
         ("quote_item", "is_unavailable", f"BOOLEAN DEFAULT {bool_default}"),
+        ("rfq", "delivery_city", "VARCHAR(100)"),
+        ("rfq", "delivery_district", "VARCHAR(100)"),
+        ("rfq", "desired_delivery_date", "DATE"),
     ]
     try:
         inspector = sa_inspect(engine)
@@ -487,6 +509,9 @@ class RfqCreate(BaseModel):
     description: Optional[str] = None
     category: str = "sebze_meyve"
     deadline: Optional[datetime] = None
+    delivery_city: Optional[str] = None
+    delivery_district: Optional[str] = None
+    desired_delivery_date: Optional[date] = None
     weight_price: float = 50.0
     weight_payment: float = 20.0
     weight_delivery: float = 20.0
@@ -1056,6 +1081,9 @@ def rfq_dict(rfq: Rfq, db: Session) -> dict:
         "category": rfq.category,
         "category_label": CATEGORY_LABELS.get(rfq.category, rfq.category),
         "deadline": rfq.deadline.isoformat() if rfq.deadline else None,
+        "delivery_city": rfq.delivery_city,
+        "delivery_district": rfq.delivery_district,
+        "desired_delivery_date": rfq.desired_delivery_date.isoformat() if rfq.desired_delivery_date else None,
         "reminder_48h_sent_at": rfq.reminder_48h_sent_at.isoformat() if rfq.reminder_48h_sent_at else None,
         "reminder_6h_sent_at": rfq.reminder_6h_sent_at.isoformat() if rfq.reminder_6h_sent_at else None,
         "created_at": rfq.created_at.isoformat() if rfq.created_at else None,
@@ -1402,7 +1430,7 @@ def run_reminder_cycle(limit: int = 500) -> dict:
             seen_suppliers = set()
             email_tasks = []
             sent_suppliers = 0
-            deadline_txt = rfq.deadline.strftime("%d.%m.%Y %H:%M")
+            deadline_txt = _istanbul_text(rfq.deadline)
             for link in links:
                 if link.supplier_id in seen_suppliers:
                     continue
@@ -1532,7 +1560,7 @@ def send_push_to(audience: str, user_key: str, title: str, body: str, link: str 
 
 
 # ---------- APP ----------
-APP_VERSION = "0.26.3"
+APP_VERSION = "0.26.4"
 CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", APP_BASE_URL).split(",") if o.strip()]
 app = FastAPI(title="TeklifMotoru API", version=APP_VERSION,
               docs_url=None, redoc_url=None, openapi_url=None)
@@ -2387,8 +2415,12 @@ def create_rfq(data: RfqCreate, sme: Sme = Depends(get_current_sme),
     category = data.category if data.category in CATEGORY_LABELS else "diger"
     if not data.items:
         raise HTTPException(status_code=400, detail="En az bir ürün ekleyin")
+    delivery_city = " ".join((data.delivery_city or "").split())[:100] or None
+    delivery_district = " ".join((data.delivery_district or "").split())[:100] or None
     rfq = Rfq(sme_id=sme.id, title=data.title, description=data.description,
               deadline=as_naive_utc(data.deadline), category=category,
+              delivery_city=delivery_city, delivery_district=delivery_district,
+              desired_delivery_date=data.desired_delivery_date,
               weight_price=data.weight_price, weight_payment=data.weight_payment,
               weight_delivery=data.weight_delivery, weight_shipping=data.weight_shipping)
     db.add(rfq); db.flush()
@@ -2447,7 +2479,7 @@ def _create_magic_links_for_suppliers(db: Session, rfq: Rfq, sme: Sme, suppliers
         db.add(MagicLink(rfq_id=rfq.id, supplier_id=sup.id, token=token,
                          expires_at=utcnow() + timedelta(days=MAGIC_LINK_DAYS)))
         if sup.email:
-            deadline_txt = rfq.deadline.strftime("%d.%m.%Y %H:%M") if rfq.deadline else "Belirtilmedi"
+            deadline_txt = _istanbul_text(rfq.deadline) if rfq.deadline else "Belirtilmedi"
             body = (f"{sme.company_name} sizi '{rfq.title}' talebine davet etti. "
                     f"Kategori: {CATEGORY_LABELS.get(rfq.category, rfq.category)}. "
                     f"Son teklif tarihi: {deadline_txt}.")
@@ -2928,6 +2960,10 @@ def public_magic(token: str, db: Session = Depends(get_db)):
                     "category": rfq.category,
                     "category_label": CATEGORY_LABELS.get(rfq.category, rfq.category),
                     "deadline": _iso_z(rfq.deadline),
+                    "delivery_city": rfq.delivery_city,
+                    "delivery_district": rfq.delivery_district,
+                    "desired_delivery_date": (rfq.desired_delivery_date.isoformat()
+                                              if rfq.desired_delivery_date else None),
                     "items": [{"id": i.id, "product_name": i.product_name,
                                "quantity": i.quantity, "unit": i.unit} for i in items]},
             "supplier": {"id": link.supplier.id, "name": link.supplier.name},
@@ -3025,7 +3061,7 @@ def submit_quote(token: str, data: QuoteInput, db: Session = Depends(get_db)):
             body = (f"{link.supplier.name}, '{rfq.title}' talebine teklifini güncelledi. "
                     f"Yeni toplam: {total:.2f} TL.")
         if valid_until:
-            body += f" Teklif geçerliliği: {valid_until.strftime('%d.%m.%Y')}."
+            body += f" Teklif geçerliliği: {_istanbul_text(valid_until, '%d.%m.%Y')}."
         target_link = f"/kobi#rfq-{rfq.id}-offers"
         add_notification(db, "sme", rfq.sme_id, title, body, target_link)
         db.commit()
@@ -3051,7 +3087,7 @@ def submit_quote(token: str, data: QuoteInput, db: Session = Depends(get_db)):
             f"Toplam: {total:.2f} TL, teslim: {data.delivery_days} gün, "
             f"ödeme: {_v0262_payment_label(prep['payment_type'], prep['payment_terms_days'], prep['payment_schedule'])}.")
     if valid_until:
-        body += f" Teklif geçerliliği: {valid_until.strftime('%d.%m.%Y')}."
+        body += f" Teklif geçerliliği: {_istanbul_text(valid_until, '%d.%m.%Y')}."
     target_link = f"/kobi#rfq-{rfq.id}-offers"
     add_notification(db, "sme", rfq.sme_id, title, body, target_link)
     db.commit()
@@ -3776,6 +3812,9 @@ def duplicate_rfq(rfq_id: int, sme: Sme = Depends(get_current_sme),
     new_title = source.title.replace(" (Kopya)", "") + " (Kopya)"
     new_rfq = Rfq(sme_id=sme.id, title=new_title, description=source.description,
                   category=source.category, deadline=None, status="open",
+                  delivery_city=source.delivery_city,
+                  delivery_district=source.delivery_district,
+                  desired_delivery_date=source.desired_delivery_date,
                   weight_price=source.weight_price, weight_payment=source.weight_payment,
                   weight_delivery=source.weight_delivery, weight_shipping=source.weight_shipping)
     db.add(new_rfq); db.flush()
@@ -4009,6 +4048,8 @@ hr { border: none; border-top: 1px solid var(--line); margin: 18px 0; }
 
 .notif-bell { background: rgba(255,255,255,0.14) !important; color: #fff; box-shadow: none !important; padding: 8px 12px; }
 .notif-bell:hover { background: rgba(255,255,255,0.24) !important; }
+.notif-bell #notif-count { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 18px; margin-left: 4px; padding: 0 5px; border-radius: 999px; background: #dc2626; color: #fff; font-size: 11px; font-weight: 800; line-height: 1; vertical-align: middle; }
+.notif-bell #notif-count:empty { display: none; }
 
 @media (max-width: 640px) {
   main { padding: 20px 12px 48px; }
@@ -4564,7 +4605,15 @@ button.detail-back:hover { background: #f1f5f9; box-shadow: none; transform: non
 <label>Kategori <select id="rfq_category" required></select></label>
 <label>Başlık <input type="text" id="rfq_title" required/></label>
 <label>Açıklama <textarea id="rfq_desc"></textarea></label>
-<label>Son Teklif Tarihi <input type="datetime-local" id="rfq_deadline"/></label>
+<div class="grid-2">
+<label>Teslim ili * <input type="text" id="rfq_delivery_city" list="tm-city-list" maxlength="100" autocomplete="address-level1" placeholder="Örn. İstanbul" required/></label>
+<label>Teslim ilçesi * <input type="text" id="rfq_delivery_district" maxlength="100" autocomplete="address-level2" placeholder="Örn. Kadıköy" required/></label>
+</div>
+<datalist id="tm-city-list">
+<option value="Adana"></option><option value="Adıyaman"></option><option value="Afyonkarahisar"></option><option value="Ağrı"></option><option value="Aksaray"></option><option value="Amasya"></option><option value="Ankara"></option><option value="Antalya"></option><option value="Ardahan"></option><option value="Artvin"></option><option value="Aydın"></option><option value="Balıkesir"></option><option value="Bartın"></option><option value="Batman"></option><option value="Bayburt"></option><option value="Bilecik"></option><option value="Bingöl"></option><option value="Bitlis"></option><option value="Bolu"></option><option value="Burdur"></option><option value="Bursa"></option><option value="Çanakkale"></option><option value="Çankırı"></option><option value="Çorum"></option><option value="Denizli"></option><option value="Diyarbakır"></option><option value="Düzce"></option><option value="Edirne"></option><option value="Elazığ"></option><option value="Erzincan"></option><option value="Erzurum"></option><option value="Eskişehir"></option><option value="Gaziantep"></option><option value="Giresun"></option><option value="Gümüşhane"></option><option value="Hakkari"></option><option value="Hatay"></option><option value="Iğdır"></option><option value="Isparta"></option><option value="İstanbul"></option><option value="İzmir"></option><option value="Kahramanmaraş"></option><option value="Karabük"></option><option value="Karaman"></option><option value="Kars"></option><option value="Kastamonu"></option><option value="Kayseri"></option><option value="Kırıkkale"></option><option value="Kırklareli"></option><option value="Kırşehir"></option><option value="Kilis"></option><option value="Kocaeli"></option><option value="Konya"></option><option value="Kütahya"></option><option value="Malatya"></option><option value="Manisa"></option><option value="Mardin"></option><option value="Mersin"></option><option value="Muğla"></option><option value="Muş"></option><option value="Nevşehir"></option><option value="Niğde"></option><option value="Ordu"></option><option value="Osmaniye"></option><option value="Rize"></option><option value="Sakarya"></option><option value="Samsun"></option><option value="Şanlıurfa"></option><option value="Siirt"></option><option value="Sinop"></option><option value="Şırnak"></option><option value="Sivas"></option><option value="Tekirdağ"></option><option value="Tokat"></option><option value="Trabzon"></option><option value="Tunceli"></option><option value="Uşak"></option><option value="Van"></option><option value="Yalova"></option><option value="Yozgat"></option><option value="Zonguldak"></option>
+</datalist>
+<label>İstenen teslim tarihi (opsiyonel) <input type="date" id="rfq_desired_delivery_date"/></label>
+<label>Son Teklif Tarihi * <input type="datetime-local" id="rfq_deadline" required/></label>
 <div class="grid-2">
 <label>Fiyat önceliği <span class="muted" style="font-weight:400;">— en düşük fiyat ne kadar önemli?</span><input type="number" id="w_price" value="50" min="0" step="1"/></label>
 <label>Vade önceliği <span class="muted" style="font-weight:400;">— uzun ödeme vadesi ne kadar önemli?</span><input type="number" id="w_payment" value="20" min="0" step="1"/></label>
@@ -4651,12 +4700,20 @@ document.getElementById("forgot-form").onsubmit=async(e)=>{e.preventDefault();co
 document.getElementById("password").addEventListener("input",function(){TMUI.renderPasswordRules(document.getElementById("kobi-pw-rules"),this.value);});
 TMUI.renderPasswordRules(document.getElementById("kobi-pw-rules"),"");
 async function logout(){try{if(token)await api("/auth/logout",{method:"POST"});}catch(e){}token=null;localStorage.clear();document.getElementById("auth-view").hidden=false;document.getElementById("app-view").hidden=true;document.getElementById("userbar").innerHTML="";const em=document.getElementById("email");if(em)em.value="";const pw=document.getElementById("password");if(pw)pw.value="";const af=document.getElementById("auth-form");if(af)af.hidden=false;const ff=document.getElementById("forgot-form");if(ff)ff.hidden=true;const sf=document.getElementById("show-forgot");if(sf)sf.hidden=false;const tabs=document.querySelector("#auth-view .tabs");if(tabs)tabs.hidden=false;}
-function showApp(){document.getElementById("auth-view").hidden=true;document.getElementById("app-view").hidden=false;const sme=JSON.parse(localStorage.getItem("sme")||"{}");document.getElementById("userbar").innerHTML=`<span class="chip">KOBİ Paneli</span><span class="company">${escHtml(sme.company_name||"")}</span><button class="notif-bell" id="tm-notif-bell" aria-label="Bildirimler" onclick="toggleNotifications()" style="display:none"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/><path d="M10 21h4"/></svg><span id="notif-count"></span></button><button onclick="logout()">Çıkış</button>`;loadRfqs();loadSuppliers();loadNotifications();const accEmail=document.getElementById("account-email");if(accEmail)accEmail.textContent=sme.email||"";TMUI.initPush({api:api,buttonId:"sme-push-btn",statusId:"sme-push-status",subscribeUrl:"/notifications/push/subscribe",unsubscribeUrl:"/notifications/push/unsubscribe"});if(location.hash&&location.hash.startsWith("#rfq-"))setTimeout(()=>openKobiDeepLink("/kobi"+location.hash).catch(()=>{}),200)}
+function showApp(){document.getElementById("auth-view").hidden=true;document.getElementById("app-view").hidden=false;const sme=JSON.parse(localStorage.getItem("sme")||"{}");document.getElementById("userbar").innerHTML=`<span class="chip">KOBİ Paneli</span><span class="company">${escHtml(sme.company_name||"")}</span><button class="notif-bell" id="tm-notif-bell" aria-label="Bildirimler" onclick="toggleNotifications()"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/><path d="M10 21h4"/></svg><span id="notif-count"></span></button><button onclick="logout()">Çıkış</button>`;loadRfqs();loadSuppliers();loadNotifications();const accEmail=document.getElementById("account-email");if(accEmail)accEmail.textContent=sme.email||"";TMUI.initPush({api:api,buttonId:"sme-push-btn",statusId:"sme-push-status",subscribeUrl:"/notifications/push/subscribe",unsubscribeUrl:"/notifications/push/unsubscribe"});if(location.hash&&location.hash.startsWith("#rfq-"))setTimeout(()=>openKobiDeepLink("/kobi"+location.hash).catch(()=>{}),200)}
 document.querySelectorAll(".tab[data-view]").forEach(btn=>{btn.onclick=()=>{document.querySelectorAll(".tab[data-view]").forEach(b=>b.classList.remove("active"));btn.classList.add("active");const v=btn.dataset.view;document.getElementById("rfqs-view").hidden=v!=="rfqs";document.getElementById("suppliers-view").hidden=v!=="suppliers";document.getElementById("directory-view").hidden=v!=="directory";if(v==="directory")loadDirectory()}});
 function addItemRow(){const wrap=document.getElementById("items");const row=h("div",{class:"item-row"},h("input",{placeholder:"Ürün adı",class:"i-name"}),h("input",{type:"number",placeholder:"Miktar",class:"i-qty",step:"0.01"}),h("input",{placeholder:"Birim",class:"i-unit",value:"adet"}),h("button",{type:"button",class:"tm-del",onclick:()=>row.remove()},"×"));wrap.appendChild(row)}
 document.getElementById("add-item").onclick=addItemRow;addItemRow();
 document.getElementById("rfq_category").innerHTML = CATEGORIES.map(c => `<option value="${c.key}">${c.label}</option>`).join("");
 document.getElementById("sup_categories").innerHTML = CATEGORIES.map(c => `<label class="checkbox" style="margin:0;"><input type="checkbox" class="sup-cat" value="${c.key}"/> ${c.label}</label>`).join("");
+function initRfqFormDefaults(){const dl=document.getElementById("rfq_deadline");if(dl&&!dl.value&&window.TMTime){const d=TMTime.addDays(new Date(),2);dl.value=TMTime.toInputDateTime(d)}}
+function saveDeliveryPrefs(){try{const c=document.getElementById("rfq_delivery_city"),d=document.getElementById("rfq_delivery_district");if(c&&c.value.trim())localStorage.setItem("tmDeliveryCity",c.value.trim());if(d&&d.value.trim())localStorage.setItem("tmDeliveryDistrict",d.value.trim())}catch(e){}}
+function loadDeliveryPrefs(){try{const c=document.getElementById("rfq_delivery_city"),d=document.getElementById("rfq_delivery_district");if(c&&!c.value)c.value=localStorage.getItem("tmDeliveryCity")||"";if(d&&!d.value)d.value=localStorage.getItem("tmDeliveryDistrict")||""}catch(e){}}
+function hasRfqFormContent(){if(window.tmRfqFormDirty)return true;const t=document.getElementById("rfq_title"),d=document.getElementById("rfq_desc");if((t&&t.value.trim())||(d&&d.value.trim()))return true;return [...document.querySelectorAll("#items .item-row")].some(r=>{const n=r.querySelector(".i-name"),q=r.querySelector(".i-qty");return (n&&n.value.trim())||(q&&q.value.trim())})}
+document.getElementById("rfq_delivery_city").addEventListener("change",saveDeliveryPrefs);
+document.getElementById("rfq_delivery_district").addEventListener("change",saveDeliveryPrefs);
+document.getElementById("rfq-form").addEventListener("input",function(){window.tmRfqFormDirty=true});
+loadDeliveryPrefs();initRfqFormDefaults();
 
 const weightIds = ["w_price", "w_payment", "w_delivery", "w_shipping"];
 function updateWeightSummary() {
@@ -4677,24 +4734,20 @@ const RFQ_TEMPLATES = {
   ambalaj: { title: "Ambalaj Malzemeleri Siparişi", desc: "Paketleme için ambalaj ürünleri", category: "ambalaj", items: [["Koli", 100, "adet"], ["Streç Film", 10, "adet"]] },
   kuru_gida: { title: "Kuru Gıda Siparişi", desc: "Temel kuru gıda alımı", category: "kuru_gida", items: [["Mercimek", 50, "kg"], ["Pirinç", 50, "kg"], ["Makarna", 30, "kg"]] }
 };
-document.getElementById("rfq_template").addEventListener("change", function () {
+function applyRfqTemplate(t,mode){window.tmRfqFormDirty=true;if(mode!=="add"){document.getElementById("rfq_title").value=t.title;document.getElementById("rfq_desc").value=t.desc;document.getElementById("rfq_category").value=t.category;document.getElementById("items").innerHTML=""}t.items.forEach(it=>{addItemRow();const rows=document.querySelectorAll("#items .item-row");const r=rows[rows.length-1];r.querySelector(".i-name").value=it[0];r.querySelector(".i-qty").value=it[1];r.querySelector(".i-unit").value=it[2]})}
+document.getElementById("rfq_template").addEventListener("change", async function () {
   const t = RFQ_TEMPLATES[this.value];
-  if (!t) return;
-  document.getElementById("rfq_title").value = t.title;
-  document.getElementById("rfq_desc").value = t.desc;
-  document.getElementById("rfq_category").value = t.category;
-  document.getElementById("items").innerHTML = "";
-  t.items.forEach(it => {
-    addItemRow();
-    const rows = document.querySelectorAll(".item-row");
-    const r = rows[rows.length - 1];
-    r.querySelector(".i-name").value = it[0];
-    r.querySelector(".i-qty").value = it[1];
-    r.querySelector(".i-unit").value = it[2];
-  });
   this.value = "";
+  if (!t) return;
+  let mode="replace";
+  if(hasRfqFormContent()){
+    if(window.uiChoice){mode=await window.uiChoice("Formda zaten bilgi var. Şablonu mevcut listeye eklemek mi, formu şablonla değiştirmek mi istersiniz?",{title:"Dolu form",actions:[{value:"add",label:"Listeye Ekle"},{value:"replace",label:"Değiştir",primary:true},{value:"cancel",label:"Vazgeç"}]});}
+    else if(!confirm("Formdaki bilgiler şablonla değiştirilsin mi?")){mode="cancel";}else{mode="replace";}
+  }
+  if(!mode||mode==="cancel")return;
+  applyRfqTemplate(t,mode);
 });
-document.getElementById("rfq-form").onsubmit=async(e)=>{e.preventDefault();const items=[...document.querySelectorAll(".item-row")].map(r=>({product_name:r.querySelector(".i-name").value,quantity:parseFloat(r.querySelector(".i-qty").value),unit:r.querySelector(".i-unit").value||"adet"})).filter(i=>i.product_name&&i.quantity>0);if(!items.length){alert("En az bir ürün adı ve geçerli miktar girin.");return}const submitBtn=e.target.querySelector('button[type=submit]');TMUI.busy(submitBtn,true);const body={title:document.getElementById("rfq_title").value,description:document.getElementById("rfq_desc").value||null,category:document.getElementById("rfq_category").value,deadline:document.getElementById("rfq_deadline").value?new Date(document.getElementById("rfq_deadline").value).toISOString():null,weight_price:parseFloat(document.getElementById("w_price").value),weight_payment:parseFloat(document.getElementById("w_payment").value),weight_delivery:parseFloat(document.getElementById("w_delivery").value),weight_shipping:parseFloat(document.getElementById("w_shipping").value),items};try{await api("/rfqs",{method:"POST",body:JSON.stringify(body)});e.target.reset();document.getElementById("items").innerHTML="";addItemRow();loadRfqs();TMUI.busy(submitBtn,false)}catch(err){alert(err.message);TMUI.busy(submitBtn,false)}};
+document.getElementById("rfq-form").onsubmit=async(e)=>{e.preventDefault();saveDeliveryPrefs();const items=[...document.querySelectorAll(".item-row")].map(r=>({product_name:r.querySelector(".i-name").value,quantity:parseFloat(r.querySelector(".i-qty").value),unit:r.querySelector(".i-unit").value||"adet"})).filter(i=>i.product_name&&i.quantity>0);if(!items.length){alert("En az bir ürün adı ve geçerli miktar girin.");return}const deadlineValue=document.getElementById("rfq_deadline").value;if(!deadlineValue){alert("Son teklif tarihini seçin.");return}const deadlineDate=window.TMTime?TMTime.fromInputDateTime(deadlineValue):new Date(deadlineValue);if(!deadlineDate){alert("Son teklif tarihini kontrol edin.");return}const submitBtn=e.target.querySelector('button[type=submit]');TMUI.busy(submitBtn,true);const deliveryCity=document.getElementById("rfq_delivery_city").value.trim(),deliveryDistrict=document.getElementById("rfq_delivery_district").value.trim(),desired=document.getElementById("rfq_desired_delivery_date").value||null;const body={title:document.getElementById("rfq_title").value,description:document.getElementById("rfq_desc").value||null,category:document.getElementById("rfq_category").value,deadline:deadlineDate.toISOString(),delivery_city:deliveryCity,delivery_district:deliveryDistrict,desired_delivery_date:desired,weight_price:parseFloat(document.getElementById("w_price").value),weight_payment:parseFloat(document.getElementById("w_payment").value),weight_delivery:parseFloat(document.getElementById("w_delivery").value),weight_shipping:parseFloat(document.getElementById("w_shipping").value),items};try{await api("/rfqs",{method:"POST",body:JSON.stringify(body)});e.target.reset();window.tmRfqFormDirty=false;document.getElementById("items").innerHTML="";addItemRow();document.getElementById("rfq_delivery_city").value=deliveryCity;document.getElementById("rfq_delivery_district").value=deliveryDistrict;initRfqFormDefaults();loadRfqs();TMUI.busy(submitBtn,false)}catch(err){alert(err.message);TMUI.busy(submitBtn,false)}};
 function renderRfqList(){
   /* v0.24: eski "Detay →" etiketi "İncele" olarak yenilendi. */
   const list=document.getElementById("rfq-list");
@@ -4702,7 +4755,8 @@ function renderRfqList(){
   const status=document.getElementById("rfq-status-filter")?.value||"";
   const category=document.getElementById("rfq-category-filter")?.value||"";
   const days=document.getElementById("rfq-date-filter")?.value||"";
-  const activeCount = (r) => r.active_quote_count!==undefined ? r.active_quote_count : (r.quote_count||0);
+  /* Reddedilen teklif de gelmiş tekliftir; Genel Bakış toplamıyla aynı kural. */
+  const activeCount = (r) => r.quote_count||0;
   const filtered=allRfqs.filter(r=>{
     if(search && !((r.title||"")+" "+(r.description||"")).toLowerCase().includes(search)) return false;
     if(status==="decision"){ if(!(r.status==="open" && activeCount(r)>0)) return false; }
@@ -4744,7 +4798,7 @@ function renderRfqList(){
     const meta=h("div",{class:"tm-rfq-meta"});
     meta.appendChild(h("span",{},`${r.items.length} kalem`));
     meta.appendChild(h("span",{},"·"));
-    meta.appendChild(h("span",{},`${active} aktif teklif`));
+    meta.appendChild(h("span",{},`${active} teklif`));
     if(r.unread_messages) meta.appendChild(h("span",{class:"badge pending"},`${r.unread_messages} yeni mesaj`));
     if(r.rejected_quote_count) meta.appendChild(h("span",{class:"badge lost"},`${r.rejected_quote_count} reddedildi`));
     left.appendChild(meta);
@@ -4846,6 +4900,11 @@ async function openRfq(id) {
   detail.appendChild(h("button", { type: "button", id: "rfq-detail-close", class: "detail-back", onclick: () => closeRfqDetail() }, "← Listeye dön"));
   detail.appendChild(h("h2", {}, currentRfq.title));
   detail.appendChild(h("p", { class: "muted" }, "Kategori: " + (currentRfq.category_label || currentRfq.category || "Diğer") + (currentRfq.description ? " — " + currentRfq.description : "")));
+  const deliveryBits=[];
+  if(currentRfq.delivery_city||currentRfq.delivery_district)deliveryBits.push("Teslim yeri: "+[currentRfq.delivery_city,currentRfq.delivery_district].filter(Boolean).join(" / "));
+  if(currentRfq.desired_delivery_date)deliveryBits.push("İstenen teslim tarihi: "+TMTime.fmtDate(currentRfq.desired_delivery_date));
+  if(currentRfq.deadline)deliveryBits.push("Son teklif tarihi: "+TMTime.fmtDateTime(currentRfq.deadline));
+  if(deliveryBits.length)detail.appendChild(h("p", { class: "muted", id: "rfq-delivery-info" }, deliveryBits.join(" · ")));
 
   const itemsList = h("ul", {});
   currentRfq.items.forEach(i => itemsList.appendChild(h("li", {}, `${i.product_name} — ${i.quantity} ${i.unit}`)));
@@ -5130,8 +5189,8 @@ async function openRfq(id) {
       head.appendChild(h("div", { style: "font-size:21px;font-weight:800;color:#1d4ed8;white-space:nowrap;" }, s.total.toLocaleString("tr-TR") + " TL"));
       card.appendChild(head);
       const metaGrid = h("div", { style: "display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin:12px 0;" });
-      const dateText = q.created_at ? new Date(q.created_at).toLocaleString("tr-TR") : "-";
-      const validText = q.valid_until ? new Date(q.valid_until).toLocaleDateString("tr-TR") : "Belirtilmedi";
+      const dateText = q.created_at ? TMTime.fmtDateTime(q.created_at) : "-";
+      const validText = q.valid_until ? TMTime.fmtDate(q.valid_until) : "Belirtilmedi";
       [["Teslim", s.delivery_days + " gün"], ["Ödeme vadesi", s.payment_terms_days + " gün"], ["Nakliye", s.shipping_included ? "Fiyata dahil" : "Fiyata dahil değil"], ["Teklif geçerliliği", validText], ["Teklif tarihi", dateText]].forEach(([label, value]) => {
         const cell = h("div", { style: "background:#f8fafc;border:1px solid #e2e8f0;border-radius:9px;padding:7px 9px;" });
         cell.appendChild(h("div", { class: "muted", style: "font-size:11px;" }, label));
@@ -5372,9 +5431,9 @@ async function loadNotifications(){
   const count=document.getElementById("notif-count");
   try{
     const data=await api("/notifications");
-    if(count) count.textContent=data.unread?"("+data.unread+")":"";
+    if(count) count.textContent=data.unread?String(data.unread):"";
     const bell=document.getElementById("tm-notif-bell");
-    if(bell) bell.style.display=data.unread?"":"none";
+    if(bell){bell.style.display="";bell.setAttribute("aria-label",data.unread?`Bildirimler, ${data.unread} okunmamış`:"Bildirimler");bell.title=data.unread?`${data.unread} okunmamış bildirim`:"Bildirimler"}
     list.innerHTML="";
     if(!data.notifications.length) list.appendChild(h("p",{class:"muted"},"Henüz bildiriminiz yok."));
     data.notifications.forEach(n=>{
@@ -5382,7 +5441,7 @@ async function loadNotifications(){
       const left=h("div",{});
       left.appendChild(h("strong",{},(n.read?"":"● ")+n.title));
       left.appendChild(h("div",{class:"muted"},n.body));
-      const when=n.created_at?new Date(n.created_at).toLocaleString("tr-TR"):"";
+      const when=n.created_at?TMTime.fmtDateTime(n.created_at):"";
       left.appendChild(h("div",{class:"muted"},when));
       row.appendChild(left);
       if (parseKobiDeepLink(n.link)) {
@@ -5505,7 +5564,7 @@ async function openDirectoryInvite(s){
       const row=h("div",{style:"display:flex;justify-content:space-between;gap:10px;align-items:center;border:1px solid #e2e8f0;border-radius:10px;padding:10px;background:#f8fafc;"});
       const left=h("div",{});
       left.appendChild(h("strong",{},r.title));
-      if(r.deadline) left.appendChild(h("div",{class:"muted"},"Son teklif: "+new Date(r.deadline).toLocaleString("tr-TR")));
+      if(r.deadline) left.appendChild(h("div",{class:"muted"},"Son teklif: "+TMTime.fmtDateTime(r.deadline)));
       row.appendChild(left);
       if(invited){ row.appendChild(h("span",{class:"badge pending"},"Davet edildi")); }
       else {
@@ -5564,7 +5623,7 @@ async function loadRfqConversations(rfqId, listEl, threadEl) {
       } else {
         left.appendChild(h("div", { class: "muted" }, "Henüz mesaj yok."));
       }
-      if (c.last_message_at) left.appendChild(h("div", { class: "muted", style: "font-size:11px;" }, new Date(c.last_message_at).toLocaleString("tr-TR")));
+      if (c.last_message_at) left.appendChild(h("div", { class: "muted", style: "font-size:11px;" }, TMTime.fmtDateTime(c.last_message_at)));
       const btn = h("button", { type: "button" }, c.last_message ? "Sohbeti Aç" : "Mesaj Gönder");
       btn.dataset.convSupplier = String(c.supplier_id);
       btn.dataset.convName = c.supplier_name;
@@ -5587,7 +5646,7 @@ async function openSmeConversation(rfqId, supplierId, supplierName, listEl, thre
       const mine = m.sender === "sme";
       const bubble = h("div", { style: `margin:6px 0;padding:9px 12px;border-radius:12px;max-width:85%;white-space:pre-wrap;background:${mine ? "#dbeafe" : "#ffffff"};border:1px solid #e2e8f0;margin-left:${mine ? "auto" : "0"};` }, m.body);
       thread.appendChild(bubble);
-      thread.appendChild(h("div", { class: "muted", style: `font-size:11px;text-align:${mine ? "right" : "left"};` }, (mine ? "Siz" : supplierName) + " · " + new Date(m.created_at).toLocaleString("tr-TR")));
+      thread.appendChild(h("div", { class: "muted", style: `font-size:11px;text-align:${mine ? "right" : "left"};` }, (mine ? "Siz" : supplierName) + " · " + TMTime.fmtDateTime(m.created_at)));
     });
     threadEl.appendChild(thread);
     const input = h("textarea", { placeholder: "Mesajınızı yazın...", style: "min-height:70px;" });
@@ -5617,8 +5676,7 @@ function csvCell(value) {
 }
 function reportDate(value) {
   if (!value) return "Belirtilmedi";
-  const d = new Date(value);
-  return isNaN(d.getTime()) ? String(value) : d.toLocaleString("tr-TR");
+  return TMTime.fmtDateTime(value) || String(value);
 }
 function reportMoney(value) {
   return Number(value || 0).toLocaleString("tr-TR", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " TL";
@@ -5653,7 +5711,7 @@ function openComparisonReport(id) {
       const statusText = rfq.status === "awarded"
         ? "Kazanan seçildi" + (winnerName ? " — " + e(winnerName) : "")
         : "Açık";
-      const created = new Date().toLocaleString("tr-TR");
+      const created = TMTime.fmtDateTime(new Date());
       const scoreRows = scores.map((s, i) => {
         const q = quoteById[s.quote_id] || {};
         const isWinner = !!(rfq.award && rfq.award.quote_id === s.quote_id);
@@ -5793,7 +5851,7 @@ function openOrderForm(id) {
       }).join("");
       const total = items.reduce((sum, it) => { const qi = qiByItem[it.id]; return sum + (qi ? Number(qi.unit_price) * it.quantity : 0); }, 0);
       const now = new Date();
-      const created = now.toLocaleString("tr-TR");
+      const created = TMTime.fmtDateTime(now);
       const orderNo = "TM-" + rfq.id + "-" + now.getFullYear() + String(now.getMonth() + 1).padStart(2, "0") + String(now.getDate()).padStart(2, "0");
       const html = `<!doctype html>
 <html lang="tr">
@@ -5921,7 +5979,7 @@ async function exportRfqCsv(id) {
     ["Talep", rfq.title],
     ["KOBİ", sme.company_name || ""],
     ["Kategori", rfq.category_label || rfq.category || ""],
-    ["Rapor tarihi", new Date().toLocaleString("tr-TR")],
+    ["Rapor tarihi", TMTime.fmtDateTime(new Date())],
     ["Puanlama ağırlıkları", "Fiyat " + (weights.price || "") + ", Vade " + (weights.payment || "") + ", Teslim " + (weights.delivery || "") + ", Nakliye " + (weights.shipping || "")],
     []
   ];
@@ -6452,6 +6510,7 @@ main { max-width: 760px; }
 <h2 id="title"></h2>
 <p id="desc"></p>
 <p id="deadline" class="muted"></p>
+<p id="delivery-info" class="muted"></p>
 <hr/>
 <form id="quote-form">
 <h3>Kalem Fiyatları (KDV Hariç, Birim Fiyat)</h3>
@@ -6540,7 +6599,7 @@ function tmStatusCard(info, existing){
     if(existing.total!=null) addRow("Toplam (KDV hariç)", Number(existing.total).toLocaleString("tr-TR",{minimumFractionDigits:2,maximumFractionDigits:2})+" TL");
     if(existing.payment_terms_days!=null) addRow("Ödeme vadesi", existing.payment_terms_days+" gün");
     if(existing.delivery_days!=null) addRow("Teslim süresi", existing.delivery_days+" gün");
-    if(existing.created_at){ const d=new Date(existing.created_at); if(!isNaN(d.getTime())) addRow("Gönderim tarihi", d.toLocaleString("tr-TR")); }
+      if(existing.created_at){ const text=TMTime.fmtDateTime(existing.created_at); if(text) addRow("Gönderim tarihi", text); }
     card.appendChild(meta);
   }
   if(status==="submitted_pending" && info.can_edit){
@@ -6616,7 +6675,12 @@ document.querySelectorAll("#payment-chips .tm-pay-chip").forEach(function(btn){
     document.getElementById("form-view").hidden=false;
     document.getElementById("title").textContent=(info.buyer_name||"Alıcı firma")+" sizden fiyat istiyor";
     document.getElementById("desc").textContent=info.rfq.title+(info.rfq.category_label?" · Kategori: "+info.rfq.category_label:"")+(info.rfq.description?" — "+info.rfq.description:"");
-    if(info.rfq.deadline){const dt=new Date(info.rfq.deadline);document.getElementById("deadline").textContent="Son teklif tarihi: "+dt.toLocaleString("tr-TR")}
+    if(info.rfq.deadline){document.getElementById("deadline").textContent="Son teklif tarihi: "+TMTime.fmtDateTime(info.rfq.deadline)}
+    const deliveryBits=[];
+    if(info.rfq.delivery_city||info.rfq.delivery_district)deliveryBits.push("Teslim yeri: "+[info.rfq.delivery_city,info.rfq.delivery_district].filter(Boolean).join(" / "));
+    if(info.rfq.desired_delivery_date)deliveryBits.push("İstenen teslim tarihi: "+TMTime.fmtDate(info.rfq.desired_delivery_date));
+    const deliveryInfo=document.getElementById("delivery-info");
+    if(deliveryInfo){deliveryInfo.textContent=deliveryBits.join(" · ");deliveryInfo.hidden=!deliveryBits.length}
     const aiExamples={sebze_meyve:"domates 42 TL, salatalık 25 TL, vade 30 gün, teslim 2 gün",et_tavuk:"tavuk göğüs 180 TL, vade 30 gün, teslim 2 gün",sut_urunleri:"süt 28 TL, yoğurt 65 TL, vade 30 gün",temizlik:"temizlik deterjanı 180 TL, vade 30 gün",ambalaj:"koli 42 TL, streç film 180 TL, vade 30 gün, teslim 2 gün",kuru_gida:"un çuvalı 780 TL, vade 30 gün",icecek:"içecek koli 240 TL, vade 30 gün",diger:"ürün fiyatı 100 TL, vade 30 gün, teslim 2 gün"};
     const aiTextEl=document.getElementById("ai-quote-text");
     if(aiTextEl) aiTextEl.placeholder="Örn: "+(aiExamples[info.rfq.category]||aiExamples.diger);
@@ -6632,7 +6696,7 @@ document.querySelectorAll("#payment-chips .tm-pay-chip").forEach(function(btn){
       if(shipSel) shipSel.value=shipType;
       syncMagicShipping();
       if(shipType==="excluded_priced"){ const sc=document.getElementById("shipping_cost_try"); if(sc && existing.shipping_cost_try!=null) sc.value=String(existing.shipping_cost_try); }
-      if(existing.valid_until){const vd=new Date(existing.valid_until);if(!isNaN(vd))document.getElementById("valid_until").value=vd.getFullYear()+"-"+String(vd.getMonth()+1).padStart(2,"0")+"-"+String(vd.getDate()).padStart(2,"0")}
+      if(existing.valid_until){const value=TMTime.toInputDate(existing.valid_until);if(value)document.getElementById("valid_until").value=value}
       document.getElementById("notes").value=existing.notes||"";
       const stickyBtnLabel=document.getElementById("tm-sticky-submit");
       if(stickyBtnLabel) stickyBtnLabel.textContent="Teklifi Güncelle";
@@ -6718,7 +6782,8 @@ document.querySelectorAll("#payment-chips .tm-pay-chip").forEach(function(btn){
         if(!(Number(shipCost)>0)){ alert("Nakliye tutarı sıfırdan büyük olmalıdır."); return; }
       }
       const validDate=document.getElementById("valid_until").value;
-      const validUntil=validDate?new Date(validDate+"T23:59:59").toISOString():null;
+      const validUntilDate=validDate?TMTime.fromInputDateTime(validDate+"T23:59"):null;
+      const validUntil=validUntilDate?validUntilDate.toISOString():null;
       let pay;
       try{ pay=window.TMPayment?window.TMPayment.readPayment("payment_type","payment_terms_days","payment_schedule_text"):{payment_type:"single_term",payment_terms_days:parseInt(document.getElementById("payment_terms_days").value,10),payment_schedule:null}; }
       catch(err){ alert(err.message); return; }
@@ -6776,7 +6841,7 @@ document.querySelectorAll("#payment-chips .tm-pay-chip").forEach(function(btn){
         const meta=document.createElement("div");
         meta.className="muted";
         meta.style.cssText=`font-size:11px;text-align:${mine?"right":"left"};`;
-        meta.textContent=(mine?"Siz":"KOBİ")+" · "+new Date(m.created_at).toLocaleString("tr-TR");
+      meta.textContent=(mine?"Siz":"KOBİ")+" · "+TMTime.fmtDateTime(m.created_at);
         wrap.appendChild(bubble); wrap.appendChild(meta); threadEl.appendChild(wrap);
       });
       if(location.hash==="#messages") msgView.scrollIntoView({behavior:"smooth"});
@@ -7284,7 +7349,7 @@ async function loadPanel() {
       const badgeClass = q.status === "rejected" ? "expired" : q.status;
       const reason = q.status === "rejected" && q.rejection_reason ? `<div class="muted">Neden: ${esc(q.rejection_reason)}</div>` : "";
       const buyerContact = q.buyer_email ? `<div class="muted">Alıcı: ${esc(q.buyer_email)}</div>` : "";
-      const validText = q.valid_until ? new Date(q.valid_until).toLocaleDateString("tr-TR") : "-";
+      const validText = q.valid_until ? TMTime.fmtDate(q.valid_until) : "-";
       html += `<tr><td>${esc(q.rfq_title)}</td><td>${esc(q.sme_name)}${buyerContact}</td><td>${q.total.toLocaleString("tr-TR")} TL</td><td>${q.payment_terms_days} gün</td><td>${q.delivery_days} gün</td><td>${esc(validText)}</td><td><span class="badge ${badgeClass}">${st}</span>${reason}</td></tr>`;
     });
     html += "</tbody></table>";
@@ -7305,7 +7370,7 @@ async function loadSupplierNotifications(){
       const left=document.createElement("div");
       const title=document.createElement("strong"); title.textContent=(n.read?"":"● ")+n.title; left.appendChild(title);
       const body=document.createElement("div"); body.className="muted"; body.textContent=n.body; left.appendChild(body);
-      const dt=document.createElement("div"); dt.className="muted"; dt.textContent=n.created_at?new Date(n.created_at).toLocaleString("tr-TR"):""; left.appendChild(dt);
+      const dt=document.createElement("div"); dt.className="muted"; dt.textContent=n.created_at?TMTime.fmtDateTime(n.created_at):""; left.appendChild(dt);
       row.appendChild(left);
       const right=document.createElement("div");
       if(n.link && n.link.startsWith("/teklif/")){const a=document.createElement("a"); a.className="btn"; a.href=n.link; a.textContent="Teklifi Gör"; a.style.marginRight="6px"; right.appendChild(a)}
@@ -7462,6 +7527,7 @@ UI_JS = r"""(function () {
   .tm-modal-actions{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;}
   .tm-modal button{font-family:inherit;border:0;border-radius:10px;padding:10px 16px;font-size:14px;font-weight:600;cursor:pointer;}
   .tm-modal button.tm-cancel{background:#e2e8f0;color:#334155;}
+  .tm-modal button.tm-secondary{background:#e2e8f0;color:#334155;}
   .tm-modal button.tm-ok{background:#2563eb;color:#fff;}
   .tm-modal button.tm-danger{background:#dc2626;color:#fff;}
   .tm-pw-wrap{position:relative;}
@@ -7535,16 +7601,32 @@ UI_JS = r"""(function () {
       }
       const actions = document.createElement("div");
       actions.className = "tm-modal-actions";
-      const cancel = document.createElement("button");
-      cancel.type = "button";
-      cancel.className = "tm-cancel";
-      cancel.textContent = opts.cancelText || "Vazgeç";
-      const ok = document.createElement("button");
-      ok.type = "button";
-      ok.className = "tm-ok" + (opts.danger ? " tm-danger" : "");
-      ok.textContent = opts.confirmText || "Tamam";
-      actions.appendChild(cancel);
-      actions.appendChild(ok);
+      let cancel = null;
+      let ok = null;
+      if (Array.isArray(opts.actions) && opts.actions.length) {
+        opts.actions.forEach((action) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = action.value === "cancel" ? "tm-cancel" : (action.primary ? "tm-ok" : "tm-secondary");
+          btn.textContent = action.label || String(action.value || "Tamam");
+          btn.addEventListener("click", () => close(action.value));
+          actions.appendChild(btn);
+          if (action.value === "cancel") cancel = btn;
+          if (action.primary) ok = btn;
+          if (!ok && action.value !== "cancel") ok = btn;
+        });
+      } else {
+        cancel = document.createElement("button");
+        cancel.type = "button";
+        cancel.className = "tm-cancel";
+        cancel.textContent = opts.cancelText || "Vazgeç";
+        ok = document.createElement("button");
+        ok.type = "button";
+        ok.className = "tm-ok" + (opts.danger ? " tm-danger" : "");
+        ok.textContent = opts.confirmText || "Tamam";
+        actions.appendChild(cancel);
+        actions.appendChild(ok);
+      }
       modal.appendChild(actions);
       backdrop.appendChild(modal);
       document.body.appendChild(backdrop);
@@ -7560,12 +7642,12 @@ UI_JS = r"""(function () {
         resolve(value);
       }
       function onKey(e) {
-        if (e.key === "Escape") { e.preventDefault(); close(opts.input ? null : false); }
+        if (e.key === "Escape") { e.preventDefault(); close(opts.input ? null : (Array.isArray(opts.actions) ? "cancel" : false)); }
         else if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); ok.click(); }
       }
-      cancel.addEventListener("click", () => close(opts.input ? null : false));
-      ok.addEventListener("click", () => close(opts.input ? input.value : true));
-      backdrop.addEventListener("mousedown", (e) => { if (e.target === backdrop) close(opts.input ? null : false); });
+      if (cancel && !Array.isArray(opts.actions)) cancel.addEventListener("click", () => close(opts.input ? null : false));
+      if (ok && (!Array.isArray(opts.actions))) ok.addEventListener("click", () => close(opts.input ? input.value : true));
+      backdrop.addEventListener("mousedown", (e) => { if (e.target === backdrop) close(opts.input ? null : (Array.isArray(opts.actions) ? "cancel" : false)); });
       document.addEventListener("keydown", onKey);
       setTimeout(() => { if (input) { input.focus(); input.select(); } else ok.focus(); }, 0);
     });
@@ -7575,6 +7657,9 @@ UI_JS = r"""(function () {
   };
   window.uiPrompt = function (message, defaultValue = "", opts = {}) {
     return openModal({ title: opts.title || "Bilgi", message, confirmText: opts.confirmText || "Tamam", cancelText: opts.cancelText || "Vazgeç", danger: !!opts.danger, input: true, defaultValue, placeholder: opts.placeholder || "" });
+  };
+  window.uiChoice = function (message, opts = {}) {
+    return openModal({ title: opts.title || "Seçim", message, input: false, actions: opts.actions || [] });
   };
 
   function enhancePasswordInputs(root) {
@@ -8134,9 +8219,7 @@ td.nowrap{white-space:nowrap}
     return new Date(/[zZ]$|[+-]\d\d:\d\d$/.test(s) ? s : s + "Z");
   }
   function fmtDate(iso) {
-    var d = parseUtc(iso);
-    if (!d || isNaN(d.getTime())) return "—";
-    return d.toLocaleString("tr-TR", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
+    return window.TMTime ? (TMTime.fmtDateTime(iso) || "—") : "—";
   }
   function actionLabel(a) {
     return ({
@@ -9818,6 +9901,7 @@ class AiRfqItemOut(BaseModel):
     unit: Optional[str] = None
     confidence: str = "low"
     source_excerpt: Optional[str] = None
+    unparsed_note: Optional[str] = None
 
 
 class AiRfqDraftOut(BaseModel):
@@ -9835,6 +9919,7 @@ class AiQuoteItemOut(BaseModel):
     is_unavailable: bool = False
     confidence: str
     matched_excerpt: Optional[str] = None
+    unparsed_note: Optional[str] = None
 
 
 class AiQuoteDraftOut(BaseModel):
@@ -10017,6 +10102,9 @@ def _ai_iso_or_none(value):
         return None
     try:
         dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            # AI'ın saat dilimsiz takvim önerisi Türkiye yerel saati kabul edilir.
+            dt = dt.replace(tzinfo=EUROPE_ISTANBUL)
         return dt.isoformat()
     except Exception:
         return None
@@ -10046,6 +10134,7 @@ def _ai_normalize_rfq(data: dict) -> dict:
     if not deadline and not any("Son teklif tarihi" in w for w in warnings):
         warnings.append("Son teklif tarihi metinde belirtilmedi, lütfen seçin.")
     items = []
+    unparsed_notes = 0
     raw_items = data.get("items")
     if not isinstance(raw_items, list):
         raw_items = []
@@ -10071,13 +10160,19 @@ def _ai_normalize_rfq(data: dict) -> dict:
         else:
             warnings.append(f"{name}: miktar belirtilmedi; lütfen kontrol edin.")
         unit = _ai_clean_str(raw.get("unit"), 32)
+        unparsed_note = _ai_clean_str(raw.get("unparsed_note"), 240)
+        if unparsed_note:
+            unparsed_notes += 1
         items.append({
             "product_name": name,
             "quantity": qty,
             "unit": unit,
             "confidence": _ai_confidence(raw.get("confidence")),
             "source_excerpt": _ai_clean_str(raw.get("source_excerpt"), 240),
+            "unparsed_note": unparsed_note,
         })
+    if unparsed_notes:
+        warnings.append("Bazı ifadeleri tam anlayamadım; satır altındaki notları kontrol edin.")
     if len(raw_items) > 100:
         warnings.append("AI yanıtındaki fazla ürün satırları kırpıldı; lütfen listeyi kontrol edin.")
     return {"title_suggestion": title, "category_suggestion": category,
@@ -10095,6 +10190,7 @@ def _ai_normalize_quote(data: dict, rfq_items: list) -> dict:
     allowed = {it.id: it for it in rfq_items}
     seen = set()
     out_items = []
+    unparsed_notes = 0
     raw_items = data.get("items")
     if not isinstance(raw_items, list):
         raw_items = []
@@ -10128,12 +10224,18 @@ def _ai_normalize_quote(data: dict, rfq_items: list) -> dict:
                 warnings.append(f"{allowed[rid].product_name}: birim fiyat okunamadı; lütfen kontrol edin.")
         else:
             warnings.append(f"{allowed[rid].product_name}: birim fiyat bulunamadı; lütfen girin.")
+        unparsed_note = _ai_clean_str(raw.get("unparsed_note"), 240)
+        if unparsed_note:
+            unparsed_notes += 1
         out_items.append({
             "rfq_item_id": rid, "unit_price": price,
             "is_unavailable": unavailable,
             "confidence": _ai_confidence(raw.get("confidence")),
             "matched_excerpt": _ai_clean_str(raw.get("matched_excerpt"), 240),
+            "unparsed_note": unparsed_note,
         })
+    if unparsed_notes:
+        warnings.append("Bazı ifadeleri tam anlayamadım; satır altındaki notları kontrol edin.")
     def _terms(value):
         v = _ai_int_or_none(value)
         if v is None:
@@ -10247,12 +10349,12 @@ def ai_draft_rfq(raw_text: Optional[str] = Form(None), image: Optional[UploadFil
                  audio: Optional[UploadFile] = File(None),
                  sme: Sme = Depends(get_current_sme), db: Session = Depends(get_db)):
     if not _ai_runtime_enabled():
-        raise HTTPException(status_code=503, detail="AI özelliği şu an aktif değil")
+        raise HTTPException(status_code=503, detail="Yapay zekâ şu anda kullanılamıyor. Lütfen sonra tekrar deneyin.")
     parsed = _ai_parse_form_input(raw_text, image, audio)
     try:
         provider = make_provider(AI_PROVIDER, AI_API_KEY, AI_MODEL, AI_TIMEOUT_SECONDS)
     except Exception:
-        raise HTTPException(status_code=503, detail="AI özelliği şu an aktif değil")
+        raise HTTPException(status_code=503, detail="Yapay zekâ şu anda kullanılamıyor. Lütfen sonra tekrar deneyin.")
     now = utcnow()
     month_start, day_start = _ai_period_starts(now)
     monthly = _ai_count(db, month_start)
@@ -10260,7 +10362,7 @@ def ai_draft_rfq(raw_text: Optional[str] = Form(None), image: Optional[UploadFil
     if _ai_quota_exceeded(monthly, daily, AI_MONTHLY_CALL_LIMIT, AI_DAILY_LIMIT_PER_SME):
         _ai_log(db, "rfq_draft", provider.name, provider.model, parsed["input_type"],
                 "quota_exceeded", 0, sme_id=sme.id)
-        raise HTTPException(status_code=429, detail="AI kullanım limitine ulaşıldı. Lütfen daha sonra tekrar deneyin.")
+        raise HTTPException(status_code=429, detail="Bugünkü yapay zekâ hakkınız doldu. Lütfen daha sonra tekrar deneyin.")
     started = time.monotonic()
     try:
         data = provider.extract_rfq_draft(
@@ -10269,27 +10371,33 @@ def ai_draft_rfq(raw_text: Optional[str] = Form(None), image: Optional[UploadFil
     except AIProviderTimeout:
         latency = int((time.monotonic() - started) * 1000)
         _ai_log(db, "rfq_draft", provider.name, provider.model, parsed["input_type"], "error", latency, sme_id=sme.id)
-        raise HTTPException(status_code=502, detail="AI şu anda yanıt vermiyor, lütfen biraz sonra tekrar deneyin.")
+        raise HTTPException(status_code=502, detail="Yapay zekâ biraz uzun sürdü; lütfen biraz sonra tekrar deneyin.")
     except AIInvalidJSON:
         latency = int((time.monotonic() - started) * 1000)
         _ai_log(db, "rfq_draft", provider.name, provider.model, parsed["input_type"], "error", latency, sme_id=sme.id)
-        raise HTTPException(status_code=502, detail="AI yanıtı geçerli değil, lütfen tekrar deneyin.")
+        raise HTTPException(status_code=502, detail="Yapay zekâdan anlaşılır bir yanıt alamadık. Lütfen tekrar deneyin.")
     except AIInvalidOutput:
         latency = int((time.monotonic() - started) * 1000)
         _ai_log(db, "rfq_draft", provider.name, provider.model, parsed["input_type"], "invalid_output", latency, sme_id=sme.id)
-        raise HTTPException(status_code=502, detail="AI yanıtı işlenemedi, lütfen tekrar deneyin.")
+        raise HTTPException(status_code=502, detail="Yapay zekâdan anlaşılır bir yanıt alamadık. Lütfen tekrar deneyin.")
     except AIExtractorError:
         latency = int((time.monotonic() - started) * 1000)
         _ai_log(db, "rfq_draft", provider.name, provider.model, parsed["input_type"], "error", latency, sme_id=sme.id)
-        raise HTTPException(status_code=502, detail="AI yanıtı alınamadı, lütfen tekrar deneyin.")
+        raise HTTPException(status_code=502, detail="Yapay zekâya şu anda ulaşamadık. Lütfen biraz sonra tekrar deneyin.")
     except Exception:
         latency = int((time.monotonic() - started) * 1000)
         _ai_log(db, "rfq_draft", provider.name, provider.model, parsed["input_type"], "error", latency, sme_id=sme.id)
-        raise HTTPException(status_code=502, detail="AI yanıtı alınamadı, lütfen tekrar deneyin.")
+        raise HTTPException(status_code=502, detail="Yapay zekâya şu anda ulaşamadık. Lütfen biraz sonra tekrar deneyin.")
     latency = int((time.monotonic() - started) * 1000)
     if not isinstance(data, dict):
         _ai_log(db, "rfq_draft", provider.name, provider.model, parsed["input_type"], "invalid_output", latency, sme_id=sme.id)
-        raise HTTPException(status_code=502, detail="AI yanıtı işlenemedi, lütfen tekrar deneyin.")
+        raise HTTPException(status_code=502, detail="Yapay zekâdan anlaşılır bir yanıt alamadık. Lütfen tekrar deneyin.")
+    relative_deadline = resolve_relative_deadline(parsed["text"])
+    if relative_deadline:
+        # Göreli tarih AI'dan değil, Europe/Istanbul bugününe göre burada hesaplanır.
+        data["deadline_suggestion_iso"] = datetime(
+            relative_deadline.year, relative_deadline.month, relative_deadline.day,
+            23, 59, tzinfo=EUROPE_ISTANBUL).isoformat()
     norm = _ai_normalize_rfq(data)
     usage = getattr(provider, "last_usage", None) or {}
     remaining = max(0, AI_DAILY_LIMIT_PER_SME - (daily + 1))
@@ -10303,7 +10411,7 @@ def ai_draft_quote(token: str, raw_text: Optional[str] = Form(None), image: Opti
                    audio: Optional[UploadFile] = File(None),
                    db: Session = Depends(get_db)):
     if not _ai_runtime_enabled():
-        raise HTTPException(status_code=503, detail="AI özelliği şu an aktif değil")
+        raise HTTPException(status_code=503, detail="Yapay zekâ şu anda kullanılamıyor. Lütfen sonra tekrar deneyin.")
     link = db.query(MagicLink).filter(MagicLink.token == token).first()
     if not link:
         raise HTTPException(status_code=404, detail="Geçersiz link")
@@ -10320,7 +10428,7 @@ def ai_draft_quote(token: str, raw_text: Optional[str] = Form(None), image: Opti
     try:
         provider = make_provider(AI_PROVIDER, AI_API_KEY, AI_MODEL, AI_TIMEOUT_SECONDS)
     except Exception:
-        raise HTTPException(status_code=503, detail="AI özelliği şu an aktif değil")
+        raise HTTPException(status_code=503, detail="Yapay zekâ şu anda kullanılamıyor. Lütfen sonra tekrar deneyin.")
     now = utcnow()
     month_start, day_start = _ai_period_starts(now)
     monthly = _ai_count(db, month_start)
@@ -10328,7 +10436,7 @@ def ai_draft_quote(token: str, raw_text: Optional[str] = Form(None), image: Opti
     if _ai_quota_exceeded(monthly, daily, AI_MONTHLY_CALL_LIMIT, AI_DAILY_LIMIT_PER_MAGIC_LINK):
         _ai_log(db, "quote_draft", provider.name, provider.model, parsed["input_type"],
                 "quota_exceeded", 0, sme_id=rfq.sme_id, magic_link_id=link.id)
-        raise HTTPException(status_code=429, detail="AI kullanım limitine ulaşıldı. Lütfen daha sonra tekrar deneyin.")
+        raise HTTPException(status_code=429, detail="Bugünkü yapay zekâ hakkınız doldu. Lütfen daha sonra tekrar deneyin.")
     rfq_items = db.query(RfqItem).filter(RfqItem.rfq_id == rfq.id).all()
     safe_items = [{"id": it.id, "product_name": it.product_name, "quantity": it.quantity, "unit": it.unit}
                   for it in rfq_items]
@@ -10341,32 +10449,32 @@ def ai_draft_quote(token: str, raw_text: Optional[str] = Form(None), image: Opti
         latency = int((time.monotonic() - started) * 1000)
         _ai_log(db, "quote_draft", provider.name, provider.model, parsed["input_type"], "error", latency,
                 sme_id=rfq.sme_id, magic_link_id=link.id)
-        raise HTTPException(status_code=502, detail="AI şu anda yanıt vermiyor, lütfen biraz sonra tekrar deneyin.")
+        raise HTTPException(status_code=502, detail="Yapay zekâ biraz uzun sürdü; lütfen biraz sonra tekrar deneyin.")
     except AIInvalidJSON:
         latency = int((time.monotonic() - started) * 1000)
         _ai_log(db, "quote_draft", provider.name, provider.model, parsed["input_type"], "error", latency,
                 sme_id=rfq.sme_id, magic_link_id=link.id)
-        raise HTTPException(status_code=502, detail="AI yanıtı geçerli değil, lütfen tekrar deneyin.")
+        raise HTTPException(status_code=502, detail="Yapay zekâdan anlaşılır bir yanıt alamadık. Lütfen tekrar deneyin.")
     except AIInvalidOutput:
         latency = int((time.monotonic() - started) * 1000)
         _ai_log(db, "quote_draft", provider.name, provider.model, parsed["input_type"], "invalid_output", latency,
                 sme_id=rfq.sme_id, magic_link_id=link.id)
-        raise HTTPException(status_code=502, detail="AI yanıtı işlenemedi, lütfen tekrar deneyin.")
+        raise HTTPException(status_code=502, detail="Yapay zekâdan anlaşılır bir yanıt alamadık. Lütfen tekrar deneyin.")
     except AIExtractorError:
         latency = int((time.monotonic() - started) * 1000)
         _ai_log(db, "quote_draft", provider.name, provider.model, parsed["input_type"], "error", latency,
                 sme_id=rfq.sme_id, magic_link_id=link.id)
-        raise HTTPException(status_code=502, detail="AI yanıtı alınamadı, lütfen tekrar deneyin.")
+        raise HTTPException(status_code=502, detail="Yapay zekâya şu anda ulaşamadık. Lütfen biraz sonra tekrar deneyin.")
     except Exception:
         latency = int((time.monotonic() - started) * 1000)
         _ai_log(db, "quote_draft", provider.name, provider.model, parsed["input_type"], "error", latency,
                 sme_id=rfq.sme_id, magic_link_id=link.id)
-        raise HTTPException(status_code=502, detail="AI yanıtı alınamadı, lütfen tekrar deneyin.")
+        raise HTTPException(status_code=502, detail="Yapay zekâya şu anda ulaşamadık. Lütfen biraz sonra tekrar deneyin.")
     latency = int((time.monotonic() - started) * 1000)
     if not isinstance(data, dict):
         _ai_log(db, "quote_draft", provider.name, provider.model, parsed["input_type"], "invalid_output", latency,
                 sme_id=rfq.sme_id, magic_link_id=link.id)
-        raise HTTPException(status_code=502, detail="AI yanıtı işlenemedi, lütfen tekrar deneyin.")
+        raise HTTPException(status_code=502, detail="Yapay zekâdan anlaşılır bir yanıt alamadık. Lütfen tekrar deneyin.")
     norm = _ai_normalize_quote(data, rfq_items)
     usage = getattr(provider, "last_usage", None) or {}
     remaining = max(0, AI_DAILY_LIMIT_PER_MAGIC_LINK - (daily + 1))
@@ -10985,7 +11093,7 @@ def patron_summary(rfq_id: int, monthly_cost_pct: str = "4.00",
     summary_text = None
     rate_tr = _v023_rate_tr(rate)
     if eligible:
-        date_txt = (utcnow() + timedelta(hours=3)).strftime("%d.%m.%Y")
+        date_txt = _istanbul_text(utcnow(), "%d.%m.%Y")
         lines = [
             f"{rfq.title} Satın Alma Özeti",
             f"Tarih: {date_txt} · Aylık %{rate_tr} finansman maliyeti varsayımıyla (KDV hariç TL).",
@@ -11190,6 +11298,14 @@ INDEX_HTML = apply_kobi_ui(INDEX_HTML)
 INDEX_HTML = apply_kobi_ai(INDEX_HTML)
 INDEX_HTML = apply_kobi_v2(INDEX_HTML)
 SUPPLIER_HTML = apply_supplier_ai(SUPPLIER_HTML)
+
+# v0.26.4 — bütün sayfalar aynı Europe/Istanbul saat yardımcısını kullanır.
+for _tm_name in (
+    "LANDING_HTML", "INDEX_HTML", "SUPPLIER_HTML", "SUPPLIER_PORTAL_HTML",
+    "HESAPLA_HTML", "ADMIN_HTML", "KVKK_HTML", "PRIVACY_HTML", "TERMS_HTML",
+    "RESET_HTML", "OFFLINE_HTML",
+):
+    globals()[_tm_name] = apply_time_ui(globals()[_tm_name])
 
 if __name__ == "__main__":
     import uvicorn
