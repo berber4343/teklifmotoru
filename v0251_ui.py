@@ -85,6 +85,108 @@ body.tm-app-ready .tm-public-nav{display:none !important;}
 @media (max-width:640px){.tm-public-nav{gap:10px;font-size:13px;}}
 </style>"""
 
+PAYMENT_HELPER_JS = r"""<script id="tm-payment-helper">
+(function(){
+  "use strict";
+  if(window.TMPayment) return;
+  function parseNumber(value){
+    var s=String(value==null?"":value).replace(/\s/g,"");
+    if(!s) throw new Error("Tutar veya yüzde boş olamaz.");
+    if(s.indexOf(",")>=0 && s.indexOf(".")>=0) s=s.replace(/\./g,"").replace(",",".");
+    else if(s.indexOf(",")>=0) s=s.replace(",",".");
+    var n=Number(s); if(!isFinite(n)) throw new Error("Sayısal değer okunamadı: "+value);
+    return n;
+  }
+  function parseScheduleText(text){
+    var lines=String(text||"").replace(/\r/g,"").split("\n").map(function(x){return x.trim();}).filter(Boolean);
+    if(lines.length<2) throw new Error("Parçalı ödeme için en az iki satır girin.");
+    var rows=[]; var mode=null;
+    lines.forEach(function(line, idx){
+      var parts=line.split("|").map(function(x){return x.trim();});
+      if(parts.length>2) throw new Error("Satır "+(idx+1)+": gün | tutar veya gün | % biçiminde girin.");
+      if(!/^\d+$/.test(parts[0])) throw new Error("Satır "+(idx+1)+": gün tam sayı olmalıdır.");
+      var d=parseInt(parts[0],10);
+      if(d<0 || d>365) throw new Error("Satır "+(idx+1)+": gün 0-365 arasında olmalıdır.");
+      if(parts.length===1){
+        if(mode && mode!=="days") throw new Error("Tüm satırlarda tutar/yüzde girin veya yalnızca gün yazın.");
+        mode="days"; rows.push({days:d}); return;
+      }
+      var val=parts[1]; if(!val) throw new Error("Satır "+(idx+1)+": tutar veya yüzde girin.");
+      var isPct=val.charAt(0)==="%" || val.charAt(val.length-1)==="%";
+      var n=parseNumber(val.replace(/%/g,""));
+      if(isPct){
+        if(mode && mode!=="percent") throw new Error("Tutar ve yüzde aynı planda karıştırılamaz.");
+        mode="percent"; rows.push({days:d, percent:String(n)});
+      } else {
+        if(mode && mode!=="amount") throw new Error("Tutar ve yüzde aynı planda karıştırılamaz.");
+        mode="amount"; rows.push({days:d, amount_try:String(n)});
+      }
+    });
+    return rows;
+  }
+  function formatSchedule(schedule){
+    if(!Array.isArray(schedule)) return "";
+    return schedule.map(function(row){
+      var d=row && row.days!=null ? String(row.days) : "";
+      if(row && row.amount_try!=null && row.amount_try!=="") return d+" | "+row.amount_try;
+      if(row && row.percent!=null && row.percent!=="") return d+" | %"+row.percent;
+      return d;
+    }).join("\n");
+  }
+  function syncPayment(typeId, daysWrapId, daysId, scheduleWrapId){
+    var typeEl=document.getElementById(typeId);
+    var type=typeEl?typeEl.value:"single_term";
+    var dw=document.getElementById(daysWrapId); if(dw) dw.hidden=(type!=="single_term");
+    var de=document.getElementById(daysId); if(de) de.disabled=(type!=="single_term");
+    var sw=document.getElementById(scheduleWrapId); if(sw) sw.hidden=(type!=="installment");
+  }
+  function readPayment(typeId, daysId, scheduleId){
+    var typeEl=document.getElementById(typeId);
+    var type=typeEl?typeEl.value:"single_term";
+    if(type==="cash") return {payment_type:"cash", payment_terms_days:0, payment_schedule:null};
+    if(type==="single_term"){
+      var de=document.getElementById(daysId);
+      var days=parseInt(de?de.value:"",10);
+      if(!isFinite(days) || days<0 || days>365) throw new Error("Vade 0-365 gün arasında tam sayı olmalıdır.");
+      return {payment_type:"single_term", payment_terms_days:days, payment_schedule:null};
+    }
+    var se=document.getElementById(scheduleId);
+    return {payment_type:"installment", payment_terms_days:null,
+      payment_schedule:parseScheduleText(se?se.value:"")};
+  }
+  function splitHint(scheduleId){
+    var el=document.getElementById(scheduleId); if(!el) return "";
+    var lines=String(el.value||"").replace(/\r/g,"").split("\n").map(function(x){return x.trim();}).filter(Boolean);
+    if(lines.length>=2 && lines.every(function(l){return l.indexOf("|")<0;})) return "Eşit bölündü (kuruş farkı son parçaya eklenir).";
+    return "";
+  }
+  function bindScheduleHint(scheduleId, noteId){
+    var el=document.getElementById(scheduleId); if(!el) return;
+    function upd(){ var n=document.getElementById(noteId); if(n) n.textContent=splitHint(scheduleId); }
+    el.addEventListener("input",upd); upd();
+  }
+  function applyDraft(typeId, daysWrapId, daysId, scheduleWrapId, scheduleId, draft){
+    var typeEl=document.getElementById(typeId);
+    var daysEl=document.getElementById(daysId);
+    var schedEl=document.getElementById(scheduleId);
+    var type=draft && draft.payment_type ? String(draft.payment_type) : null;
+    if(!type){
+      if(draft && Array.isArray(draft.payment_schedule) && draft.payment_schedule.length>=2) type="installment";
+      else if(draft && draft.payment_terms_days===0) type="cash";
+      else type="single_term";
+    }
+    if(typeEl) typeEl.value=type;
+    if(daysEl && draft && draft.payment_terms_days!==null && draft.payment_terms_days!==undefined) daysEl.value=String(draft.payment_terms_days);
+    if(schedEl && draft && draft.payment_schedule) schedEl.value=formatSchedule(draft.payment_schedule);
+    syncPayment(typeId, daysWrapId, daysId, scheduleWrapId);
+    bindScheduleHint(scheduleId, scheduleId+"-note");
+  }
+  window.TMPayment={parseNumber:parseNumber, parseScheduleText:parseScheduleText,
+    formatSchedule:formatSchedule, syncPayment:syncPayment, readPayment:readPayment,
+    splitHint:splitHint, bindScheduleHint:bindScheduleHint, applyDraft:applyDraft};
+})();
+</script>"""
+
 KOBI_V2_CSS = r"""<style id="tm-v0251-kobi">
 /* TeklifMotoru v0.25.1 — KOBİ panel cila katmanı */
 body.tm-v024 [hidden]{display:none !important;}
@@ -949,11 +1051,17 @@ KOBI_V2_JS = r"""<script id="tm-v0251-script">
       var chWrap=mk("label","","Teklif nasıl geldi?"); var chSel=document.createElement("select"); chSel.id="tm-manual-channel";
       [["sme_manual_phone","Telefon"],["sme_manual_whatsapp","WhatsApp"],["sme_manual_email","E-posta"],["sme_manual_pdf","PDF"]].forEach(function(p){ var o=document.createElement("option"); o.value=p[0]; o.textContent=p[1]; chSel.appendChild(o); });
       chWrap.appendChild(chSel); grid.appendChild(chWrap);
-      var termWrap=mk("label","","Ödeme vadesi (gün)"); var termInput=document.createElement("input"); termInput.type="number"; termInput.id="tm-manual-terms"; termInput.min="0"; termInput.max="365"; termInput.value="0"; termInput.required=true; termWrap.appendChild(termInput); grid.appendChild(termWrap);
+      var payWrap=mk("label","","Ödeme şekli"); var paySel=document.createElement("select"); paySel.id="tm-manual-paytype";
+      [["cash","Peşin (0 gün)"],["single_term","Tek vade"],["installment","Parçalı (çek/senet/taksit)"]].forEach(function(p){ var o=document.createElement("option"); o.value=p[0]; o.textContent=p[1]; paySel.appendChild(o); });
+      paySel.value="single_term"; payWrap.appendChild(paySel); grid.appendChild(payWrap);
+      var termWrap=mk("label","","Ödeme vadesi (gün)"); termWrap.id="tm-manual-terms-wrap"; var termInput=document.createElement("input"); termInput.type="number"; termInput.id="tm-manual-terms"; termInput.min="0"; termInput.max="365"; termInput.value="0"; termInput.required=true; termWrap.appendChild(termInput); grid.appendChild(termWrap);
       var delWrap=mk("label","","Teslim süresi (gün)"); var delInput=document.createElement("input"); delInput.type="number"; delInput.id="tm-manual-delivery"; delInput.min="0"; delInput.max="365"; delInput.value="3"; delInput.required=true; delWrap.appendChild(delInput); grid.appendChild(delWrap);
       var shipWrap=mk("label","","Nakliye tutarı (TL, isteğe bağlı)"); var shipInput=document.createElement("input"); shipInput.type="number"; shipInput.id="tm-manual-ship-cost"; shipInput.min="0"; shipInput.step="0.01"; shipInput.value="0"; shipWrap.appendChild(shipInput); grid.appendChild(shipWrap);
       var noteWrap=mk("label","","Açıklama (isteğe bağlı, en fazla 300 karakter)"); var noteInput=document.createElement("input"); noteInput.type="text"; noteInput.id="tm-manual-note"; noteInput.maxLength=300; noteInput.placeholder="Örn. WhatsApp PDF teklifinden girildi"; noteWrap.appendChild(noteInput); grid.appendChild(noteWrap);
       form.appendChild(grid);
+      var schedWrap=mk("div",""); schedWrap.id="tm-manual-schedule-wrap"; schedWrap.hidden=true;
+      var schedLabel=mk("label","","Parçalı ödeme planı"); var schedInput=document.createElement("textarea"); schedInput.id="tm-manual-schedule"; schedInput.rows=4; schedInput.placeholder="30\n60\n90\n\nveya: 30 | 35333.33\n60 | 35333.33\n90 | 35333.34"; schedLabel.appendChild(schedInput); schedWrap.appendChild(schedLabel);
+      var schedNote=mk("div","muted",""); schedNote.id="tm-manual-schedule-note"; schedWrap.appendChild(schedNote); form.appendChild(schedWrap);
       var shipCheckWrap=mk("label","tm-check"); var shipCheck=document.createElement("input"); shipCheck.type="checkbox"; shipCheck.id="tm-manual-ship-inc"; shipCheck.checked=true; shipCheckWrap.appendChild(shipCheck); shipCheckWrap.appendChild(document.createTextNode(" Nakliye fiyata dahil")); form.appendChild(shipCheckWrap);
       var itemsBox=mk("div","tm-manual-items"); itemsBox.appendChild(mk("strong","","Kalem Fiyatları (KDV hariç, birim fiyat)"));
       var itemInputs=[];
@@ -980,11 +1088,20 @@ KOBI_V2_JS = r"""<script id="tm-v0251-script">
       if(sSel.value){ nInput.disabled=true; }
       shipCheck.addEventListener("change",function(){ shipInput.disabled=shipCheck.checked; if(shipCheck.checked) shipInput.value="0"; });
       if(shipCheck.checked) shipInput.disabled=true;
+      paySel.addEventListener("change",function(){ if(window.TMPayment) window.TMPayment.syncPayment("tm-manual-paytype","tm-manual-terms-wrap","tm-manual-terms","tm-manual-schedule-wrap"); });
+      if(window.TMPayment){
+        window.TMPayment.syncPayment("tm-manual-paytype","tm-manual-terms-wrap","tm-manual-terms","tm-manual-schedule-wrap");
+        window.TMPayment.bindScheduleHint("tm-manual-schedule","tm-manual-schedule-note");
+      }
       form.addEventListener("submit",async function(ev){
         ev.preventDefault();
         var items=itemInputs.map(function(inp){ return {rfq_item_id:parseInt(inp.dataset.itemId,10),unit_price:inp.value}; });
         if(items.some(function(x){ return x.unit_price==="" || !(parseFloat(x.unit_price)>0); })){ toast("Tüm kalemler için sıfırdan büyük birim fiyat girin."); return; }
-        var body={entry_channel:chSel.value,entry_note:noteInput.value||null,payment_term_days:parseInt(termInput.value,10),shipping_included:shipCheck.checked,shipping_cost:shipInput.value||"0",delivery_days:parseInt(delInput.value,10),items:items};
+        var pay;
+        try{
+          pay=window.TMPayment?window.TMPayment.readPayment("tm-manual-paytype","tm-manual-terms","tm-manual-schedule"):{payment_type:"single_term",payment_terms_days:parseInt(termInput.value,10),payment_schedule:null};
+        }catch(err){ toast(err.message); return; }
+        var body=Object.assign({entry_channel:chSel.value,entry_note:noteInput.value||null,shipping_included:shipCheck.checked,shipping_cost:shipInput.value||"0",delivery_days:parseInt(delInput.value,10),items:items},pay);
         if(sSel.value){ body.supplier_id=parseInt(sSel.value,10); }
         else { if(!nInput.value.trim() || nInput.value.trim().length<2){ toast("Tedarikçi adı en az 2 karakter olmalıdır."); return; } body.supplier_name=nInput.value.trim(); body.supplier_phone=phInput.value||null; }
         submit.disabled=true;
@@ -1266,6 +1383,8 @@ def apply_public_polish(html: str) -> str:
     if "tm-public-polish" not in html:
         if "</head>" in html:
             html = html.replace("</head>", PUBLIC_CSS + "\n</head>", 1)
+    if "tm-payment-helper" not in html and "</head>" in html:
+        html = html.replace("</head>", PAYMENT_HELPER_JS + "\n</head>", 1)
     html = _BRAND_ANCHOR_RE.sub(BRAND_HTML, html)
     return html
 
