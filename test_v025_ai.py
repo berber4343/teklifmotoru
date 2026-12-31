@@ -229,9 +229,9 @@ main.AI_ENABLED = False
 check("disabled status false", c.get("/api/ai/status").json() == {"ai_enabled": False})
 check("disabled health ai flag false", c.get("/health").json()["ai_enabled"] is False)
 r = rfq_ai(sme_tok, text="100 kg domates")
-check("disabled rfq 503", r.status_code == 503 and "aktif değil" in r.text, r.text[:200])
+check("disabled rfq 503", r.status_code == 503 and "Yapay zekâ şu anda kullanılamıyor" in r.text, r.text[:200])
 r = quote_ai(magic, text="domates 42")
-check("disabled quote 503", r.status_code == 503 and "aktif değil" in r.text, r.text[:200])
+check("disabled quote 503", r.status_code == 503 and "Yapay zekâ şu anda kullanılamıyor" in r.text, r.text[:200])
 r = post("/api/rfqs", {
     "title": "Manuel Akış Devam", "category": "sebze_meyve",
     "items": [{"product_name": "Soğan", "quantity": 5, "unit": "kg"}],
