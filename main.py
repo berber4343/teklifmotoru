@@ -180,6 +180,7 @@ class Supplier(Base):
     about = Column(Text, nullable=True)
     created_at = Column(DateTime, default=utcnow)
     is_active = Column(Boolean, default=True)
+    is_test = Column(Boolean, default=False)
     sme = relationship("Sme", back_populates="suppliers")
 
 class Rfq(Base):
@@ -417,6 +418,7 @@ def _ensure_expand_only_columns():
         ("quote", "entered_by_sme", f"BOOLEAN DEFAULT {bool_default}"),
         ("quote", "entry_channel", "VARCHAR(32) DEFAULT 'magic_link'"),
         ("quote", "entry_note", "VARCHAR(300)"),
+        ("supplier", "is_test", f"BOOLEAN DEFAULT {bool_default}"),
     ]
     try:
         inspector = sa_inspect(engine)
@@ -548,6 +550,14 @@ class SupplierAuth(BaseModel):
 
 class SupplierCategories(BaseModel):
     categories: List[str]
+
+
+class SupplierProfileUpdate(BaseModel):
+    name: str
+    phone: Optional[str] = None
+    city: Optional[str] = None
+    about: Optional[str] = None
+
 
 class MessageInput(BaseModel):
     body: str
@@ -1051,6 +1061,47 @@ def supplier_dict(s: Supplier) -> dict:
             "categories": s.categories or "", "directory": s.sme_id is None}
 
 
+def _v0261_awarded_supplier_ids(db: Session, sme_id: int) -> set:
+    """Bu KOBİ'nin onaylı bir Award oluşturduğu tedarikçi ID'leri."""
+    rows = db.query(Quote.supplier_id).join(
+        Award, (Award.quote_id == Quote.id) & (Award.rfq_id == Quote.rfq_id)
+    ).join(Rfq, Rfq.id == Award.rfq_id).filter(Rfq.sme_id == sme_id).all()
+    return {row[0] for row in rows if row[0] is not None}
+
+
+def _v0261_supplier_for_sme(s: Supplier, sme: Sme, awarded_ids: set) -> dict:
+    """Dizin/genel tedarikçi cevabını KOBİ'ye göre hazırlar.
+
+    Başka firmaların telefon ve e-postası yalnızca tedarikçi KOBİ'nin kendi
+    rehberindeyse veya arada onaylı Award varsa açılır; aksi halde sunucu
+    tarafında null döner.
+    """
+    item = supplier_dict(s)
+    if not _v0261_contact_visible(s, sme, awarded_ids):
+        item["email"] = None
+        item["phone"] = None
+    return item
+
+
+def _v0261_contact_visible(s: Supplier, sme: Sme, awarded_ids: set) -> bool:
+    return bool(s and ((s.sme_id == sme.id) or (
+        s.sme_id is None and s.id in awarded_ids)))
+
+
+def _v0261_mask_created_links(created: list, db: Session, sme: Sme) -> list:
+    """Davet cevabındaki kişi bilgisini, yalnızca izinli tedarikçiler için bırakır."""
+    ids = {item.get("supplier_id") for item in created if item.get("supplier_id")}
+    rows = db.query(Supplier).filter(Supplier.id.in_(ids)).all() if ids else []
+    by_id = {s.id: s for s in rows}
+    awarded_ids = _v0261_awarded_supplier_ids(db, sme.id)
+    for item in created:
+        sup = by_id.get(item.get("supplier_id"))
+        if sup and not _v0261_contact_visible(sup, sme, awarded_ids):
+            item["supplier_email"] = None
+            item["supplier_phone"] = None
+    return created
+
+
 MANUAL_ENTRY_CHANNELS = {
     "sme_manual_phone": "Telefon",
     "sme_manual_whatsapp": "WhatsApp",
@@ -1358,7 +1409,7 @@ def send_push_to(audience: str, user_key: str, title: str, body: str, link: str 
 
 
 # ---------- APP ----------
-APP_VERSION = "0.26.0"
+APP_VERSION = "0.26.1"
 CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", APP_BASE_URL).split(",") if o.strip()]
 app = FastAPI(title="TeklifMotoru API", version=APP_VERSION,
               docs_url=None, redoc_url=None, openapi_url=None)
@@ -2171,9 +2222,13 @@ def admin_export_rfqs(admin: AdminUser = Depends(get_current_admin), db: Session
 def list_suppliers(sme: Sme = Depends(get_current_sme), db: Session = Depends(get_db)):
     own = [s for s in db.query(Supplier).filter(Supplier.sme_id == sme.id).order_by(Supplier.name.asc()).all() if s.is_active is not False]
     own_emails = {(s.email or "").strip().lower() for s in own if s.email}
-    directory = [s for s in db.query(Supplier).filter(Supplier.sme_id.is_(None)).order_by(Supplier.name.asc()).limit(300).all() if s.is_active is not False]
+    directory = [s for s in db.query(Supplier).filter(
+        Supplier.sme_id.is_(None),
+        Supplier.is_test.isnot(True),
+    ).order_by(Supplier.name.asc()).limit(300).all() if s.is_active is not False]
+    awarded_ids = _v0261_awarded_supplier_ids(db, sme.id)
     out = [supplier_dict(s) for s in own]
-    out += [supplier_dict(s) for s in directory
+    out += [_v0261_supplier_for_sme(s, sme, awarded_ids) for s in directory
             if not ((s.email or "").strip().lower() in own_emails and s.email)]
     return out
 
@@ -2362,6 +2417,7 @@ async def import_suppliers(rfq_id: int, file: UploadFile = File(...),
     created = _create_magic_links_for_suppliers(db, rfq, sme, suppliers)
     db.commit()
     _send_invite_emails(rfq, sme, created)
+    _v0261_mask_created_links(created, db, sme)
     record_product_event(db, "invite_sent", {"channel": "link", "supplier_count": len(created)})
     return {"ok": True, "total_rows": len(rows), "imported": imported, "updated": updated,
             "skipped": skipped, "errors": errors, "links": created,
@@ -2383,6 +2439,7 @@ def create_magic_links(rfq_id: int, data: MagicLinkRequest,
     created = _create_magic_links_for_suppliers(db, rfq, sme, suppliers)
     db.commit()
     _send_invite_emails(rfq, sme, created)
+    _v0261_mask_created_links(created, db, sme)
     record_product_event(db, "invite_sent", {"channel": "link", "supplier_count": len(created)})
     return {"links": created, "email_enabled": bool(RESEND_API_KEY)}
 
@@ -2398,6 +2455,7 @@ def list_rfq_invitations(rfq_id: int, sme: Sme = Depends(get_current_sme),
         MagicLink.created_at.desc(), MagicLink.id.desc()).all()
     quotes = {q.supplier_id: q for q in db.query(Quote).filter(Quote.rfq_id == rfq.id).all()}
     award = db.query(Award).filter(Award.rfq_id == rfq.id).first()
+    awarded_ids = _v0261_awarded_supplier_ids(db, sme.id)
     item_qty = {i.id: i.quantity for i in db.query(RfqItem).filter(RfqItem.rfq_id == rfq.id).all()}
     items = []
     for link in links:
@@ -2431,8 +2489,10 @@ def list_rfq_invitations(rfq_id: int, sme: Sme = Depends(get_current_sme),
             "url": f"/teklif/{link.token}",
             "supplier_id": link.supplier_id,
             "supplier_name": link.supplier.name if link.supplier else "Tedarikçi",
-            "supplier_phone": (link.supplier.phone or "") if link.supplier else "",
-            "supplier_email": (link.supplier.email or "") if link.supplier else "",
+            "supplier_phone": ((link.supplier.phone or "") if (
+                link.supplier and _v0261_contact_visible(link.supplier, sme, awarded_ids)) else ""),
+            "supplier_email": ((link.supplier.email or "") if (
+                link.supplier and _v0261_contact_visible(link.supplier, sme, awarded_ids)) else ""),
             "used": bool(link.used),
             "status": status,
             "expired": expires,
@@ -2715,7 +2775,10 @@ def public_magic(token: str, db: Session = Depends(get_db)):
         public_status = "closed_other"
     else:
         public_status = "open"
+    buyer_email = (rfq.sme.email if (award and existing
+                                     and award.quote_id == existing.id and rfq.sme) else None)
     return {"buyer_name": (rfq.sme.company_name if rfq.sme else ""),
+            "buyer_email": buyer_email,
             "rfq": {"id": rfq.id, "title": rfq.title, "description": rfq.description,
                     "category": rfq.category,
                     "category_label": CATEGORY_LABELS.get(rfq.category, rfq.category),
@@ -3187,6 +3250,7 @@ def supplier_panel(email: str = Depends(get_current_supplier_email),
         my_quotes.append({
             "rfq_title": rfq.title,
             "sme_name": sme.company_name,
+            "buyer_email": sme.email if is_winner else None,
             "total": round(total, 2),
             "delivery_days": q.delivery_days,
             "payment_terms_days": q.payment_terms_days,
@@ -3195,12 +3259,42 @@ def supplier_panel(email: str = Depends(get_current_supplier_email),
             "rejection_reason": (rejection.reason or "") if rejection else "",
         })
 
-    display_name = next((s.name for s in sups if s.sme_id is None), sups[0].name)
+    profile_row = next((s for s in sups if s.sme_id is None), sups[0])
+    display_name = profile_row.name
     stats = rating_stats_for_email(db, email)
     return {"name": display_name, "incoming": incoming, "my_quotes": my_quotes,
             "categories": cats, "all_categories": CATEGORY_OPTIONS,
             "unread_messages": sum(i["unread_messages"] for i in incoming),
-            "rating_avg": stats["rating_avg"], "rating_count": stats["rating_count"]}
+            "rating_avg": stats["rating_avg"], "rating_count": stats["rating_count"],
+            "profile": {"name": profile_row.name, "phone": profile_row.phone or "",
+                        "city": profile_row.city or "", "about": profile_row.about or ""}}
+
+
+@app.post("/api/supplier/profile")
+def update_supplier_profile(data: SupplierProfileUpdate,
+                            email: str = Depends(get_current_supplier_email),
+                            db: Session = Depends(get_db)):
+    """Tedarikçinin kendi firma adı, telefon, şehir ve tanıtımını güncellemesi."""
+    name = " ".join((data.name or "").split())
+    if len(name) < 2 or len(name) > 200:
+        raise HTTPException(status_code=422, detail="Firma adı 2-200 karakter olmalıdır.")
+    phone = " ".join((data.phone or "").split())[:50] or None
+    city = " ".join((data.city or "").split())[:100] or None
+    about = (data.about or "").strip()
+    if len(about) > 2000:
+        raise HTTPException(status_code=422, detail="Kısa tanıtım en fazla 2000 karakter olabilir.")
+    rows = db.query(Supplier).filter(Supplier.email == email).all()
+    if not rows:
+        raise HTTPException(status_code=404, detail="Tedarikçi hesabı bulunamadı.")
+    for row in rows:
+        row.name = name
+        row.phone = phone
+        row.city = city
+        row.about = about or None
+    db.commit()
+    return {"ok": True, "profile": {"name": name, "phone": phone or "",
+                                    "city": city or "", "about": about}}
+
 
 @app.post("/api/supplier/categories")
 def set_supplier_categories(data: SupplierCategories,
@@ -3420,7 +3514,8 @@ def read_supplier_notification(notif_id: int,
 def supplier_directory(q: Optional[str] = None, category: Optional[str] = None,
                        sme: Sme = Depends(get_current_sme),
                        db: Session = Depends(get_db)):
-    query = db.query(Supplier).filter(Supplier.sme_id.is_(None))
+    query = db.query(Supplier).filter(
+        Supplier.sme_id.is_(None), Supplier.is_test.isnot(True))
     if category and category in CATEGORY_LABELS:
         query = query.filter(Supplier.categories.like("%" + category + "%"))
     rows = [s for s in query.order_by(Supplier.name.asc()).limit(200).all() if s.is_active is not False]
@@ -3432,12 +3527,31 @@ def supplier_directory(q: Optional[str] = None, category: Optional[str] = None,
             if needle in haystack:
                 filtered.append(s)
         rows = filtered
+    awarded_ids = _v0261_awarded_supplier_ids(db, sme.id)
     out = []
     for s in rows:
-        item = supplier_dict(s)
+        item = _v0261_supplier_for_sme(s, sme, awarded_ids)
         item.update(rating_stats_for_email(db, s.email))
         out.append(item)
     return out
+
+
+@app.get("/api/directory/{supplier_id}")
+def supplier_directory_detail(supplier_id: int,
+                              sme: Sme = Depends(get_current_sme),
+                              db: Session = Depends(get_db)):
+    """Dizin detayı: iletişim yalnızca kendi rehberi veya Award ile açılır."""
+    sup = db.query(Supplier).filter(
+        Supplier.id == supplier_id,
+        Supplier.sme_id.is_(None),
+        Supplier.is_test.isnot(True),
+    ).first()
+    if not sup or sup.is_active is False:
+        raise HTTPException(status_code=404, detail="Tedarikçi bulunamadı")
+    awarded_ids = _v0261_awarded_supplier_ids(db, sme.id)
+    item = _v0261_supplier_for_sme(sup, sme, awarded_ids)
+    item.update(rating_stats_for_email(db, sup.email))
+    return item
 
 
 # ---------- RFQ KOPYALAMA + DEĞERLENDİRME ----------
@@ -4656,14 +4770,21 @@ async function openRfq(id) {
 
   const allSups = await api("/suppliers");
   const sups = allSups.filter(s => (s.categories || "").split(",").includes(currentRfq.category));
+  const invitedIds = new Set();
+  try {
+    const invRes = await api(`/rfqs/${id}/invitations`);
+    (invRes.invitations || []).forEach(l => invitedIds.add(l.supplier_id));
+  } catch (e) {}
   const supBox = h("div", { style: "border:1px solid #cbd5e1;padding:10px;border-radius:10px;margin-bottom:10px;background:#f8fafc;" });
   const checks = [];
   if (!sups.length) {
     supBox.appendChild(h("p", { class: "muted", style: "margin:0;" }, "Bu kategoride uygun tedarikçi yok. 'Tedarikçiler' sekmesinden bu kategoriyi seçerek tedarikçi ekleyin."));
   }
   sups.forEach(s => {
+    const alreadyInvited = invitedIds.has(s.id);
     const cb = h("input", { type: "checkbox", value: s.id, style: "width:auto;margin-right:8px;" });
-    const lbl = h("label", { class: "checkbox", style: "margin:6px 0;" }, cb, s.name + (s.directory ? " (Dizin)" : "") + (s.email ? " (" + s.email + ")" : ""));
+    if (alreadyInvited) cb.disabled = true;
+    const lbl = h("label", { class: "checkbox", style: "margin:6px 0;" }, cb, s.name + (s.directory ? " (Dizin)" : "") + (s.email ? " (" + s.email + ")" : "") + (alreadyInvited ? " — Davet edildi" : ""));
     supBox.appendChild(lbl);
     checks.push(cb);
   });
@@ -5133,11 +5254,81 @@ async function loadDirectory(){
       if(s.about) left.appendChild(h("div",{},s.about));
       const contact=[s.email,s.phone].filter(Boolean).join(" · ");
       if(contact) left.appendChild(h("div",{class:"muted"},contact));
+      else left.appendChild(h("div",{class:"muted"},"İletişim bilgileri onaylı alıma kadar gizlidir."));
+      const actions=h("div",{style:"display:flex;gap:6px;flex-wrap:wrap;align-items:center;"});
+      const inviteBtn=h("button",{type:"button"},"Talebe Davet Et");
+      inviteBtn.addEventListener("click",function(){ openDirectoryInvite(s); });
+      actions.appendChild(inviteBtn);
       row.appendChild(left);
+      row.appendChild(actions);
       list.appendChild(row);
     });
   }catch(err){list.innerHTML=`<p class="err">${escHtml(err.message)}</p>`}
 }
+
+function closeDirectoryInvite(){ const old=document.getElementById("tm-dir-invite-modal"); if(old) old.remove(); }
+async function openDirectoryInvite(s){
+  closeDirectoryInvite();
+  const overlay=h("div",{id:"tm-dir-invite-modal",style:"position:fixed;inset:0;z-index:4500;background:rgba(15,23,42,.55);display:flex;align-items:flex-start;justify-content:center;padding:22px 12px;overflow-y:auto;"});
+  const box=h("div",{style:"width:min(620px,100%);background:#fff;border-radius:16px;padding:18px;margin:auto;box-shadow:0 24px 70px rgba(15,23,42,.35);"});
+  const head=h("div",{style:"display:flex;justify-content:space-between;gap:10px;align-items:flex-start;"});
+  head.appendChild(h("h3",{style:"margin:0;"},"Talebe Davet Et"));
+  const closeTop=h("button",{type:"button"},"Kapat"); closeTop.addEventListener("click",closeDirectoryInvite); head.appendChild(closeTop);
+  box.appendChild(head);
+  box.appendChild(h("p",{class:"muted"},"Hangi açık talebe davet göndermek istersiniz? Tedarikçi: "+s.name));
+  const body=h("div",{}); box.appendChild(body);
+  body.appendChild(h("p",{class:"muted"},"Yükleniyor..."));
+  overlay.appendChild(box); document.body.appendChild(overlay);
+  overlay.addEventListener("click",function(e){ if(e.target===overlay) closeDirectoryInvite(); });
+  try{
+    const all=await api("/rfqs");
+    const open=(Array.isArray(all)?all:[]).filter(r=>r.status==="open" && (!r.deadline || new Date(r.deadline).getTime()>Date.now()));
+    body.innerHTML="";
+    if(!open.length){ body.appendChild(h("p",{class:"muted"},"Önce açık bir talep oluşturun.")); return; }
+    const visible=open.slice(0,10);
+    const invList=await Promise.all(visible.map(r=>api(`/rfqs/${r.id}/invitations`).then(x=>x.invitations||[]).catch(()=>[])));
+    const list=h("div",{style:"display:grid;gap:8px;"});
+    visible.forEach(function(r,idx){
+      const invited=(invList[idx]||[]).some(function(l){ return l.supplier_id===s.id; });
+      const row=h("div",{style:"display:flex;justify-content:space-between;gap:10px;align-items:center;border:1px solid #e2e8f0;border-radius:10px;padding:10px;background:#f8fafc;"});
+      const left=h("div",{});
+      left.appendChild(h("strong",{},r.title));
+      if(r.deadline) left.appendChild(h("div",{class:"muted"},"Son teklif: "+new Date(r.deadline).toLocaleString("tr-TR")));
+      row.appendChild(left);
+      if(invited){ row.appendChild(h("span",{class:"badge pending"},"Davet edildi")); }
+      else {
+        const b=h("button",{type:"button"},"Davet Et");
+        b.addEventListener("click",async function(){
+          b.disabled=true;
+          try{
+            const res=await api(`/rfqs/${r.id}/magic-links`,{method:"POST",body:JSON.stringify({supplier_ids:[s.id]})});
+            const link=(res.links||[])[0];
+            body.innerHTML="";
+            const ok=h("div",{style:"border:1px solid #BFDBFE;background:#EFF6FF;border-radius:12px;padding:12px;"});
+            ok.appendChild(h("strong",{},"Davet linki hazır: "+r.title));
+            const url=location.origin+(link ? link.url : "");
+            ok.appendChild(h("div",{style:"word-break:break-all;margin:8px 0;font-size:12px;"},url));
+            const copy=h("button",{type:"button"},"Linki Kopyala");
+            copy.addEventListener("click",async function(){
+              try{
+                if(navigator.clipboard && window.isSecureContext) await navigator.clipboard.writeText(url);
+                else { const ta=document.createElement("textarea"); ta.value=url; ta.style.position="fixed"; ta.style.opacity="0"; document.body.appendChild(ta); ta.select(); document.execCommand("copy"); ta.remove(); }
+                copy.textContent="Kopyalandı";
+              }catch(e){}
+            });
+            ok.appendChild(copy);
+            const close=h("button",{type:"button",style:"margin-left:8px;"},"Kapat"); close.addEventListener("click",closeDirectoryInvite); ok.appendChild(close);
+            body.appendChild(ok);
+          }catch(err){ b.disabled=false; alert(err.message||"Davet oluşturulamadı"); }
+        });
+        row.appendChild(b);
+      }
+      list.appendChild(row);
+    });
+    body.appendChild(list);
+  }catch(err){ body.innerHTML=""; body.appendChild(h("p",{class:"err"},err.message||"Talepler yüklenemedi")); }
+}
+window.TMV026OpenDirectoryInvite = openDirectoryInvite;
 
 async function loadRfqConversations(rfqId, listEl, threadEl) {
   listEl.innerHTML = "";
@@ -6130,6 +6321,12 @@ function tmStatusCard(info, existing){
     const note=document.createElement("p"); note.className="tm-status-note"; note.textContent="Fiyat, vade veya teslim süresini değiştirmek isterseniz teklifinizi güncelleyebilirsiniz."; card.appendChild(note);
   } else if(status==="awarded_winner"){
     const note=document.createElement("p"); note.className="tm-status-note"; note.textContent="Gizlilik: Diğer tedarikçilerin teklifleri veya sonuçları size gösterilmez."; card.appendChild(note);
+    if(info.buyer_email){
+      const contact=document.createElement("p"); contact.className="tm-status-note";
+      contact.appendChild(document.createTextNode("Alıcı iletişimi: "));
+      const mail=document.createElement("a"); mail.href="mailto:"+info.buyer_email; mail.textContent=info.buyer_email;
+      contact.appendChild(mail); card.appendChild(contact);
+    }
   }
   return true;
 }
@@ -6561,6 +6758,17 @@ main { max-width: 960px; }
 <h2>Performans Puanınız <span id="supplier-rating-badge" class="badge" style="vertical-align:middle;"></span></h2>
 <div id="supplier-rating">Yükleniyor...</div>
 </div>
+<div class="card" data-sup-section="profile">
+<h2>Firma Bilgileri</h2>
+<p class="muted">Bu bilgiler dizin kartınızda görünür. Telefonunuz yalnızca sizinle onaylı alım yapan KOBİ'lere açılır.</p>
+<form id="sup-profile-form">
+<label>Firma Adı <input type="text" id="sup_profile_name" required maxlength="200"/></label>
+<label>Telefon <input type="text" id="sup_profile_phone" maxlength="50"/></label>
+<label>Şehir <input type="text" id="sup_profile_city" maxlength="100"/></label>
+<label>Kısa Tanıtım <textarea id="sup_profile_about" maxlength="2000"></textarea></label>
+<button type="submit">Bilgileri Kaydet</button>
+</form>
+</div>
 <div class="card" data-sup-section="notifications">
 <h2>Bildirimler <span id="sup-notif-count" class="badge" style="vertical-align:middle;"></span></h2>
 <button type="button" id="sup-push-btn" style="background:#0f172a;box-shadow:none;">Bildirimleri Aç</button>
@@ -6691,6 +6899,30 @@ async function loadPanel() {
   catWrap.innerHTML = (data.all_categories || []).map(c =>
     `<label class="checkbox" style="margin:0;"><input type="checkbox" class="portal-cat" value="${c.key}" ${(data.categories || []).includes(c.key) ? "checked" : ""}/> ${c.label}</label>`
   ).join("");
+  const prof = data.profile || {};
+  const profName = document.getElementById("sup_profile_name");
+  const profPhone = document.getElementById("sup_profile_phone");
+  const profCity = document.getElementById("sup_profile_city");
+  const profAbout = document.getElementById("sup_profile_about");
+  if (profName) profName.value = prof.name || data.name || "";
+  if (profPhone) profPhone.value = prof.phone || "";
+  if (profCity) profCity.value = prof.city || "";
+  if (profAbout) profAbout.value = prof.about || "";
+  const profForm = document.getElementById("sup-profile-form");
+  if (profForm) profForm.onsubmit = async (e) => {
+    e.preventDefault();
+    const name = (profName.value || "").trim();
+    if (name.length < 2) { alert("Firma adı en az 2 karakter olmalıdır."); return; }
+    try {
+      const res = await api("/supplier/profile", { method: "POST", body: JSON.stringify({
+        name, phone: profPhone.value.trim() || null, city: profCity.value.trim() || null,
+        about: profAbout.value.trim() || null
+      })});
+      localStorage.setItem("sup_name", (res.profile && res.profile.name) || name);
+      alert("Firma bilgileriniz güncellendi.");
+      loadPanel();
+    } catch (err) { alert(err.message); }
+  };
   document.getElementById("save-categories").onclick = async () => {
     const cats = [...document.querySelectorAll(".portal-cat:checked")].map(c => c.value);
     if (!cats.length) { alert("En az bir kategori seçin."); return; }
@@ -6727,8 +6959,9 @@ async function loadPanel() {
       const st = { pending: "Değerlendiriliyor", won: "Kazandınız 🎉", lost: "Kazanılmadı", rejected: "Reddedildi – revize edebilirsiniz" }[q.status];
       const badgeClass = q.status === "rejected" ? "expired" : q.status;
       const reason = q.status === "rejected" && q.rejection_reason ? `<div class="muted">Neden: ${esc(q.rejection_reason)}</div>` : "";
+      const buyerContact = q.buyer_email ? `<div class="muted">Alıcı: ${esc(q.buyer_email)}</div>` : "";
       const validText = q.valid_until ? new Date(q.valid_until).toLocaleDateString("tr-TR") : "-";
-      html += `<tr><td>${esc(q.rfq_title)}</td><td>${esc(q.sme_name)}</td><td>${q.total.toLocaleString("tr-TR")} TL</td><td>${q.payment_terms_days} gün</td><td>${q.delivery_days} gün</td><td>${esc(validText)}</td><td><span class="badge ${badgeClass}">${st}</span>${reason}</td></tr>`;
+      html += `<tr><td>${esc(q.rfq_title)}</td><td>${esc(q.sme_name)}${buyerContact}</td><td>${q.total.toLocaleString("tr-TR")} TL</td><td>${q.payment_terms_days} gün</td><td>${q.delivery_days} gün</td><td>${esc(validText)}</td><td><span class="badge ${badgeClass}">${st}</span>${reason}</td></tr>`;
     });
     html += "</tbody></table>";
     ql.innerHTML = html;
@@ -10034,6 +10267,7 @@ def _v0260_savings_summary(db: Session, sme: Sme, rate: Decimal, period: str) ->
     rfq_by_id = {r.id: r for r in rfqs}
     term_total = Decimal("0")
     vs_total = Decimal("0")
+    net_total = Decimal("0")
     comparable_count = 0
     excluded_count = 0
 
@@ -10050,17 +10284,26 @@ def _v0260_savings_summary(db: Session, sme: Sme, rate: Decimal, period: str) ->
         comparable_count += 1
         nominal = to_decimal(awarded["nominal_try"])
         effective = to_decimal(awarded["effective_cost_try"])
-        term_total += max(Decimal("0"), nominal - effective)
+        term_advantage = max(Decimal("0"), nominal - effective)
+        term_total += term_advantage
         alternatives = [e for e in evals
                         if e["eligible"] and e["quote_id"] != awarded["quote_id"]]
         if alternatives:
             nearest = min(alternatives, key=lambda e: (
                 to_decimal(e["effective_cost_try"]), e["quote_id"]))
-            vs_total += to_decimal(nearest["effective_cost_try"]) - effective
+            vs_contribution = to_decimal(nearest["effective_cost_try"]) - effective
+            vs_total += vs_contribution
+            # Çift sayımı engelle: 2+ uygun teklifte vade farkı
+            # vs_runner_up'ın içinde zaten vardır; net'e tekrar eklenmez.
+            net_total += vs_contribution
+        else:
+            # Tek uygun teklifte karşılaştırılacak alternatif yoktur;
+            # net katkı vade avantajıdır.
+            net_total += term_advantage
 
     term_q = term_total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     vs_q = vs_total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    net_q = (term_total + vs_total).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    net_q = net_total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     label = SAVINGS_PERIOD_LABELS[period]
     share_text = _v0260_savings_share_text(
         label, len(awards), term_q, vs_q, net_q)
