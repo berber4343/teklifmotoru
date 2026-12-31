@@ -172,6 +172,8 @@ body.tm-v024.tm-app-ready #app-view .tm-btn-primary{background:#FFFFFF !importan
 .tm-reminder-note{font-size:11px;color:var(--tm-text-muted);margin-top:3px;display:block;}
 .tm-manual-badge{display:inline-block;font-size:10px;font-weight:700;border:1px solid var(--tm-border);background:#F8FAFC;color:#475569;border-radius:999px;padding:1px 7px;margin-left:6px;vertical-align:middle;white-space:nowrap;}
 .tm-supplier-cell{display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap;}
+.tm-sup-section-title{margin:14px 0 6px;font-size:14px;color:var(--tm-primary);}
+.tm-sup-section-title:first-child{margin-top:2px;}
 /* Yapıştırma kutusu */
 .tm-paste-box{border:1px solid #BFDBFE;background:#EFF6FF;border-radius:12px;padding:13px;margin:10px 0 12px;}
 .tm-paste-box[hidden]{display:none !important;}
@@ -745,33 +747,48 @@ KOBI_V2_JS = r"""<script id="tm-v0251-script">
       return ((s.name||"")+" "+(s.email||"")+" "+(s.phone||"")+" "+(s.city||"")+" "+(s.categories||"")+" "+(s.about||"")).toLowerCase().indexOf(qv)>=0;
     });
     list.innerHTML="";
-    if(!rows.length){ list.appendChild(mk("p","muted",rows.length?"Aramanıza uygun tedarikçi yok.":"Henüz tedarikçi eklemediniz.")); return; }
-    var table=mk("div","tm-sup-table");
-    var hd=mk("div","tm-sup-row tm-sup-head");
-    ["Firma","Kategori","İletişim","Aksiyonlar"].forEach(function(t){ hd.appendChild(mk("div","tm-sup-cell",t)); });
-    table.appendChild(hd);
-    rows.forEach(function(s){
-      var row=mk("div","tm-sup-row");
-      var c1=mk("div","tm-sup-cell"); c1.appendChild(mk("strong","",s.name||""));
-      if(s.directory) c1.appendChild(mk("span","tm-sup-dir","Dizin"));
-      row.appendChild(c1);
-      row.appendChild(mk("div","tm-sup-cell",catLabels(s)));
-      var contact=[s.phone,s.email].filter(Boolean).join(" · ") || "—"; row.appendChild(mk("div","tm-sup-cell",contact));
-      var c4=mk("div","tm-sup-cell tm-sup-actions");
-      if(!s.directory){
-        var del=iconBtn("tm-del","trash","",async function(){
-          var ok=false;
-          try{ if(typeof uiConfirm==="function") ok=await uiConfirm('"'+s.name+'" tedarikçisi arşivlensin mi? Geçmiş talepler korunur.',{title:"Tedarikçiyi arşivle",confirmText:"Arşivle"}); else ok=confirm('"'+s.name+'" arşivlensin mi?'); }catch(e){ ok=false; }
-          if(!ok) return;
-          try{ await api("/suppliers/"+s.id,{method:"DELETE"}); toast("Tedarikçi arşivlendi."); if(window.loadSuppliers) await window.loadSuppliers(); }catch(err){ toast(err.message||"Arşivlenemedi"); }
-        });
-        del.setAttribute("aria-label", (s.name||"Tedarikçi")+" firmasını arşivle");
-        del.title="Arşivle";
-        c4.appendChild(del);
-      } else { c4.appendChild(mk("span","muted","Dizin kaydı")); }
-      row.appendChild(c4); table.appendChild(row);
-    });
-    list.appendChild(table);
+    if(!rows.length){ list.appendChild(mk("p","muted",qv?"Aramanıza uygun tedarikçi yok.":"Henüz tedarikçi eklemediniz.")); return; }
+    function makeTable(items){
+      var table=mk("div","tm-sup-table");
+      var hd=mk("div","tm-sup-row tm-sup-head");
+      ["Firma","Kategori","İletişim","Aksiyonlar"].forEach(function(t){ hd.appendChild(mk("div","tm-sup-cell",t)); });
+      table.appendChild(hd);
+      items.forEach(function(s){
+        var row=mk("div","tm-sup-row");
+        var c1=mk("div","tm-sup-cell"); c1.appendChild(mk("strong","",s.name||""));
+        if(s.directory) c1.appendChild(mk("span","tm-sup-dir","Dizin"));
+        row.appendChild(c1);
+        row.appendChild(mk("div","tm-sup-cell",catLabels(s)));
+        var contact=[s.phone,s.email].filter(Boolean).join(" · ");
+        if(!contact) contact=s.directory?"İletişim onaylı alıma kadar gizli":"—";
+        row.appendChild(mk("div","tm-sup-cell",contact));
+        var c4=mk("div","tm-sup-cell tm-sup-actions");
+        if(!s.directory){
+          var del=iconBtn("tm-del","trash","",async function(){
+            var ok=false;
+            try{ if(typeof uiConfirm==="function") ok=await uiConfirm('"'+s.name+'" tedarikçisi arşivlensin mi? Geçmiş talepler korunur.',{title:"Tedarikçiyi arşivle",confirmText:"Arşivle"}); else ok=confirm('"'+s.name+'" arşivlensin mi?'); }catch(e){ ok=false; }
+            if(!ok) return;
+            try{ await api("/suppliers/"+s.id,{method:"DELETE"}); toast("Tedarikçi arşivlendi."); if(window.loadSuppliers) await window.loadSuppliers(); }catch(err){ toast(err.message||"Arşivlenemedi"); }
+          });
+          del.setAttribute("aria-label", (s.name||"Tedarikçi")+" firmasını arşivle");
+          del.title="Arşivle";
+          c4.appendChild(del);
+        } else if(window.TMV026OpenDirectoryInvite){
+          var inv=iconBtn("tm-btn tm-btn-outline","link","Talebe Davet Et",function(){ window.TMV026OpenDirectoryInvite(s); });
+          c4.appendChild(inv);
+        } else { c4.appendChild(mk("span","muted","Dizin kaydı")); }
+        row.appendChild(c4); table.appendChild(row);
+      });
+      return table;
+    }
+    var own=rows.filter(function(s){ return !s.directory; });
+    var directory=rows.filter(function(s){ return !!s.directory; });
+    list.appendChild(mk("h3","tm-sup-section-title","Tedarikçilerim"));
+    if(own.length) list.appendChild(makeTable(own));
+    else list.appendChild(mk("p","muted",qv?"Aramanıza uygun kendi tedarikçiniz yok.":"Henüz kendi tedarikçinizi eklemediniz."));
+    list.appendChild(mk("h3","tm-sup-section-title","Dizin"));
+    if(directory.length) list.appendChild(makeTable(directory));
+    else list.appendChild(mk("p","muted",qv?"Aramanıza uygun dizin tedarikçisi yok.":"Dizin kaydı yok."));
   };
 
   /* ---------- Ayarlar (K11) ---------- */
