@@ -111,7 +111,6 @@ body.tm-app-ready .tm-sidebar{display:flex;}
 body.tm-app-ready main{margin-left:240px;max-width:none;padding:24px 24px 60px;}
 .tm-v024 .card{border-radius:12px;border:1px solid var(--tm-border);box-shadow:0 1px 2px rgba(15,23,42,.04);}
 .tm-v024 #app-view > .tabs{display:none !important;}
-.tm-v024 #onboarding-card{display:none !important;}
 .tm-v024 .topbar{background:var(--tm-primary);}
 .tm-bottom-nav{
   display:none;position:fixed;left:0;right:0;bottom:0;z-index:1300;
@@ -262,7 +261,7 @@ KOBI_JS = r"""<script id="tm-v024-script">
   function txt(id, value){ var n=document.getElementById(id); if(n) n.textContent=value; }
   function fmtInt(v){ var n=Number(v)||0; return n.toLocaleString("tr-TR"); }
   function fmtMoney(v){ var s=String(v==null?"0":v), neg=s.charAt(0)==="-"; if(neg)s=s.slice(1); var p=s.split("."); var w=(p[0]||"0").replace(/\B(?=(\d{3})+(?!\d))/g,"."); var f=((p[1]||"")+"00").slice(0,2); return (neg?"-":"")+w+","+f; }
-  function fmtDate(v){ if(!v) return ""; var s=String(v); if(s.indexOf("T")>0 && !/[zZ]$|[+-]\d{2}:?\d{2}$/.test(s)) s+="Z"; var d=new Date(s); if(isNaN(d.getTime())) return ""; return d.toLocaleString("tr-TR",{day:"2-digit",month:"2-digit",year:"numeric",hour:"2-digit",minute:"2-digit"}); }
+  function fmtDate(v){ return window.TMTime?TMTime.fmtDateTime(v):""; }
   function isRfqExpired(r){ if(!r || !r.deadline) return false; var s=String(r.deadline); if(s.indexOf("T")>0 && !/[zZ]$|[+-]\d{2}:?\d{2}$/.test(s)) s+="Z"; var d=new Date(s); return !isNaN(d.getTime()) && d.getTime() < Date.now(); }
   function daysLeft(deadline){
     if(!deadline) return "-";
@@ -294,7 +293,8 @@ KOBI_JS = r"""<script id="tm-v024-script">
     var bottom = mk("nav","tm-bottom-nav");
     bottom.id="tm-bottom-nav"; bottom.hidden=true; bottom.setAttribute("aria-label","Alt gezinme");
     bottom.innerHTML =
-      '<button type="button" class="tm-bottom-item active" data-tm-nav="rfqs">Talepler</button>'+
+      '<button type="button" class="tm-bottom-item active" data-tm-nav="overview">Genel Bakış</button>'+
+      '<button type="button" class="tm-bottom-item" data-tm-nav="rfqs">Talepler</button>'+
       '<button type="button" class="tm-bottom-item" data-tm-nav="suppliers">Tedarikçiler</button>'+
       '<a class="tm-bottom-item" href="/hesapla">Hesapla</a>'+
       '<button type="button" class="tm-bottom-item" data-tm-nav="settings">Ayarlar</button>';
