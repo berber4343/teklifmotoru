@@ -76,7 +76,7 @@ def supplier_id_by_email(email):
 
 # ---------- Sürüm, mimari ve arayüz işaretleri ----------
 h = c.get("/health").json()
-check("health version 0.26.3", h["version"] == main.APP_VERSION == "0.26.3" and h["ok"], h)
+check("health version 0.26.4", h["version"] == main.APP_VERSION == "0.26.4" and h["ok"], h)
 check("supplier is_test column", "is_test" in {col.name for col in main.Supplier.__table__.columns})
 kobi = c.get("/kobi").text
 for marker in ["Talebe Davet Et", "Davet edildi", "Tedarikçilerim", "Dizin",
