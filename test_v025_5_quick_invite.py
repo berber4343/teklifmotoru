@@ -1,4 +1,4 @@
-"""TeklifMotoru v0.25.5 — Rehber Dışı Tedarikçiye Hızlı Link kabul testleri.
+"""TeklifMotoru v0.25.5 — Rehber Dışı Tedarikçiye Hızlı Link kabul testleri (v0.26.0 regresyonu).
 
 Çalıştırma:
     .\\python312\\python.exe test_v025_5_quick_invite.py
@@ -54,7 +54,7 @@ def post(path, body=None, tok=None):
 
 
 h = c.get("/health").json()
-check("health version 0.25.5", h["version"] == main.APP_VERSION == "0.25.5" and h["ok"], h)
+check("health version 0.26.0", h["version"] == main.APP_VERSION == "0.26.0" and h["ok"], h)
 
 # UI işaretleri
 kobi = c.get("/kobi").text
