@@ -111,7 +111,7 @@ def cash(tok, rfq_id, rate="4.00"):
 
 # ---------- Sürüm, şema, arayüz ----------
 h = c.get("/health").json()
-check("health version 0.26.3", h["version"] == main.APP_VERSION == "0.26.3" and h["ok"], h)
+check("health version 0.26.4", h["version"] == main.APP_VERSION == "0.26.4" and h["ok"], h)
 check("quote shipping_type column", "shipping_type" in {x.name for x in main.Quote.__table__.columns})
 check("quote shipping_cost_try column", "shipping_cost_try" in {x.name for x in main.Quote.__table__.columns})
 check("quote_item is_unavailable column", "is_unavailable" in {x.name for x in main.QuoteItem.__table__.columns})
