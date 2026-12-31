@@ -488,7 +488,7 @@ KOBI_JS = r"""<script id="tm-v024-script">
     var band=mk("div","tm-decision-band"); band.id="tmv024-decision-band";
     var text=mk("span"); text.appendChild(document.createTextNode("Vade dahil en avantajlı: "));
     var name=mk("strong","",best.supplier_name); text.appendChild(name);
-    text.appendChild(document.createTextNode(" — "+fmtMoney(best.effective_cost_try)+" TL ("+best.payment_terms_days+" gün vade, aylık %"+String(cash.monthly_cost_pct).replace(".",",")+" varsayımıyla)"));
+    text.appendChild(document.createTextNode(" — "+fmtMoney(best.effective_cost_try)+" TL ("+(best.payment_label||paymentText(best))+", aylık %"+String(cash.monthly_cost_pct).replace(".",",")+" varsayımıyla)"));
     band.appendChild(text);
     var b=mk("button","tm-btn tm-btn-wa","Patron Özeti"); b.type="button"; b.setAttribute("aria-label","Patron Özeti (WhatsApp)");
     b.addEventListener("click",function(){ if(window.TMV023OpenPatron) window.TMV023OpenPatron(id); });
@@ -498,6 +498,12 @@ KOBI_JS = r"""<script id="tm-v024-script">
   }
 
   function metricRow(label, value){ var row=mk("div","tm-metric-row"); row.appendChild(mk("span","",label)); row.appendChild(mk("strong","",value)); return row; }
+  function paymentText(r){
+    if(r && r.payment_label) return r.payment_label;
+    if(!r) return "";
+    if(r.payment_type==="installment" && r.payment_schedule) return "Parçalı: "+r.payment_schedule.map(function(x){return x.days;}).join("/")+" gün";
+    return (Number(r.payment_terms_days)||0)===0?"Peşin":(r.payment_terms_days+" gün");
+  }
   function supplierCell(r, withWinner){
     var wrap=mk("div","tm-supplier-cell");
     wrap.appendChild(document.createTextNode((r.supplier_name||"Tedarikçi")+(withWinner && r.is_awarded ? " · Kazanan" : "")));
@@ -561,7 +567,7 @@ KOBI_JS = r"""<script id="tm-v024-script">
       var bestNom=Math.min.apply(null, ranked.map(function(r){return parseFloat(r.nominal_try);}));
       mrow("Kağıt Üstü Toplam", ranked.map(function(r){return fmtMoney(r.nominal_try)+" TL";}), false, ranked.findIndex(function(r){return parseFloat(r.nominal_try)===bestNom;}));
       var bestPay=Math.max.apply(null, ranked.map(function(r){return Number(r.payment_terms_days)||0;}));
-      mrow("Vade", ranked.map(function(r){return (r.payment_terms_days===0?"Peşin":r.payment_terms_days+" gün");}), false, ranked.findIndex(function(r){return (Number(r.payment_terms_days)||0)===bestPay;}));
+      mrow("Vade", ranked.map(function(r){return paymentText(r);}), false, ranked.findIndex(function(r){return (Number(r.payment_terms_days)||0)===bestPay;}));
       mrow("Nakliye", ranked.map(function(){return "Dahil";}), false, -1);
       var bestDel=Math.min.apply(null, ranked.map(function(r){return Number(r.delivery_days)||0;}));
       mrow("Teslim Süresi", ranked.map(function(r){return r.delivery_days+" gün";}), false, ranked.findIndex(function(r){return (Number(r.delivery_days)||0)===bestDel;}));
@@ -586,7 +592,7 @@ KOBI_JS = r"""<script id="tm-v024-script">
         card.appendChild(head);
         card.appendChild(mk("div","tm-mobile-badge","Vade avantajı: +"+fmtMoney(r.cash_advantage_try)+" TL"));
         card.appendChild(metricRow("Kağıt üstündeki fiyat",fmtMoney(r.nominal_try)+" TL"));
-        card.appendChild(metricRow("Vade",r.payment_terms_days+" gün"));
+        card.appendChild(metricRow("Vade",paymentText(r)));
         card.appendChild(metricRow("Teslim",r.delivery_days+" gün"));
         var acts=actionButtons(id,r,awardedId); acts.style.marginTop="8px"; card.appendChild(acts);
         cards.appendChild(card);
