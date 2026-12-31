@@ -79,7 +79,7 @@ def counts_by_event(db):
 # 1. Sürüm ve sağlık
 # ---------------------------------------------------------------------------
 h = c.get("/health").json()
-check("health version 0.26.3", h["version"] == main.APP_VERSION == "0.26.3" and h["ok"], h)
+check("health version 0.26.4", h["version"] == main.APP_VERSION == "0.26.4" and h["ok"], h)
 check("AI bayrağı varsayılan kapalı", h.get("ai_enabled") is False, h)
 check("AI model varsayılanı main", main.AI_MODEL == "gemini-3.1-flash-lite", main.AI_MODEL)
 check("AI model varsayılanı Gemini provider",
@@ -139,7 +139,8 @@ check("K6 tedarikciler sekmesi davet listesi", "tm-invitations-card" in kobi
 check("K7 silme danger + ikincil butonlar", ".tm-del:hover" in kobi and "var(--tm-danger)" in kobi
       and "data-tm-filled" in kobi)
 check("K8 RFQ kimlik + tarih", "#RFQ-" in kobi and "GG.AA.YYYY" in kobi and "tm-sup-table" in kobi)
-check("K9 tarih formatter", "fmtDateTR" in kobi and "pad2(d.getDate())" in kobi)
+check("K9 tarih formatter", "fmtDateTR" in kobi and 'return window.TMTime?TMTime.fmtDate(v):""' in kobi
+      and "timeZone:TZ" in kobi)
 check("K10 inline SVG ikon seti", 'stroke-width="1.75"' in kobi and 'aria-hidden="true"' in kobi
       and "tm-nav-ico" in kobi)
 check("K11 ayarlar 3 kart", "Firma Özeti" in kobi and "Uygulama Tercihleri" in kobi
@@ -149,8 +150,9 @@ check("K12 yapistirma metni + Kapat", "Listeniz yalnızca satırları doldurmak 
 check("K12 yeni talep butonu gizleme", "#tm-new-rfq-btn[hidden]" in kobi
       and 'newBtn.hidden = (route.view==="rfqs" && route.mode==="new")' in kobi)
 check("K13 aktif sayac expired", "isRfqExpired" in kobi and "r.status===\"open\" && !isRfqExpired(r)" in kobi)
-check("K14 bos bildirim kapsulu", 'id="tm-notif-bell"' in kobi and 'style="display:none"' in kobi
-      and 'bell.style.display=data.unread?"":"none"' in kobi)
+check("K14 bildirim zili her zaman gorunur", 'id="tm-notif-bell" aria-label="Bildirimler" onclick="toggleNotifications()"' in kobi
+      and 'bell.style.display=data.unread?"":"none"' not in kobi and 'bell.style.display=""' in kobi
+      and 'count.textContent=data.unread?String(data.unread):""' in kobi, "v0.26.4: zil okunmamis sayisini gosterir")
 check("K15 davet aksiyonlari tek satir", "minmax(360px,2.3fr)" in kobi
       and "Liste Dışı Tedarikçi Adına Gir" in kobi and "flex-wrap:wrap;align-items:center" in kobi)
 check("K16 tedarikci grid/primary", "word-break:normal;overflow-wrap:break-word" in kobi
