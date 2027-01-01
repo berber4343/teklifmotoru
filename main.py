@@ -1454,13 +1454,16 @@ def send_email(to_email: Optional[str], subject: str, text: str) -> bool:
         "https://api.resend.com/emails",
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         headers={"Authorization": "Bearer " + RESEND_API_KEY,
-                 "Content-Type": "application/json"},
+                 "Content-Type": "application/json",
+                 "User-Agent": "TeklifOfisi/" + APP_VERSION},
         method="POST",
     )
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
             return 200 <= resp.status < 300
-    except Exception:
+    except Exception as exc:
+        logger.warning("Resend e-posta gönderimi başarısız (HTTP %s)",
+                       getattr(exc, "code", None))
         return False
 
 
