@@ -87,12 +87,16 @@ def _request_base_url(request: Request) -> str:
     try:
         scheme = (request.url.scheme or "").lower()
         host = request.url.netloc
+        hostname = (request.url.hostname or "").lower()
     except Exception:
         return ""
     if scheme not in ("http", "https") or not host or len(host) > 255:
         return ""
     if not re.fullmatch(r"[A-Za-z0-9.\-]+(?::\d{1,5})?", host):
         return ""
+    forwarded_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    if forwarded_proto == "https" and hostname not in ("localhost", "127.0.0.1", "::1"):
+        scheme = "https"
     return scheme + "://" + host
 
 
@@ -2769,6 +2773,7 @@ def list_rfq_invitations(rfq_id: int, sme: Sme = Depends(get_current_sme),
             "link_id": link.id,
             "token": link.token,
             "url": f"/teklif/{link.token}",
+            "magic_url": absolute_url(f"/teklif/{link.token}"),
             "supplier_id": link.supplier_id,
             "supplier_name": link.supplier.name if link.supplier else "Tedarikçi",
             "supplier_phone": ((link.supplier.phone or "") if (
@@ -3605,6 +3610,7 @@ def supplier_panel(email: str = Depends(get_current_supplier_email),
             "can_edit": rfq.status == "open" and (rfq.deadline is None or rfq.deadline > utcnow()),
             "created_at": l.created_at.isoformat(),
             "url": f"/teklif/{l.token}",
+            "magic_url": absolute_url(f"/teklif/{l.token}"),
             "unread_messages": unread_msgs,
             "last_message": message_preview(last_msg.body, 100) if last_msg else "",
         })

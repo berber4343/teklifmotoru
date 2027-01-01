@@ -1001,7 +1001,7 @@ KOBI_V2_JS = r"""<script id="tm-v0251-script">
           c4.appendChild(iconBtn("tm-btn tm-btn-outline","edit","Adına Teklif Gir",function(){ openManualModal(id,l); }));
         }
         var copyLink=iconBtn("tm-btn tm-btn-outline","copy","Linki Kopyala",async function(){
-          var url=location.origin+(l.url||("/teklif/"+l.token));
+          var url=l.magic_url||l.url||("/teklif/"+l.token);
           await copyText(url); toast("Teklif linki kopyalandı.");
         });
         copyLink.setAttribute("aria-label",(l.supplier_name||"Tedarikçi")+" teklif linkini kopyala");

@@ -110,6 +110,14 @@ check("quick invite magic_url APP_BASE_URL kullanir",
 check("quick invite mesaji ayni mutlak adresi tasir",
       quick["magic_url"] in quick["message_text"], quick.get("message_text"))
 
+inv = c.get(f"/api/rfqs/{rid}/invitations",
+            headers={**H(tok), "X-Forwarded-Proto": "https"})
+inv_items = inv.json().get("invitations", []) if inv.status_code == 200 else []
+check("davet listesi APP_BASE_URL ile https mutlak link dondurur",
+      inv.status_code == 200 and len(inv_items) >= 1 and
+      all(str(i.get("magic_url", "")).startswith("https://teklifofisi.com/teklif/")
+          for i in inv_items), inv.text[:500])
+
 # ---------- OG etiketleri ----------
 logo = c.get(f"/teklif/{token}")
 check("magic link HTML 200", logo.status_code == 200, logo.status_code)
@@ -209,6 +217,13 @@ try:
     check("fallback OG gorseli istek host'undan tam URL olur",
           og_content(old_head, "og:image") == "http://testserver/og-teklifofisi.png",
           og_content(old_head, "og:image"))
+    inv_https = c.get(f"/api/rfqs/{rid}/invitations",
+                      headers={**H(tok), "X-Forwarded-Proto": "https"})
+    inv_https_items = inv_https.json().get("invitations", []) if inv_https.status_code == 200 else []
+    check("APP_BASE_URL yokken X-Forwarded-Proto https linki https yapar",
+          inv_https.status_code == 200 and len(inv_https_items) >= 1 and
+          all(str(i.get("magic_url", "")).startswith("https://testserver/teklif/")
+              for i in inv_https_items), inv_https.text[:500])
 finally:
     os.environ["APP_BASE_URL"] = "https://teklifofisi.com"
 
